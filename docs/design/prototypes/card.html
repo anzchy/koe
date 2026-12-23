@@ -1,0 +1,77 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 录音卡面板</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 录音卡面板</h1>
+  <div class=meta>原型。连接状态、电量、空间、待下载与下载进行中（design-style §7.4）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>koe</div><div class=tb-sp></div>
+  </div>
+  <div class=split>
+    <div class=col-side>
+      <div class=side-h>录音库</div>
+      <div class=side-item><span class=sym>≋</span>全部录音<span class=n>12</span></div>
+      <div class=side-item><span class=sym>◌</span>未转录<span class=n>3</span></div>
+      <div class=side-item><span class=sym>⚠</span>转录失败<span class=n>1</span></div>
+      <div class=side-h style="margin-top:12px">录音卡</div>
+      <div class="side-item on"><span class=sym>📡</span>Get-3A7F2C</div>
+      <div class=side-card>
+        <div class=device><span class="dot run"></span>
+          <div style=flex:1><div style="font:500 12px var(--ff)">下载中</div>
+          <div style="font:11px var(--ff);color:var(--t2)"><span style="font-family:var(--mono)">2 / 3</span></div></div></div>
+      </div>
+    </div>
+
+    <div class=col-detail>
+      <div class=detail-h>
+        <div class=top><h2>Get-3A7F2C</h2></div>
+        <div class=source><span class="dot ok" style="margin-right:4px"></span>已连接</div>
+      </div>
+      <div class=detail-scroll>
+        <div class=panel style="margin-top:0">
+          <div class=card>
+            <div class=kv><span>连接状态</span><span class=v>● 已连接</span></div>
+            <div class=kv><span>电量</span><span class=v><span class=num>90%</span></span></div>
+            <div class=kv><span>剩余空间</span><span class=v><span class=num>1.2 GB</span> / <span class=num>4 GB</span></span></div>
+            <div class=kv><span>固件</span><span class=v>0.2.5 · 已验证</span></div>
+            <div class=kv><span>待下载</span><span class=v><span class=num>3</span> 条</span></div>
+          </div>
+
+          <div class=card>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <b style="font:600 13px var(--ff)">正在下载</b>
+              <div style=flex:1></div>
+              <button class="btn press">暂停</button>
+            </div>
+            <div style="font:12.5px var(--ff)">客户访谈.ogg</div>
+            <div class=prog><i style="width:62%"></i></div>
+            <div style="display:flex;justify-content:space-between;font:11px var(--ff);color:var(--t2)">
+              <span><span class=num>38.4</span> / <span class=num>62.0 MB</span></span>
+              <span>剩余约 <span class=num>0:24</span></span>
+            </div>
+          </div>
+
+          <div class=card>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <b style="font:600 13px var(--ff)">待下载</b>
+              <div style=flex:1></div>
+              <button class="btn pri press">全部下载</button>
+            </div>
+            <div class=kv><span>需求评审（重录）<br><small style="color:var(--t2);font:11px var(--ff)">周三 · <span class=num>41:08</span></small></span><span class=v><span class=num>54 MB</span></span></div>
+            <div class=kv><span>电话沟通<br><small style="color:var(--t2);font:11px var(--ff)">周三 · <span class=num>06:12</span></small></span><span class=v><span class=num>8 MB</span></span></div>
+          </div>
+          <div style="font:11px var(--ff);color:var(--t2);text-align:center">下载完成后自动按设置的转录方式处理。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class=cap>录音卡面板 — 已连接，一条下载进行中（真实进度，§原则4），两条待下载。</div>
+<script src=proto.js></script>
+</body></html>

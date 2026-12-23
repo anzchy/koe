@@ -1,0 +1,61 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 关键异常态</title>
+<link rel=stylesheet href=proto.css>
+<style>
+.gal{width:560px;max-width:100%;background:var(--canvas);border:.5px solid var(--stroke);border-radius:12px;
+  padding:16px;display:flex;flex-direction:column;gap:10px;box-shadow:0 16px 50px rgba(0,0,0,.25)}
+.gal .lb{font:600 11px var(--ff);color:var(--t2);margin-top:6px}
+.gal .banner{margin:0}
+.box{background:var(--surface);border:.5px solid var(--hair);border-radius:var(--r-card);overflow:hidden}
+</style>
+<body>
+<div class=proto-head>
+  <h1>koe · 关键异常态</h1>
+  <div class=meta>原型。每个异常 = 一句原因 + 一个可执行按钮；不显示裸错误码（design-style §9）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class=gal>
+  <div class=lb>页内横幅（蓝牙 / 权限 / 固件 / 转录）</div>
+  <div class="banner warn"><span>🔵</span>蓝牙已关闭。<button class=btn>打开设置</button></div>
+  <div class="banner warn"><span>🔒</span>koe 需要蓝牙权限才能连接录音卡。<button class=btn>打开设置</button></div>
+  <div class="banner warn"><span>⚠</span>这个固件版本尚未验证，可能无法下载。<button class=btn>仍然尝试</button></div>
+  <div class="banner info"><span>✎</span>还没有可用的转录方式。<button class=btn>设置转录</button></div>
+  <div class="banner info"><span>⬇</span>需要先下载中文转写模型，约 <span class=num style="font-family:var(--mono)">600 MB</span>。<button class=btn>下载模型</button></div>
+
+  <div class=lb>错误横幅（认证 / 下载 / 空间）</div>
+  <div class="banner err"><span>⚠</span>密钥与这张卡不匹配。<button class=btn>修改密钥</button></div>
+  <div class="banner err"><span>⚠</span>连接断开，这条录音没有下载完整。<button class=btn>重新下载</button></div>
+  <div class="banner warn"><span>▱</span>本机空间不足，还需要 <span class=num style="font-family:var(--mono)">120 MB</span>。<button class=btn>管理录音</button></div>
+
+  <div class=lb>部分转录失败（行内 + 重试这一段）</div>
+  <div class=box style="padding:12px">
+    <div class="banner warn" style="margin:0 0 8px">有 <span class=num style="font-family:var(--mono)">1</span> 段没有转录成功，其余内容已保存。<button class=btn>重试这一段</button></div>
+    <div class=seg style="padding:0"><div class=ts>09:20</div><p style="color:var(--t2)">这一段转录失败，可重试。</p></div>
+  </div>
+
+  <div class=lb>扫不到卡（列表空态）</div>
+  <div class=box>
+    <div class=empty style="padding:28px"><div class=ic>📡</div><h3>没找到录音卡</h3>
+      <p>请关闭「得到」App，等卡上白灯闪烁后再试。</p><button class="btn press">重新扫描</button></div>
+  </div>
+</div>
+
+<!-- 删除确认对话框（§7.5；二次确认 + 写清后果） -->
+<div class=gal style="margin-top:4px">
+  <div class=lb>删除本机副本 · 二次确认对话框（§7.5）</div>
+  <div class=box style="position:relative;min-height:220px">
+    <div class=scrim style="position:absolute;border-radius:var(--r-card)">
+      <div class=dialog>
+        <h3>删除「产品周会」？</h3>
+        <p>只删除本机副本，卡上的录音不受影响。转录文字也会一并删除，此操作不可恢复。</p>
+        <div class=acts><button class="btn press">取消</button><button class="btn danger press">删除本机副本</button></div>
+      </div>
+    </div>
+  </div>
+  <div style="font:11px var(--ff);color:var(--t2)">注：「上传云端转录」的首次确认对话框属链路 B，第二版再出。</div>
+</div>
+
+<div class=cap>异常态 — 横幅用于页内可恢复问题；对话框只用于不可恢复操作（删除本机副本）。</div>
+<script src=proto.js></script>
+</body></html>

@@ -1,0 +1,59 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 下载中 / 转录中</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 下载中 / 转录中</h1>
+  <div class=meta>原型。进度跟随真实数据，不做补间假象（design-style §原则4 / §5.4）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>koe</div><div class=tb-sp></div>
+  </div>
+  <div class=split>
+    <div class=col-side>
+      <div class=side-h>录音库</div>
+      <div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>13</span></div>
+      <div class=side-item><span class=sym>◌</span>未转录<span class=n>2</span></div>
+      <div class=side-card><div class=device><span class="dot run"></span>
+        <div style=flex:1><div style="font:500 12px var(--ff)">下载中</div>
+        <div style="font:11px var(--ff);color:var(--t2)"><span style="font-family:var(--mono)">1 / 2</span> · 客户访谈</div></div></div></div>
+    </div>
+    <div class=col-list>
+      <div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
+      <div class=list-scroll>
+        <div class=group-head>今天</div>
+        <div class=row><div class=badge>≋</div>
+          <div class=tt><b>客户访谈</b><div class=m><span class=run-t style="color:var(--run-t)">下载中 · <span class=num>62%</span></span></div>
+            <div class=prog style="margin:6px 0 0"><i style="width:62%"></i></div></div>
+          <div class="st run"><span class=ring></span></div></div>
+        <div class="row on"><div class=badge>≋</div>
+          <div class=tt><b>产品周会</b><div class=m><span style="color:var(--run-t)">转录中 · <span class=num>45%</span></span></div></div>
+          <div class="st run"><span class=ring></span></div></div>
+        <div class=row><div class=badge>≋</div><div class=tt><b>需求评审</b><div class=m>今天 · <span class=num>36:50</span></div></div><div class="st none">◌</div></div>
+      </div>
+    </div>
+    <div class=col-detail>
+      <div class=detail-h>
+        <div class=top><h2>产品周会</h2><div class=toolico>⋯</div></div>
+        <div class=sub><span class=num>12月23日 17:30</span> · <span class=num>48:12</span> · <span class=num>9.1 MB</span></div>
+        <div class=source>🛡 本机 · Apple 转写 · 转录中</div>
+      </div>
+      <div class=detail-scroll>
+        <div class=empty style="padding:40px 24px">
+          <div class=ic><span class=ring style="width:28px;height:28px;border-width:3px"></span></div>
+          <h3 style="margin-top:20px">正在转录 · <span class=num style="font-family:var(--mono)">45%</span></h3>
+          <p>本机 Apple 转写，录音不离开这台 Mac。约 <span class=num style="font-family:var(--mono)">48</span> 分钟的录音，预计还要 <span class=num style="font-family:var(--mono)">1:10</span>。</p>
+          <div style="width:280px"><div class=prog><i style="width:45%"></i></div></div>
+          <div style="margin-top:14px"><button class="btn press">取消转录</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class=cap>进行态 — 列表行显示真实百分比与进度条/小进度环；详情区展示本机转录进度。无假进度条。</div>
+<script src=proto.js></script>
+</body></html>
