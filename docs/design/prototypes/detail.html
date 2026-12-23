@@ -1,0 +1,64 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 录音详情与转录</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 录音详情与转录视图</h1>
+  <div class=meta>原型。说话人标签、正在播放高亮、已编辑可恢复、无逐句时间回退（design-style §7.3）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>koe</div><div class=tb-sp></div>
+  </div>
+  <div class=split>
+    <div class=col-side>
+      <div class=side-h>录音库</div>
+      <div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>12</span></div>
+      <div class=side-item><span class=sym>◌</span>未转录<span class=n>3</span></div>
+      <div class=side-item><span class=sym>⚠</span>转录失败<span class=n>1</span></div>
+      <div class=side-card><div class=device><span class="dot ok"></span>
+        <div style=flex:1><div style="font:500 12px var(--ff)">已连接</div>
+        <div style="font:11px var(--ff);color:var(--t2)">电量 <span style="font-family:var(--mono)">90%</span></div></div></div></div>
+    </div>
+    <div class=col-list>
+      <div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
+      <div class=list-scroll>
+        <div class=group-head>昨天</div>
+        <div class="row on"><div class=badge>≋</div><div class=tt><b>客户访谈</b><div class=m><span class=num>昨天</span> · <span class=num>1:02:33</span></div></div><div class="st ok">✓</div></div>
+        <div class=row><div class=badge>≋</div><div class=tt><b>产品周会</b><div class=m><span class=num>17:30</span> · <span class=num>48:12</span></div></div><div class="st ok">✓</div></div>
+      </div>
+    </div>
+    <div class=col-detail>
+      <div class=detail-h>
+        <div class=top><h2>客户访谈</h2><div class=toolico title=更多>⋯</div></div>
+        <div class=sub><span class=num>12月22日 10:30</span> · <span class=num>1:02:33</span> · <span class=num>71.4 MB</span></div>
+        <div style="display:flex;align-items:center;gap:12px">
+          <div class=source>🛡 本机 · Apple 转写</div><div style=flex:1></div>
+          <button class="btn press">复制</button><button class="btn press">导出</button>
+        </div>
+      </div>
+      <div class=detail-scroll>
+        <div class=transcript>
+          <div class=seg><div class=ts>00:00</div><p><b style="color:var(--t2);font-weight:600">说话人 1　</b>今天主要想了解你们现在整理会议记录的流程。</p></div>
+          <div class=seg><div class=ts>00:18</div><p><b style="color:var(--t2);font-weight:600">说话人 2　</b>基本靠手记，会后再补，经常漏。</p></div>
+          <div class="seg playing"><div class=ts>00:40</div><p><b style="color:var(--t2);font-weight:600">说话人 1　</b>如果录音能自动转成文字、还能点时间跳回去听，会有帮助吗？<span class=edited>　已编辑 · <a style="color:var(--acc)">恢复原文</a></span></p></div>
+          <div class=seg><div class=ts>01:05</div><p><b style="color:var(--t2);font-weight:600">说话人 2　</b>当然，尤其是能确认谁说的那句。</p></div>
+          <div style="margin:16px 0;font:11px var(--ff);color:var(--t2);text-align:center">— 下段无逐句时间，按切片显示粗略时间，不伪造逐句时间 —</div>
+          <div class=seg><div class=ts>~18:00</div><p>（第 2 段）后半程讨论了报价与交付周期，细节见录音。</p></div>
+        </div>
+      </div>
+      <div class=playbar>
+        <button class=pbtn>↺</button><button class="pbtn play">⏸</button><button class=pbtn>↻</button>
+        <div class=scrub><i style="width:11%"></i><b style="left:11%"></b></div>
+        <div class=time><span>00:40</span> / <span>1:02:33</span></div>
+        <div class=rate>1.25×</div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class=cap>转录视图 — 说话人仅展示不可改名（改名第二版）；正在播放段用 accent 8% 底色；编辑过的段标「已编辑」可恢复。</div>
+<script src=proto.js></script>
+</body></html>

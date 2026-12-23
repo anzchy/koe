@@ -1,0 +1,70 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 设置（⌘,）</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 设置</h1>
+  <div class=meta>原型。系统「设置」窗口（⌘,）。auth_key 与转录密钥由用户填写、只存钥匙串。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac sm" style="width:620px">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>设置</div><div class=tb-sp></div>
+  </div>
+  <div class=set>
+    <div class=tabs>
+      <div class=tab><i>⚙</i>通用</div>
+      <div class="tab on"><i>✎</i>转录</div>
+      <div class=tab><i>📡</i>录音卡</div>
+      <div class=tab><i>ⓘ</i>关于</div>
+    </div>
+
+    <!-- 转录 -->
+    <div class=grp>
+      <div class=r><div class=lbl>默认转录方式<small>本机 Apple 转写，录音不离开这台 Mac</small></div>
+        <select class=input><option>本机 · Apple 转写</option><option>云端 · Gemini</option><option>云端 · OpenAI 兼容</option></select></div>
+      <div class=r><div class=lbl>自动转录<small>下载完成后自动转录</small></div><div class="toggle on"><b></b></div></div>
+    </div>
+    <div class=grp>
+      <div class=r><div class=lbl>Gemini API Key<small>仅用于你选云端转录时；存入钥匙串，不写入日志</small></div><input class="input mono" value="••••••••••••" placeholder="粘贴 API Key"></div>
+      <div class=r><div class=lbl>Base URL<small>留空用官方端点</small></div><input class=input value="https://generativelanguage.googleapis.com"></div>
+      <div class=r><div class=lbl>仅 Wi-Fi 下自动云端转录</div><div class="toggle on"><b></b></div></div>
+    </div>
+    <div class=grp>
+      <div class=r><div class=lbl>云端历史账号<small>登录得到账号、下载云端历史录音 — 第二版</small></div><button class=btn disabled style="opacity:.5">第二版</button></div>
+    </div>
+    <div style="font:11px var(--ff);color:var(--t2);text-align:center;margin-top:-4px">启用云端转录时会先说明数据将上传到哪个域名，自动转录默认关闭以外的改动都需你确认。</div>
+  </div>
+</div>
+
+<!-- 录音卡 tab 的内容另示 -->
+<div class=cap>设置 · 转录 tab。切到「录音卡」tab 则是下方：</div>
+
+<div class="mac sm" style="width:620px">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>设置</div><div class=tb-sp></div>
+  </div>
+  <div class=set>
+    <div class=tabs>
+      <div class=tab><i>⚙</i>通用</div>
+      <div class=tab><i>✎</i>转录</div>
+      <div class="tab on"><i>📡</i>录音卡</div>
+      <div class=tab><i>ⓘ</i>关于</div>
+    </div>
+    <div class=grp>
+      <div class=r><div class=lbl>Get-3A7F2C<small>这张卡的密钥；一机一码，存钥匙串</small></div><input class="input mono" value="••••••••••••••••" placeholder="填入 auth_key（32 位）"></div>
+      <div class=r><div class=lbl>密钥状态</div><div class=lbl style="flex:none;color:var(--ok-t)">✓ 与这张卡匹配</div></div>
+    </div>
+    <div class=grp>
+      <div class=r><div class=lbl>固件未验证时仍尝试下载<small>未在验证列表中的固件版本</small></div><div class=toggle><b></b></div></div>
+    </div>
+    <div class="banner warn" style="margin:0">⚠ 建议把 auth_key 与卡号 SN 另存进密码管理器。重装或签名过期后需要它，丢失只能重新抓取。</div>
+  </div>
+</div>
+
+<div class=cap>设置 · 录音卡 tab。auth_key 用户填写，不写死在代码里（plan §2.4 / §8）。</div>
+<script src=proto.js></script>
+</body></html>

@@ -1,0 +1,126 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 录音库（三栏主界面）</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 录音库</h1>
+  <div class=meta>原型，一次性。macOS 三栏主界面（design-style §8.1）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac">
+  <!-- 标题栏 -->
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>koe</div>
+    <div class=tb-sp></div>
+  </div>
+
+  <div class=split>
+    <!-- 侧栏 -->
+    <div class=col-side>
+      <div class=side-h>录音库</div>
+      <div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>12</span></div>
+      <div class=side-item><span class=sym>◌</span>未转录<span class=n>3</span></div>
+      <div class=side-item><span class=sym>⚠</span>转录失败<span class=n>1</span></div>
+      <div class=side-h style="margin-top:12px">录音卡</div>
+      <div class=side-item><span class=sym>📡</span>Get-3A7F2C</div>
+      <div class=side-card>
+        <div class=device>
+          <span class="dot ok"></span>
+          <div style="flex:1">
+            <div style="font:500 12px var(--ff)">已连接</div>
+            <div style="font:11px var(--ff);color:var(--t2)">电量 <span style="font-family:var(--mono)">90%</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 列表 -->
+    <div class=col-list>
+      <div class=list-tb>
+        <button class="btn pri press">↓ 下载</button>
+        <div class=search><span>🔍</span>搜索录音</div>
+      </div>
+      <div class=list-scroll>
+        <div class=group-head>今天</div>
+        <div class="row on">
+          <div class=badge>≋</div>
+          <div class=tt><b>产品周会</b><div class=m><span class=num>17:30</span> · <span class=num>48:12</span></div></div>
+          <div class="st ok">✓</div>
+        </div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>和设计师过稿</b><div class=m><span class=num>14:05</span> · <span class=num>22:40</span></div></div>
+          <div class="st none">◌</div>
+        </div>
+        <div class=group-head>昨天</div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>客户访谈</b><div class=m><span class=num>昨天</span> · <span class=num>1:02:33</span></div></div>
+          <div class="st run"><span class=ring></span></div>
+        </div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>12月22日 09:15 的录音</b><div class=m><span class=num>昨天</span> · <span class=num>08:19</span></div></div>
+          <div class="st ok">✓</div>
+        </div>
+        <div class=group-head>本周</div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>需求评审</b><div class=m>周一 · <span class=num>36:50</span></div></div>
+          <div class="st err">⚠</div>
+        </div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>一对一</b><div class=m>周一 · <span class=num>18:02</span></div></div>
+          <div class="st ok">✓</div>
+        </div>
+        <div class=group-head>更早 · 11 月</div>
+        <div class=row>
+          <div class=badge>≋</div>
+          <div class=tt><b>季度复盘</b><div class=m>11月28日 · <span class=num>1:41:20</span></div></div>
+          <div class="st ok">✓</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 详情 -->
+    <div class=col-detail>
+      <div class=detail-h>
+        <div class=top>
+          <h2>产品周会</h2>
+          <div class=toolico title=更多>⋯</div>
+        </div>
+        <div class=sub><span class=num>12月23日 17:30</span> · <span class=num>48:12</span> · <span class=num>9.1 MB</span></div>
+        <div style="display:flex;align-items:center;gap:12px">
+          <div class=source>🛡 本机 · Apple 转写</div>
+          <div style="flex:1"></div>
+          <button class="btn press">复制</button>
+          <button class="btn press">导出</button>
+        </div>
+      </div>
+      <div class=detail-scroll>
+        <div class=transcript>
+          <div class=seg><div class=ts>00:00</div><p>大家好，今天先过一下这周的进度，然后讨论下个版本的排期。</p></div>
+          <div class=seg><div class=ts>00:42</div><p>先说下载链路。读卡那条已经跑通了，严格校验也加上了，中途断开不会产生看起来成功其实残缺的文件。</p></div>
+          <div class="seg playing"><div class=ts>02:15</div><p>接下来是排期部分。Mac 端先做，三栏主界面、详情和设置，争取这周出可用版本。</p></div>
+          <div class=seg><div class=ts>05:48</div><p>转录默认走本机 Apple，不出设备；需要更高准确率或区分说话人再手动切 Gemini 重转。</p></div>
+          <div class=seg><div class=ts>09:20</div><p>云端历史这次先不做，签名那块还没完全啃下来，放到第二版。</p></div>
+        </div>
+      </div>
+      <div class=playbar>
+        <button class=pbtn title=后退15秒>↺</button>
+        <button class="pbtn play" title=暂停>⏸</button>
+        <button class=pbtn title=前进15秒>↻</button>
+        <div class=scrub><i style="width:26%"></i><b style="left:26%"></b></div>
+        <div class=time><span>12:40</span> / <span>48:12</span></div>
+        <div class=rate>1.0×</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class=cap>录音库 — 选中「产品周会」，详情显示转录与播放条。当前段 02:15 高亮（§7.3）。</div>
+<script src=proto.js></script>
+</body></html>

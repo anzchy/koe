@@ -1,0 +1,64 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · Journey C 异常恢复</title>
+<link rel=stylesheet href=proto.css>
+<style>.mac{height:560px}.col-side{width:200px}.col-list{width:300px}</style>
+<body>
+<div class=proto-head>
+  <h1>koe · Journey C — 异常恢复</h1>
+  <div class=meta>蓝牙关 → 扫不到卡 → 认证失败 → 下载中断。每步一句原因 + 一个按钮。<b>← →</b> 翻步，<b>d</b> 切深/浅色。</div>
+</div>
+<div class=journey>
+  <div class=jbar><div class=jstep-cap></div></div>
+
+  <div class=jstage data-cap="1/4 蓝牙关闭：页内横幅提示，一键「打开设置」，不弹错误码。">
+    <div class=jgrid><div class="mac">
+      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
+      <div class=split>
+        <div class=col-side><div class=side-h>录音卡</div><div class=side-item style="color:var(--t2)"><span class=sym>📡</span>未连接</div></div>
+        <div class=col-detail>
+          <div class="banner warn">🔵 蓝牙已关闭。<button class=btn>打开设置</button></div>
+          <div class=empty><div class=ic>📡</div><h3>连接录音卡</h3><p>打开蓝牙后，连接录音卡把录音下载到本机。</p></div>
+        </div>
+      </div></div></div>
+  </div>
+
+  <div class=jstage data-cap="2/4 扫不到卡：常见是被「得到」App 占用；提示关闭它、等白灯闪烁后重新扫描。">
+    <div class=jgrid><div class="mac">
+      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
+      <div class=split>
+        <div class=col-side><div class=side-h>录音卡</div><div class=side-item style="color:var(--t2)"><span class=sym>📡</span>扫描中…</div></div>
+        <div class=col-detail><div class=empty><div class=ic>📡</div><h3>没找到录音卡</h3>
+          <p>请关闭「得到」App，等卡上白灯闪烁后再试。</p><button class="btn press">重新扫描</button></div></div>
+      </div></div></div>
+  </div>
+
+  <div class=jstage data-cap="3/4 认证失败：密钥与这张卡不匹配，去设置「修改密钥」。区分密钥不对 vs 连接故障。">
+    <div class=jgrid><div class="mac">
+      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
+      <div class=split>
+        <div class=col-side><div class=side-h>录音卡</div><div class="side-item on"><span class=sym>📡</span>Get-3A7F2C</div>
+          <div class=side-card><div class=device><span class="dot err"></span><div style=flex:1><div style="font:500 12px var(--ff);color:var(--err-t)">认证失败</div></div></div></div></div>
+        <div class=col-detail>
+          <div class="banner err">⚠ 密钥与这张卡不匹配。<button class=btn>修改密钥</button></div>
+          <div class=empty><div class=ic>🔑</div><h3>需要正确的密钥</h3><p>在设置 · 录音卡里填入这张卡的 auth_key（一机一码）。</p></div>
+        </div>
+      </div></div></div>
+  </div>
+
+  <div class=jstage data-cap="4/4 下载中断：连接断开，这条没下完；不会留下看似成功的残缺文件，可「重新下载」。">
+    <div class=jgrid><div class="mac">
+      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
+      <div class=split>
+        <div class=col-list><div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
+          <div class=list-scroll><div class=group-head>今天</div>
+            <div class="row on"><div class=badge>≋</div><div class=tt><b>客户访谈</b><div class=m><span style="color:var(--err-t)">下载中断</span></div></div><div class="st err">⚠</div></div></div></div>
+        <div class=col-detail>
+          <div class="banner err">⚠ 连接断开，这条录音没有下载完整。<button class=btn>重新下载</button></div>
+          <div class=empty><div class=ic>↓</div><h3>这条没有下载完整</h3><p>残缺内容已丢弃，不会留下看似成功的文件。重连后可重新下载。</p></div>
+        </div>
+      </div></div></div>
+  </div>
+</div>
+<script src=proto.js></script>
+</body></html>

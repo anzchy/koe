@@ -1,0 +1,29 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · Mac v1 原型</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class="proto-head launch">
+  <h1>koe · macOS v1 界面原型</h1>
+  <div class=meta>一次性原型，静态 HTML，无网络。依据 <code>../design-style.md</code> 的 token 与 <code>../../plans/2026-12-23-三端应用开发规划.md</code>。v1 不含云端。全局快捷键：<b>d</b> 切深/浅色；journey 页 <b>← →</b> 翻步。</div>
+</div>
+
+<div class=launch>
+  <div class=sec-t>核心四屏</div>
+  <a class="k press" href=library.html><b>录音库（三栏主界面）</b><div>侧栏分组 · 列表分组 · 选中录音详情 + 转录 + 播放条。design-style §8.1 的主界面。</div></a>
+  <a class="k press" href=detail.html><b>录音详情与转录视图</b><div>说话人标签 · 正在播放高亮 · 已编辑可恢复 · 无逐句时间回退。§7.3。</div></a>
+  <a class="k press" href=card.html><b>录音卡面板</b><div>连接 · 电量 · 空间 · 待下载 · 下载进行中（真实进度）。§7.4。</div></a>
+  <a class="k press" href=settings.html><b>设置（⌘,）</b><div>转录引擎与 API · 自动转录 · 录音卡 auth_key（用户填写、只存钥匙串）。云端账号标第二版。</div></a>
+
+  <div class=sec-t>空态 / 进行态 / 异常态</div>
+  <a class="k press" href=empty.html><b>空态与首次使用引导</b><div>空录音库、未连卡；详情区给出「连接 → 下载 → 转录」三步引导。§9。</div></a>
+  <a class="k press" href=progress.html><b>下载中 / 转录中</b><div>列表行真实百分比 + 进度环；详情区本机转录进度。不做假进度。</div></a>
+  <a class="k press" href=states.html><b>关键异常态</b><div>蓝牙 / 权限 / 扫不到卡 / 认证失败 / 下载中断 / 空间 / 未配置转录 / 模型未下载 / 部分失败 + 删除二次确认。§9 全 11 条。</div></a>
+
+  <div class=sec-t>User Journey 走查（← → 翻步）</div>
+  <a class="k press" href=journey-first-run.html style="border-left:4px solid var(--acc)"><b>★ A · 首次使用</b><div>连卡 → 下载 → 转录 → 阅读，5 步 happy path。</div></a>
+  <a class="k press" href=journey-daily.html><b>B · 日常浏览 · 播放 · 导出</b><div>浏览录音库 → 选中播放 → 导出，3 步。</div></a>
+  <a class="k press" href=journey-recovery.html><b>C · 异常恢复</b><div>蓝牙关 → 扫不到卡 → 认证失败 → 下载中断，4 步，每步一句原因 + 一个按钮。</div></a>
+</div>
+<script src=proto.js></script>
+</body></html>

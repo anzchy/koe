@@ -1,0 +1,52 @@
+<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>koe · 空态与首次引导</title>
+<link rel=stylesheet href=proto.css>
+<body>
+<div class=proto-head>
+  <h1>koe · 空态与首次使用引导</h1>
+  <div class=meta>原型。首次打开：无录音、未连接卡（design-style §9 空态文案）。按 <b>d</b> 切深/浅色。</div>
+</div>
+
+<div class="mac">
+  <div class=titlebar>
+    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
+    <div class=tb-title>koe</div><div class=tb-sp></div>
+  </div>
+  <div class=split>
+    <div class=col-side>
+      <div class=side-h>录音库</div>
+      <div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>0</span></div>
+      <div class=side-item style="opacity:.5"><span class=sym>◌</span>未转录<span class=n>0</span></div>
+      <div class=side-h style="margin-top:12px">录音卡</div>
+      <div class=side-item style="color:var(--t2)"><span class=sym>📡</span>未连接</div>
+      <div class=side-card><div class=device><span class="dot off"></span>
+        <div style=flex:1><div style="font:500 12px var(--ff);color:var(--t2)">未连接录音卡</div></div></div></div>
+    </div>
+    <div class=col-list>
+      <div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
+      <div class=empty>
+        <div class=ic>≋</div>
+        <h3>还没有录音</h3>
+        <p>连接录音卡，把录音下载到本机。</p>
+      </div>
+    </div>
+    <div class=col-detail>
+      <div class=empty>
+        <div class=ic>📡</div>
+        <h3>先连接你的录音卡</h3>
+        <p>三步就能用起来：</p>
+        <div style="text-align:left;max-width:320px">
+          <div class=kv style="border-color:var(--hair)"><span><b style="color:var(--acc)">1</b>　连接录音卡</span><span class=v>打开后等白灯闪烁</span></div>
+          <div class=kv style="border-color:var(--hair)"><span><b style="color:var(--acc)">2</b>　下载录音</span><span class=v>到本机，严格校验</span></div>
+          <div class=kv style="border:0"><span><b style="color:var(--acc)">3</b>　转成文字</span><span class=v>本机 Apple，不出设备</span></div>
+        </div>
+        <div style="margin-top:16px"><button class="btn pri press">连接录音卡</button></div>
+        <p style="margin-top:12px;font-size:11.5px">提示：请先关闭「得到」App，否则卡会被它占用。</p>
+      </div>
+    </div>
+  </div>
+</div>
+<div class=cap>首次使用 — 空库 + 未连卡；详情区给出「连接→下载→转录」三步引导与主按钮。</div>
+<script src=proto.js></script>
+</body></html>
