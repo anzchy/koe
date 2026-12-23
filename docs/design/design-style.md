@@ -1,10 +1,10 @@
-# iget 设计规范（macOS / iOS / Android）
+# koe 设计规范（macOS / iOS / Android）
 
-> 应用名：`iget`（全小写）　更新：2026-12-23　状态：初稿，界面实现后按真机效果校正
+> 应用名：`koe`（全小写，日语“声”，读作 ko-e）　更新：2026-12-23　状态：初稿，界面实现后按真机效果校正
 > 参考：[xiaolai/claviger](https://github.com/xiaolai/claviger)（ISC）
 > 本文是三端界面的**唯一设计依据**。开发计划见 [三端应用开发规划](../plans/2026-12-23-三端应用开发规划.md)。
 
-**来源标记**：〔C〕取自 claviger 源码；〔I〕为 iget 新定，claviger 没有对应内容或需要修正。
+**来源标记**：〔C〕取自 claviger 源码；〔I〕为 koe 新定，claviger 没有对应内容或需要修正。
 
 ---
 
@@ -23,9 +23,9 @@
 
 | 项 | 规则 |
 |---|---|
-| 显示名 | `iget`，任何位置都小写，句首也不大写 |
-| 应用标识（建议） | `com.anzchy.iget` 〔I〕 |
-| 代码前缀 | Swift / Kotlin 类型用 `Iget`，如 `IgetTokens` |
+| 显示名 | `koe`，任何位置都小写，句首也不大写 |
+| 应用标识（建议） | `com.anzchy.koe` 〔I〕 |
+| 代码前缀 | Swift / Kotlin 类型用 `Koe`，如 `KoeTokens` |
 | 图标方向 | 白色声波落入托盘，表示“把录音取到本机”；蓝底 `#1F6FEB`；单一图形，不放文字 〔I〕 |
 | 图标交付 | Mac / iOS 用系统图标格式；Android 提供前景、背景、单色三层 |
 
@@ -175,7 +175,7 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 └──────────────────────────────────────────┘
 ```
 
-- 徽章：统一蓝色淡底（不透明度 0.14）加 `waveform`。**不按标题随机配色**，因为 iget 里只有录音一种内容，颜色应留给状态。
+- 徽章：统一蓝色淡底（不透明度 0.14）加 `waveform`。**不按标题随机配色**，因为 koe 里只有录音一种内容，颜色应留给状态。
 - 默认标题：“12月23日 17:30 的录音”，用户可改名。
 - 右侧只放一个转录状态图标。正在处理时换成小进度环。
 - 列表按今天、昨天、本周、更早（按月）分组。
@@ -281,7 +281,7 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 |---|---|---|
 | 空录音库 | 还没有录音。连接录音卡，把录音下载到本机。 | 连接录音卡 |
 | 蓝牙关闭 | 蓝牙已关闭。 | 打开设置 |
-| 权限被拒 | iget 需要蓝牙权限才能连接录音卡。 | 打开设置 |
+| 权限被拒 | koe 需要蓝牙权限才能连接录音卡。 | 打开设置 |
 | 扫不到卡 | 没找到录音卡。请关闭“得到”App，等卡上白灯闪烁后再试。 | 重新扫描 |
 | 认证失败 | 密钥与这张卡不匹配。 | 修改密钥 |
 | 固件未验证 | 这个固件版本尚未验证，可能无法下载。 | 仍然尝试 |
@@ -312,8 +312,8 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 
 ```text
 contracts/design-tokens.json          数值唯一来源
-   ├─► apps/apple/Shared/IgetTokens.swift
-   └─► apps/android/app/.../IgetTokens.kt
+   ├─► apps/apple/Shared/KoeTokens.swift
+   └─► apps/android/app/.../KoeTokens.kt
 ```
 
 - 由脚本从 JSON 生成两端代码，不手改生成文件。CI 检查生成结果是否最新。
