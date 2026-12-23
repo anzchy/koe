@@ -452,7 +452,8 @@ async def cmd_info(args):
             "addr": c.device.address, "name": c.device.name,
             "client_mtu": c.client.mtu_size, "device_mtu": c.mtu,
             "device_time": c.dev_time,
-            "free_gb": round(c.storage_free_kb / 1024 / 1024, 2) if c.storage_free_kb else None,
+            "free_gib": round(c.storage_free_kb / 1024 / 1024, 2) if c.storage_free_kb else None,
+            "free_gb": round(c.storage_free_kb * 1024 / 1e9, 2) if c.storage_free_kb else None,
             "files": len(files),
             "control_channel_ok": True,
         }
@@ -463,7 +464,7 @@ async def cmd_info(args):
             print("客户端 MTU  :", out["client_mtu"])
             print("设备上报MTU :", out["device_mtu"] or "(未回应)")
             print("设备时间    :", out["device_time"] or "(未回应 —— 0.2.x 可能拒绝明文命令)")
-            print("可用空间    :", f"{out['free_gb']} GB" if out["free_gb"] else "(未回应)")
+            print("可用空间    :", f"{out['free_gib']} GiB ({out['free_gb']} GB)" if out["free_gib"] else "(未回应)")
             print("录音数      :", out["files"])
             if not c.dev_time and not c.storage_free_kb:
                 print("\n⚠️ 控制通道连上了，但设备对明文命令【没有任何回应】。")
