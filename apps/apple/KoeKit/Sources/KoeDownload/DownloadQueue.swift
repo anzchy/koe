@@ -44,6 +44,7 @@ public actor DownloadQueue: DownloadProviding {
         self.source = source; self.directory = directory; self.clock = clock; self.timing = timing
     }
     @discardableResult public func enqueue(_ request: DownloadRequest) throws -> UUID {
+        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         guard request.entry.byteCount > 0, request.entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw DownloadIssue.invalidSize }
         guard timing.stalledAfter > .zero, timing.completionAfter > .zero, timing.progressInterval >= .milliseconds(200) else { throw DownloadIssue.invalidTransfer }
         guard case .verifiedSerial(let serial) = request.session.identity, !serial.isEmpty else { throw DownloadIssue.reselectRequired }
@@ -74,9 +75,14 @@ public actor DownloadQueue: DownloadProviding {
     }
     public func events(for request: DownloadRequest) async -> AsyncThrowingStream<DownloadEvent, Error> {
         do {
+            guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+            // Automatic submission is not an implicit resume/recovery command.
+            // Normal active/success-closing transfers may queue another item; a
+            // cancellation/failure pause or an outstanding control lease may not.
+            guard !paused, control == nil, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
             let id = try enqueue(request)
-            let stream = observe(id, owning: true)
-            Task { try? await self.start() }
+            let stream = observe(id)
+            Task { await self.startObservedItem(id) }
             return stream
         } catch {
             let pair = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
@@ -84,19 +90,39 @@ public actor DownloadQueue: DownloadProviding {
             return pair.stream
         }
     }
-    // Additional observers do not own/cancel the item when one observer leaves.
-    public func events(for id: UUID) -> AsyncThrowingStream<DownloadEvent, Error> { observe(id, owning: false) }
-    private func observe(_ id: UUID, owning: Bool) -> AsyncThrowingStream<DownloadEvent, Error> {
+    private func startObservedItem(_ id: UUID) async {
+        guard ledger.items.first(where: { $0.id == id })?.state == .waiting else { return }
+        if selectionsInvalid { rejectWaitingItem(id, issue: .reselectRequired); return }
+        // Already accepted items remain part of their batch. An earlier failure
+        // deliberately pauses that batch until explicit retry/skip/cancel.
+        guard !paused, active == nil, !starting, !ending, !terminalStarted, control == nil else { return }
+        do { try await start() }
+        catch { rejectWaitingItem(id, issue: error as? DownloadIssue ?? .stateUnknown) }
+    }
+    private func rejectWaitingItem(_ id: UUID, issue: DownloadIssue) {
+        guard ledger.items.first(where: { $0.id == id })?.state == .waiting else { return }
+        paused = true
+        history[id, default: []].append(issue)
+        state(id, .failed); emit(.issue(id, issue))
+        publishReport(id, DownloadReport(download: .failed(.interrupted), retention: RetentionResult(status: .unknown)))
+    }
+    private func latchInvalidSelections() {
+        guard !selectionsInvalid else { return }
+        selectionsInvalid = true; paused = true
+        for item in ledger.items where item.state == .waiting { rejectWaitingItem(item.id, issue: .reselectRequired) }
+    }
+    // The queue owns queued work. Detaching an observation stream must not
+    // implicitly cancel a transfer or pause unrelated accepted items; cancellation
+    // is an explicit cancelItem/cancel command, independent of UI subscription life.
+    public func events(for id: UUID) -> AsyncThrowingStream<DownloadEvent, Error> { observe(id) }
+    private func observe(_ id: UUID) -> AsyncThrowingStream<DownloadEvent, Error> {
         let pair = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
         guard ledger.items.contains(where: { $0.id == id }) else { pair.continuation.finish(throwing: DownloadIssue.stateUnknown); return pair.stream }
         if let report = reports[id] { pair.continuation.yield(.finished(report)); pair.continuation.finish(); return pair.stream }
         let observer = UUID()
         itemObservers[id, default: [:]][observer] = pair.continuation
-        pair.continuation.onTermination = { [weak self] reason in
-            Task {
-                await self?.removeItemObserver(observer, from: id)
-                if owning, case .cancelled = reason { await self?.cancelItem(id) }
-            }
+        pair.continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeItemObserver(observer, from: id) }
         }
         return pair.stream
     }
@@ -127,6 +153,9 @@ public actor DownloadQueue: DownloadProviding {
         do { result = try await source.verify(request) }
         catch is CancellationError { throw DownloadIssue.cancelled }
         catch { throw DownloadIssue.stateUnknown }
+        // Definite safety facts outlive the control lease and the requesting task.
+        // Latch before cancellation/generation/target checks can discard a result.
+        if case .changed = result { latchInvalidSelections() }
         guard !Task.isCancelled else { throw DownloadIssue.cancelled }
         return result
     }
@@ -134,7 +163,7 @@ public actor DownloadQueue: DownloadProviding {
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         switch result {
         case .unchanged: return
-        case .changed: selectionsInvalid = true; throw DownloadIssue.reselectRequired
+        case .changed: latchInvalidSelections(); throw DownloadIssue.reselectRequired
         case .unknown: throw DownloadIssue.stateUnknown
         }
     }
@@ -168,7 +197,7 @@ public actor DownloadQueue: DownloadProviding {
     }
     private func advance(owning lease: UUID? = nil) async {
         guard control?.id == lease else { return }
-        guard !paused, !selectionsInvalid, active == nil, !ending,
+        guard !paused, !selectionsInvalid, active == nil, !ending, ledger.snapshot.unresolvedFailures == 0,
               let item = ledger.items.first(where: { $0.state == .waiting }) else { return }
         let token = UUID()
         active = item.id; attempt = token; starting = true; cancellationRequested = false; terminalStarted = false

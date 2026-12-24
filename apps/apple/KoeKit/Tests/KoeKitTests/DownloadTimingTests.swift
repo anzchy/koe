@@ -55,4 +55,18 @@ func downloadDoneFrame(_ count: UInt32 = 73) throws -> Data { try Frame(command:
         try receiver.feed(downloadDoneFrame(), at: .seconds(72 * 9 + 1))
         #expect(try receiver.finishWindow(at: .seconds(72 * 9 + 2)).byteCount == 73)
     }
+    @Test func duplicateAtFourthSecondAfterFullCoverageStillTimesOutAtFifthSecond() throws {
+        let root = downloadPrivateRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = try SyntheticHex.decode(downloadContract().expected_hex)
+        let receiver = try DownloadReception(request: downloadRequest(), directory: DownloadDirectory(root: root))
+        try receiver.feed(downloadSizeFrame() + downloadDataFrame(raw, end: 73), at: .zero)
+        try receiver.feed(downloadDataFrame(raw, end: 73), at: .seconds(4))
+        #expect(receiver.received == 73)
+        #expect(receiver.deadline == .seconds(5))
+        #expect(throws: DownloadIssue.completionTimeout) { try receiver.checkTime(at: .seconds(5)) }
+        #expect(throws: DownloadIssue.completionTimeout) { try receiver.feed(downloadDoneFrame(), at: .seconds(5)) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
 }
