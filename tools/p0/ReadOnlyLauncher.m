@@ -8,7 +8,8 @@
 #include <unistd.h>
 #include "LaunchConfig.h"
 
-static BOOL archivePriorResult(void) {
+static BOOL archivePriorResult(NSString **preservedPath) {
+    if (preservedPath) *preservedPath = nil;
     NSString *path = @RESULT_PATH;
     struct stat info;
     if (lstat(path.fileSystemRepresentation, &info) != 0) return errno == ENOENT;
@@ -56,16 +57,34 @@ static BOOL archivePriorResult(void) {
     if (descriptor < 0) return NO;
     int synced = fsync(descriptor);
     close(descriptor);
+    if (synced == 0 && preservedPath) *preservedPath = copy;
     return synced == 0;
 }
 
-static void failureResult(NSString *reason) {
-    NSDictionary *payload = @{@"schema": @RESULT_SCHEMA, @"status": @"BLOCKED",
-                               @"reason": reason, @"audio_downloaded": @NO};
+static void failureResult(NSString *reason, BOOL pythonStarted) {
+    NSString *preserved = nil;
+    NSString *destination = @RESULT_PATH;
+    BOOL archived = !pythonStarted || archivePriorResult(&preserved);
+    NSMutableDictionary *payload = [@{@"schema": @RESULT_SCHEMA, @"status": @"BLOCKED",
+        @"reason": reason, @"audio_downloaded": pythonStarted ? (id)NSNull.null : (id)@NO} mutableCopy];
+    if (pythonStarted) {
+        // Python may already have saved a copy, or may not have written any
+        // result. Preserve opaque evidence without claiming either outcome.
+        payload[@"preserved_result_scope"] = @"unverified_pre_failure_result";
+        if (preserved) payload[@"preserved_result"] = preserved;
+        if (!archived) {
+            // Never overwrite possible current-copy evidence when archiving
+            // fails. Report the launcher failure separately and exit nonzero.
+            NSString *name = [NSString stringWithFormat:@"launcher-error-%@.json", NSUUID.UUID.UUIDString];
+            destination = [[destination stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
+            payload[@"archive_failed"] = @YES;
+            payload[@"result_preserved_in_place"] = @YES;
+        }
+    }
     NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:NSJSONWritingPrettyPrinted error:nil];
-    [data writeToFile:@RESULT_PATH options:NSDataWritingAtomic error:nil];
+    [data writeToFile:destination options:NSDataWritingAtomic error:nil];
     [[NSFileManager defaultManager] setAttributes:@{NSFilePosixPermissions: @0600}
-                                   ofItemAtPath:@RESULT_PATH error:nil];
+                                   ofItemAtPath:destination error:nil];
 }
 
 int main(void) {
@@ -75,11 +94,11 @@ int main(void) {
         freopen("/dev/null", "w", stderr);
         // Preserve even interrupted/unknown previous results before any state
         // write or initialization failure. Archive failure leaves the old file.
-        if (!archivePriorResult()) return 3;
+        if (!archivePriorResult(NULL)) return 3;
         NSBundle *bundle = [NSBundle mainBundle];
         if (![[bundle bundleIdentifier] isEqualToString:@BUNDLE_ID] ||
             ![bundle objectForInfoDictionaryKey:@"NSBluetoothAlwaysUsageDescription"]) {
-            failureResult(@"APP_USAGE_DESCRIPTION_MISSING");
+            failureResult(@"APP_USAGE_DESCRIPTION_MISSING", NO);
             return 3;
         }
         PyConfig config;
@@ -93,24 +112,24 @@ int main(void) {
         if (!PyStatus_Exception(status)) status = Py_InitializeFromConfig(&config);
         PyConfig_Clear(&config);
         if (PyStatus_Exception(status)) {
-            failureResult(@"PYTHON_EMBED_INITIALIZATION_FAILED");
+            failureResult(@"PYTHON_EMBED_INITIALIZATION_FAILED", NO);
             return 3;
         }
         int code = PyRun_SimpleString(PY_BOOTSTRAP);
         if (code != 0) {
-            failureResult(@"PYTHON_BOOTSTRAP_FAILED");
+            failureResult(@"PYTHON_BOOTSTRAP_FAILED", YES);
             return 3;
         }
         PyObject *mainModule = PyImport_AddModule("__main__");
         PyObject *value = mainModule ? PyDict_GetItemString(PyModule_GetDict(mainModule), "_koe_exit_code") : NULL;
         if (!value || !PyLong_Check(value) || PyBool_Check(value)) {
-            failureResult(@"PYTHON_BUSINESS_RETURN_INVALID");
+            failureResult(@"PYTHON_BUSINESS_RETURN_INVALID", YES);
             return 3;
         }
         long businessCode = PyLong_AsLong(value);
         if (PyErr_Occurred() || businessCode < 0 || businessCode > 255) {
             PyErr_Clear();
-            failureResult(@"PYTHON_BUSINESS_RETURN_INVALID");
+            failureResult(@"PYTHON_BUSINESS_RETURN_INVALID", YES);
             return 3;
         }
         // No interpreter finalization: avoid racing callback teardown at exit.
