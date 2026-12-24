@@ -6,6 +6,19 @@
   var root = document.documentElement;
   var RATES = ['0.75×', '1.0×', '1.25×', '1.5×', '2.0×'];
 
+  // ---- URL 参数（供 journey-map 以缩放 iframe 嵌入各屏：?embed=1&mode=dark） ----
+  // 仅影响呈现：embed 隐藏原型页外壳与悬浮切换器，mode 覆盖本次深浅色且不写 localStorage，
+  // 不改变任何屏幕 .mac 窗口的布局（便于导入 Figma / Claude design）。
+  var params = {};
+  try {
+    (location.search.slice(1) + '&' + location.hash.slice(1)).split('&').forEach(function (kv) {
+      var p = kv.split('=');
+      if (p[0]) params[p[0]] = decodeURIComponent(p[1] || '');
+    });
+  } catch (e) {}
+  var isEmbed = params.embed === '1' || params.embed === 'true';
+  var urlMode = (params.mode === 'dark' || params.mode === 'light') ? params.mode : null;
+
   function getSaved(key, fallback) {
     try { return localStorage.getItem(key) || fallback; } catch (e) { return fallback; }
   }
@@ -447,10 +460,18 @@
   });
 
   function init() {
-    setMode(initMode);
-    setWin(initWin);
-    setFontSize(initFont);
-    mountSwitcher();
+    if (isEmbed) {
+      document.body.classList.add('embed');
+      // 直接设 data-mode，不经 setMode，避免 iframe 覆盖用户保存的深浅色偏好
+      root.dataset.mode = urlMode || initMode;
+      setWin(initWin);
+      setFontSize(initFont);
+    } else {
+      setMode(initMode);
+      setWin(initWin);
+      setFontSize(initFont);
+      mountSwitcher();
+    }
     initJourney();
     initPlaybar();
     initMenus();
