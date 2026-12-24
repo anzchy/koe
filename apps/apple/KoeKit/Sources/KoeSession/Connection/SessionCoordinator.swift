@@ -114,22 +114,44 @@ public actor SessionCoordinator: SessionProviding {
                     throw ConnectionIssue.scanTimeout
                 }
                 try check(operation)
-                let filtered = result.filter { ($0.name ?? "").hasPrefix("Get-") || $0.companyID == 0x544a }
+                // Identify candidate ids first, then retain ALL observations of
+                // each id, including evidence delivered before its name/company.
+                let candidateIDs = Set(result.filter {
+                    ($0.name ?? "").hasPrefix("Get-") || $0.companyID == 0x544a
+                }.map(\.id))
                 var unique: [UUID: AdvertisedCard] = [:]
-                for candidate in filtered {
-                    if let old = unique[candidate.id], old != candidate { throw ConnectionIssue.identityConflict }
-                    unique[candidate.id] = candidate
+                var order: [UUID] = []
+                for candidate in result where candidateIDs.contains(candidate.id) {
+                    if let old = unique[candidate.id] {
+                        unique[candidate.id] = try supplement(old, with: candidate)
+                    } else {
+                        order.append(candidate.id)
+                        unique[candidate.id] = candidate
+                    }
                 }
                 if !unique.isEmpty {
-                    candidates = filtered.reduce(into: []) { result, card in
-                        if !result.contains(where: { $0.id == card.id }) { result.append(card) }
-                    }
+                    candidates = order.compactMap { unique[$0] }
                     active = nil; publish(.selectionRequired(count: candidates.count))
                     return candidates
                 }
             }
             throw ConnectionIssue.noDevice
         } catch { throw await fail(error, operation: operation) }
+    }
+
+    private func supplement(_ previous: AdvertisedCard, with incoming: AdvertisedCard) throws -> AdvertisedCard {
+        guard previous.id == incoming.id else { throw ConnectionIssue.identityConflict }
+        func field<Value: Equatable>(_ known: Value?, _ observed: Value?) throws -> Value? {
+            if let known, let observed, known != observed { throw ConnectionIssue.identityConflict }
+            return known ?? observed
+        }
+        // Manufacturer data is opaque evidence here: supplement a missing
+        // payload, but never splice or reinterpret conflicting identity/version
+        // bytes. Firmware/layout verification remains a separate connect gate.
+        return try AdvertisedCard(id: previous.id,
+            name: field(previous.name, incoming.name),
+            companyID: field(previous.companyID, incoming.companyID),
+            manufacturerData: field(previous.manufacturerData, incoming.manufacturerData))
     }
 
     public func connect(to selection: UUID? = nil, keys: SessionKeyMaterial?, expectedIdentity: IdentityEvidence? = nil) async throws -> SessionContext {

@@ -50,6 +50,32 @@ private actor SessionFullWindowAdapter: ConnectionAdapter {
 }
 
 @Suite struct SessionScanBoundaryTests {
+    @Test func obsoleteWindowCannotSupplementOrConflictWithTheNewWindow() async throws {
+        let current = SessionEvidenceTests.card()
+        let obsolete = AdvertisedCard(id: current.id, name: "Get-Obsolete", companyID: current.companyID,
+                                      manufacturerData: current.manufacturerData)
+        let clock = SessionManualClock(), adapter = SessionFullWindowAdapter(results: [[], [current]])
+        let manager = try SessionCoordinator(adapter: adapter, clock: clock)
+        let discovering = Task { try await manager.discover() }; defer { discovering.cancel() }
+        try await sessionEventually {
+            let started = await adapter.ready()
+            let deadlines = await clock.deadlines()
+            return started && deadlines == [.seconds(15)]
+        }
+        let oldCallback = try await adapter.discoveryCallback(obsolete)
+        await clock.advance(.seconds(15))
+        try await sessionEventually {
+            let calls = await adapter.count()
+            let registered = await clock.deadlines().contains(.seconds(30))
+            return calls == 2 && registered
+        }
+        oldCallback()
+        await clock.advance(.seconds(15))
+        #expect(try await discovering.value == [current])
+        #expect(await manager.status() == .selectionRequired(count: 1))
+        #expect(await adapter.count() == 2)
+    }
+
     @Test func fullFifteenSecondWindowCandidatesRemainUsable() async throws {
         let card = SessionEvidenceTests.card()
         let clock = SessionManualClock(), adapter = SessionFullWindowAdapter(results: [[]])
