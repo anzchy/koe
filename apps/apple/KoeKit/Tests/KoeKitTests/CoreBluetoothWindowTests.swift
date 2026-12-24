@@ -4,6 +4,17 @@ import KoeProtocol
 @testable import KoeTransport
 
 @Suite struct CoreBluetoothWindowTests {
+    @Test func knownPushesAreNotListResponsesAndMayBeFragmentedOrCoalesced() throws {
+        let generation = UUID()
+        var window = try BluetoothReadWindow(generation: generation, command: 0x43, body: Data([1,0,0,0,5,0,0,0]))
+        let first = try Frame(command: 0x0140, body: Data([7])).encoded()
+        let second = try Frame(command: 0x0150, body: Data([1,2,3])).encoded()
+        let list = try Frame(command: 0x43, body: Data("1,a,20260101000000,73;".utf8)).encoded()
+        try window.append(BluetoothPacket(generation: generation, bytes: first.prefix(5)))
+        try window.append(BluetoothPacket(generation: generation, bytes: Data(first.dropFirst(5)) + list + second))
+        #expect(try window.finish(windowEnded: true) == [list])
+    }
+
     @Test func responseFrameAndBodyBudgetsCannotBeBypassedByRepeatedFrames() throws {
         let generation = UUID()
         var window = try BluetoothReadWindow(generation: generation, command: 0x42, body: Data())
@@ -149,5 +160,83 @@ private final class OfflineOwnedConnection: BluetoothOwnedConnection {
         await #expect(throws: CancellationError.self) { try await acquisition.value }
         #expect(lifecycle.manager == nil && lifecycle.connection == nil && lifecycle.discovered.isEmpty)
         #expect(!lifecycle.accepts(manager: manager) && !lifecycle.permits(peer))
+    }
+}
+
+@Suite struct CoreBluetoothPushTests {
+    @Test(arguments: [1, 4, 8, 11])
+    func idlePushCanCrossRequestBoundaryWithoutBecomingAResponse(split: Int) throws {
+        let generation = UUID(), body = Data([1,0,0,0,5,0,0,0])
+        var receiver = BluetoothControlReceiver(generation: generation)
+        let first = try Frame(command: 0x0140, body: Data([1,2,3])).encoded()
+        let second = try Frame(command: 0x0150, body: Data([4])).encoded()
+        try receiver.append(BluetoothPacket(generation: generation, bytes: first.prefix(split)))
+        try receiver.beginWindow(command: 0x43, body: body)
+        let list = try Frame(command: 0x43, body: Data("1,a,20260101000000,73;".utf8)).encoded()
+        try receiver.append(BluetoothPacket(generation: generation, bytes: Data(first.dropFirst(split)) + second + list))
+        #expect(try receiver.finishWindow(windowEnded: true) == [list])
+        try receiver.append(BluetoothPacket(generation: generation, bytes: second)) // outside the ended window
+        try receiver.finishStream()
+    }
+    @Test func idleKnownPushesDoNotProveAListOrConsumeAResponseSlot() throws {
+        let generation = UUID()
+        var receiver = BluetoothControlReceiver(generation: generation)
+        for command: UInt16 in [0x0140, 0x0150] {
+            try receiver.append(BluetoothPacket(generation: generation, bytes: Frame(command: command).encoded()))
+        }
+        try receiver.finishStream()
+        try receiver.beginWindow(command: 0x42, body: Data())
+        #expect(throws: ProtocolFailure.timeout) { try receiver.finishWindow(windowEnded: true) }
+        #expect(throws: ProtocolFailure.timeout) {
+            try receiver.append(BluetoothPacket(generation: generation, bytes: Frame(command: 0x42).encoded()))
+        }
+    }
+    @Test(arguments: [UInt16(0x0545), 0x0543, 0x0044, 0x0045, 0x0046, 0x0047, 0x0043, 0x0050, 0x9999], [false, true])
+    func onlyTwoExactPushCommandsAreIgnored(command: UInt16, active: Bool) throws {
+        let generation = UUID()
+        var receiver = BluetoothControlReceiver(generation: generation)
+        if active { try receiver.beginWindow(command: 0x42, body: Data()) }
+        let good = try Frame(command: 0x0140).encoded()
+        try receiver.append(BluetoothPacket(generation: generation, bytes: good))
+        #expect(throws: BluetoothFailure.unexpectedResponse) {
+            try receiver.append(BluetoothPacket(generation: generation, bytes: Frame(command: command).encoded()))
+        }
+        #expect(throws: BluetoothFailure.unexpectedResponse) { try receiver.finishStream() }
+    }
+    @Test(arguments: [false, true])
+    func knownPushStillRequiresCRCDeclaredLengthAndMatchingPhysicalEpoch(active: Bool) throws {
+        let generation = UUID()
+        func receiver() throws -> BluetoothControlReceiver {
+            var r = BluetoothControlReceiver(generation: generation)
+            if active { try r.beginWindow(command: 0x42, body: Data()) }; return r
+        }
+        var damaged = try Frame(command: 0x0140, body: Data([7])).encoded(); damaged[8] ^= 1
+        var crc = try receiver()
+        #expect(throws: ProtocolFailure.badCRC) { try crc.append(BluetoothPacket(generation: generation, bytes: damaged)) }
+        #expect(throws: ProtocolFailure.badCRC) { try crc.finishStream() }
+        var truncated = try receiver()
+        try truncated.append(BluetoothPacket(generation: generation, bytes: Frame(command: 0x0150).encoded().dropLast()))
+        #expect(throws: ProtocolFailure.truncated) { try truncated.finishStream() }
+        var oversized = try receiver()
+        #expect(throws: ProtocolFailure.oversizedBody) {
+            try oversized.append(BluetoothPacket(generation: generation, bytes: Data([0xfc,0xfc,0xfc,0xfc,0x40,1,1,32])))
+        }
+        var stale = try receiver()
+        #expect(throws: BluetoothFailure.staleGeneration) {
+            try stale.append(BluetoothPacket(generation: UUID(), bytes: Frame(command: 0x0140).encoded()))
+        }
+    }
+    @Test func ignoredPushesRemainInsideFrameAndBodyBudgets() throws {
+        let generation = UUID()
+        var count = BluetoothControlReceiver(generation: generation)
+        let packet = BluetoothPacket(generation: generation, bytes: try Frame(command: 0x0140).encoded())
+        for _ in 0..<16 { try count.append(packet) }
+        try count.finishStream()
+        #expect(throws: BluetoothFailure.responseLimit) { try count.append(packet) }
+        var body = BluetoothControlReceiver(generation: generation)
+        let large = BluetoothPacket(generation: generation, bytes: try Frame(command: 0x0150, body: Data(repeating: 0, count: 8192)).encoded())
+        for _ in 0..<4 { try body.append(large) }
+        try body.finishStream()
+        #expect(throws: BluetoothFailure.responseLimit) { try body.append(large) }
     }
 }

@@ -42,44 +42,68 @@ public protocol BluetoothRadio: Sendable {
     func connect(id: UUID, generation: UUID) async throws -> any BluetoothConnection
 }
 
-// Pure receive boundary shared by the native driver and offline tests. Every
-// byte belongs to a physical epoch; no command or wrong-epoch data is discarded
-// as if it proved a complete list. Unexpected frames (including late download
-// frames/errors) fail closed, even after one or more successful frames.
-public struct BluetoothReadWindow: Sendable {
+// One decoder per physical epoch, shared by idle and request phases. Only
+// fully validated 0x0140/0x0150 pushes are ignored. They consume the same byte,
+// frame and body budgets and can never become request responses or list rows.
+struct BluetoothControlReceiver: Sendable {
     private let generation: UUID
-    private let command: UInt16
+    private var command: UInt16?
+    private var usedWindow = false
     private var decoder = FrameDecoder()
     private var responses: [Data] = []
     private var byteCount = 0
     private var bodyCount = 0
+    private var frameCount = 0
     private var failure: (any Error)?
-    public init(generation: UUID, command: UInt16, body: Data) throws {
+    init(generation: UUID) { self.generation = generation }
+    mutating func beginWindow(command: UInt16, body: Data) throws {
+        if let failure { throw failure }
         try ReadOnlyCommandPolicy.validate(command: command, body: body)
-        self.generation = generation; self.command = command
+        guard !usedWindow else { throw BluetoothFailure.busy }
+        usedWindow = true; self.command = command
+        // Keep the decoder and budgets: an idle push fragmented across this
+        // boundary must still be checked, never dropped or relabelled.
     }
-    public mutating func append(_ packet: BluetoothPacket) throws {
+    mutating func append(_ packet: BluetoothPacket) throws {
         if let failure { throw failure }
         do {
             guard packet.generation == generation else { throw BluetoothFailure.staleGeneration }
             byteCount += packet.bytes.count
             guard byteCount <= ReceiveLimits.maximumWindowBodyBytes + 12 * ReceiveLimits.maximumWindowFrames else { throw BluetoothFailure.responseLimit }
             for frame in try decoder.append(packet.bytes) {
-                bodyCount += frame.body.count
-                guard bodyCount <= ReceiveLimits.maximumWindowBodyBytes else { throw BluetoothFailure.responseLimit }
-                guard frame.command == command else { throw BluetoothFailure.unexpectedResponse }
+                frameCount += 1; bodyCount += frame.body.count
+                guard frameCount <= ReceiveLimits.maximumWindowFrames,
+                      bodyCount <= ReceiveLimits.maximumWindowBodyBytes else { throw BluetoothFailure.responseLimit }
+                if frame.command == 0x0140 || frame.command == 0x0150 { continue }
+                guard let command, frame.command == command else { throw BluetoothFailure.unexpectedResponse }
                 responses.append(try frame.encoded())
-                guard responses.count <= ReceiveLimits.maximumWindowFrames else { throw BluetoothFailure.responseLimit }
             }
         } catch { failure = error; throw error }
     }
-    public mutating func finish(windowEnded: Bool) throws -> [Data] {
+    mutating func finishWindow(windowEnded: Bool) throws -> [Data] {
         if let failure { throw failure }
-        guard windowEnded else { throw BluetoothFailure.incompleteWindow }
-        try decoder.finish()
-        guard !responses.isEmpty else { throw ProtocolFailure.timeout }
+        guard windowEnded, command != nil else { throw BluetoothFailure.incompleteWindow }
+        try finishStream()
+        guard !responses.isEmpty else { failure = ProtocolFailure.timeout; command = nil; throw ProtocolFailure.timeout }
+        command = nil
         return responses
     }
+    mutating func finishStream() throws {
+        if let failure { throw failure }
+        do { try decoder.finish() } catch { failure = error; throw error }
+    }
+}
+
+// Public request boundary retained for callers/tests; the native driver owns
+// the same receiver from subscription time, so idle pushes use identical rules.
+public struct BluetoothReadWindow: Sendable {
+    private var receiver: BluetoothControlReceiver
+    public init(generation: UUID, command: UInt16, body: Data) throws {
+        receiver = BluetoothControlReceiver(generation: generation)
+        try receiver.beginWindow(command: command, body: body)
+    }
+    public mutating func append(_ packet: BluetoothPacket) throws { try receiver.append(packet) }
+    public mutating func finish(windowEnded: Bool) throws -> [Data] { try receiver.finishWindow(windowEnded: windowEnded) }
 }
 
 // Queue-confined native resource ownership, deliberately independent of any
@@ -164,9 +188,9 @@ final class BluetoothDriverLifecycle<Manager: AnyObject, Peer: AnyObject, Connec
         guard permits(peer) else { throw BluetoothFailure.staleGeneration }
         let waiting = waitingConnect; waitingConnect = nil; return waiting
     }
-    @discardableResult func disconnected(generation: UUID) -> Bool {
+    @discardableResult func disconnected(generation: UUID, error: any Error = BluetoothFailure.disconnected) -> Bool {
         guard let owned = connection, owned.generation == generation else { return false }
-        connection = nil; owned.closing = true; owned.pending.finish(BluetoothFailure.disconnected)
+        connection = nil; owned.closing = true; owned.pending.finish(error)
         return true
     }
     func retire(_ error: any Error, resolution: BluetoothAvailability? = nil,
