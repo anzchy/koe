@@ -19,6 +19,10 @@ private actor PresentationRuntime: ProbeModelRuntime {
     var current: SessionContext?
     var held: String?
     var pending: CheckedContinuation<Void, Never>?
+    var disconnectHeld = false
+    var disconnectWaiters: [CheckedContinuation<Void, Never>] = []
+    var disconnectCalls = 0
+    var disconnectReturns = 0
     init(session: SessionContext, result: ListingReadResult) { self.session = session; self.result = result; current = session }
     func states() -> AsyncStream<ConnectionStatus> { events.stream }
     func currentSession() throws -> SessionContext { guard let current else { throw SessionFailure.unavailable }; return current }
@@ -35,7 +39,19 @@ private actor PresentationRuntime: ProbeModelRuntime {
     func discover() async -> [AdvertisedCard] { await wait("scan"); return [card] }
     func connect(_ id: UUID, device: String, transport: String) async { await wait("connect") }
     func refresh() async -> ListingReadResult { await wait("list"); return result }
-    func disconnect() { emit(.disconnected) }
+    func holdDisconnect() { disconnectHeld = true }
+    func disconnectRegistered() -> Bool { !disconnectWaiters.isEmpty }
+    func disconnectCounts() -> (Int, Int) { (disconnectCalls, disconnectReturns) }
+    func releaseDisconnect() {
+        disconnectHeld = false
+        let waiting = disconnectWaiters; disconnectWaiters.removeAll()
+        for c in waiting { c.resume() }
+    }
+    func disconnect() async {
+        disconnectCalls += 1; emit(.disconnected)
+        if disconnectHeld { await withCheckedContinuation { disconnectWaiters.append($0) } }
+        disconnectReturns += 1
+    }
 }
 @MainActor private func presentationEventually(_ condition: @MainActor () async -> Bool) async throws {
     for _ in 0..<10000 { if await condition() { return }; await Task.yield() }
@@ -47,13 +63,82 @@ private actor PresentationRuntime: ProbeModelRuntime {
     let result = try await RecordingListing(sessions: SessionStub(context: session), adapter: PresentationList()).refresh()
     let runtime = PresentationRuntime(session: session, result: result), model = ProbeModel(runtime: runtime)
     model.confirmed = true; model.selected = await runtime.card.id
-    await model.observe(); model.connect(); await model.waitForOperation(); await runtime.emit(.ready)
+    await model.observe(); model.scan(); await model.waitForOperation(); model.connect(); await model.waitForOperation(); await runtime.emit(.ready)
     try await presentationEventually { model.ready }
     model.list(); await model.waitForOperation()
     try #require(model.summary.contains("当次清单完整"))
     return (model, runtime)
 }
 @Suite @MainActor struct ProbeModelTests {
+    @Test(arguments: [false, true])
+    func cancelClearsImmediatelyAndStaysBusyUntilDisconnectAndPriorOperationFinish(heldList: Bool) async throws {
+        let (model, runtime) = try await preparedPresentation()
+        try #require(!model.candidates.isEmpty && model.selected != nil)
+        model.deviceKey = "SYNTHETIC-INPUT"; model.transportKey = "SYNTHETIC-INPUT"
+        if heldList {
+            await runtime.hold("list"); model.list()
+            try await presentationEventually { await runtime.registered() }
+        }
+        await runtime.holdDisconnect()
+        let cancelling = Task { @MainActor in await model.cancel() }
+        try await presentationEventually { await runtime.disconnectRegistered() }
+        // Acknowledge the terminal event while the disconnect method is still
+        // held; readiness alone would also be false before consume executes.
+        try await presentationEventually { model.status.hasPrefix("已断开") }
+        #expect(model.busy && !model.ready)
+        #expect(model.deviceKey.isEmpty && model.transportKey.isEmpty)
+        #expect(model.candidates.isEmpty && model.selected == nil)
+        #expect(model.rows.isEmpty && !model.summary.contains("当次清单完整"))
+        await runtime.emit(.failed(.interrupted))
+        try await presentationEventually { model.status == ProbeModel.message(.interrupted) }
+        #expect(model.busy)
+        let cancellingStatus = model.status
+        model.scan()
+        #expect(model.busy && model.status == cancellingStatus)
+        await runtime.releaseDisconnect()
+        if heldList {
+            try await presentationEventually { await runtime.disconnectCounts().1 == 1 }
+            #expect(model.busy) // the cancelled, noncooperating list still owns cleanup
+            await runtime.release()
+        }
+        await cancelling.value
+        #expect(!model.busy && !model.ready)
+        #expect(model.deviceKey.isEmpty && model.transportKey.isEmpty)
+        #expect(model.candidates.isEmpty && model.selected == nil)
+    }
+
+    @Test func repeatedCancelsShareCleanupAndLaterCancelStartsAFreshCleanup() async throws {
+        let (model, runtime) = try await preparedPresentation()
+        model.deviceKey = "SYNTHETIC-INPUT"; model.transportKey = "SYNTHETIC-INPUT"
+        await runtime.hold("list"); model.list()
+        try await presentationEventually { await runtime.registered() }
+        await runtime.holdDisconnect()
+        let first = Task { @MainActor in await model.cancel() }
+        try await presentationEventually { await runtime.disconnectRegistered() }
+        try await presentationEventually { model.status.hasPrefix("已断开") }
+        var enteredSecond = false
+        let second = Task { @MainActor in enteredSecond = true; await model.cancel() }
+        try await presentationEventually { enteredSecond }
+        #expect(model.busy)
+        await runtime.releaseDisconnect()
+        try await presentationEventually { await runtime.disconnectCounts().1 >= 1 }
+        #expect(model.busy)
+        await runtime.release()
+        await first.value; await second.value
+        #expect(await runtime.disconnectCounts().0 == 1)
+        #expect(!model.busy && model.candidates.isEmpty && model.selected == nil)
+        #expect(model.deviceKey.isEmpty && model.transportKey.isEmpty)
+        model.scan(); await model.waitForOperation()
+        try #require(!model.candidates.isEmpty)
+        await runtime.holdDisconnect()
+        let later = Task { @MainActor in await model.cancel() }
+        try await presentationEventually { await runtime.disconnectRegistered() }
+        #expect(model.busy && model.candidates.isEmpty && model.selected == nil)
+        await runtime.releaseDisconnect(); await later.value
+        #expect(await runtime.disconnectCounts().0 == 2)
+        #expect(!model.busy && model.candidates.isEmpty && model.selected == nil)
+    }
+
     @Test func connectCompletionAloneCannotDeclareReadiness() async throws {
         let (model, runtime) = try await preparedPresentation()
         model.connect(); await model.waitForOperation()

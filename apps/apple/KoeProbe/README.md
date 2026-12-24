@@ -115,3 +115,19 @@ git diff --check
 | 差异及新增模型/测试文件空白检查 | 通过 |
 
 实际 Swift 6.4.4、Xcode 27.3 (27C47)，SDK 27.3。主动通知容忍仅依据仓库资料和离线合成测试，不代表已在真卡上证明。没有实例化真实 manager、启动 app、连接设备或读取凭证/录音；真实 26 系统/SDK、TCC、原生时序和真卡列全清单仍待验收，#15 不关闭。没有暂存、提交、推送或 GitHub 操作。
+
+## #22 R3 离线整改（基线 91cbf9c5f2716411b24e73650503fd90a3c7d864）
+
+仅修改 `Core/ProbeModel.swift`、`Tests/ProbeModelTests.swift` 和本说明。开始取消时同步清空输入、候选和选择并撤销旧呈现；取消期间 failed/disconnected 只失效 lease、ready 和旧摘要，不改变取消令牌或提前释放 busy。单一收尾任务等待 runtime.disconnect 和先前操作均结束后再释放 busy；重复取消等待同一任务，不重复发起 disconnect。收尾结束后新的取消可以正常建立自己的收尾任务。
+
+使用可控合成 runtime：disconnect 先发 disconnected 再挂起，另覆盖其间 failed、挂起 list、禁止提前开始扫描、重复取消及之后的新取消。RED 实际产生 18 处失败；修复后全部通过，不使用短 sleep 或真实蓝牙对象。
+
+| 最终验证命令（沿用私有输出目录及 Swift 6 严格并发参数） | 结果 |
+|---|---|
+| `swift test --package-path apps/apple/KoeKit` | 当前基线全量 201 项、60 套件通过 |
+| `swift test --package-path apps/apple/KoeProbe` | 20 项、5 套件通过 |
+| `xcodegen generate` + `xcodebuild … build CODE_SIGNING_ALLOWED=NO` | Mac app 真实构建成功，未启动 |
+| iOS `arm64-apple-ios26.0-simulator` 共享包编译 | 成功，SDK 27.3，未运行模拟器 |
+| `git diff --check` | 通过 |
+
+本轮独立日志目录：`/private/tmp/koe-22-r3-3qmqpjon/`，分别保留 red、kit-tests、probe-tests、app-build 和 ios 日志。实际 Xcode 27.3 / Swift 6.4.4；没有声称在真实 26 OS/SDK 运行。未接触硬件、凭证或录音，未启动 app、实例化真实 manager、暂存、提交或推送。原 #15 现场验收仍待执行，不关闭。

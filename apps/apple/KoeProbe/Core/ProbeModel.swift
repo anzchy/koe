@@ -38,6 +38,7 @@ extension ProbeRuntime: ProbeModelRuntime {
     private let runtime: (any ProbeModelRuntime)?
     @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private var cancellation: Task<Void, Never>?
     private var active: Operation?
     private var revision: UInt64 = 0
     private var lease: SessionContext?
@@ -45,14 +46,21 @@ extension ProbeRuntime: ProbeModelRuntime {
         self.runtime = runtime
         if runtime == nil { status = "初始化失败；未访问蓝牙。" }
     }
-    deinit { observation?.cancel(); operation?.cancel() }
+    deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel() }
     func waitForOperation() async { await operation?.value }
     private func clearClaim() {
         rows = []; summary = "当前清单未确认；先前结果不可沿用。存储尾字段含义未知；无下载授权。"
     }
+    private func clearInputsAndSelection() {
+        deviceKey = ""; transportKey = ""; candidates = []; selected = nil
+    }
     private func endSession(_ message: String) {
+        lease = nil; ready = false; clearClaim(); status = message
+        // A terminal session event does not prove that disconnect and the
+        // previous operation have drained. Only the cancel owner releases busy.
+        guard active?.kind != .cancel else { return }
         revision &+= 1; active = nil; operation?.cancel()
-        lease = nil; ready = false; busy = false; clearClaim(); status = message
+        busy = false
     }
     private func accepts(_ token: Operation) -> Bool { active?.id == token.id && revision == token.revision }
     private func begin(_ kind: Kind) -> Operation {
@@ -63,7 +71,9 @@ extension ProbeRuntime: ProbeModelRuntime {
         case .scan: lease = nil; ready = false; candidates = []; selected = nil; status = "正在开始只读扫描；当次清单未确认。"
         case .connect: lease = nil; ready = false; status = "正在连接所选设备；当次清单未确认。"
         case .list: status = "正在读取并核对当次清单。"
-        case .cancel: lease = nil; ready = false; status = "正在断开；先前清单不可沿用。"
+        case .cancel:
+            lease = nil; ready = false; clearInputsAndSelection()
+            status = "正在断开；先前清单不可沿用。"
         }
         return token
     }
@@ -169,12 +179,21 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     public func cancel() async {
+        if let cancellation {
+            clearInputsAndSelection()
+            await cancellation.value
+            return
+        }
         let previous = operation
         previous?.cancel()
         let token = begin(.cancel)
-        await runtime?.disconnect(); await previous?.value
-        guard accepts(token) else { return }
-        active = nil; busy = false; candidates = []; selected = nil
-        deviceKey = ""; transportKey = ""; clearClaim(); status = "已断开；先前清单不可沿用。"
+        let draining = Task { [self] in
+            await runtime?.disconnect(); await previous?.value
+            guard accepts(token) else { return }
+            clearInputsAndSelection(); clearClaim(); status = "已断开；先前清单不可沿用。"
+            active = nil; operation = nil; cancellation = nil; busy = false
+        }
+        cancellation = draining
+        await draining.value
     }
 }
