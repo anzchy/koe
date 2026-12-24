@@ -1,0 +1,548 @@
+{
+  "schema": "koe-p0-v1",
+  "provenance": "synthetic container bytes; no device, credential or audio material",
+  "expected_hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64",
+  "expected_sha256": "7acf758fc9b0ff8b47eeec0e5ec80039cd3b14ec6217a755a9db5832d8bdab0d",
+  "downloads": [
+    {
+      "id": "normal",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7bfcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": true
+    },
+    {
+      "id": "fragmented-bytewise",
+      "notifications": [
+        "fc",
+        "fc",
+        "fc",
+        "fc",
+        "45",
+        "02",
+        "04",
+        "00",
+        "49",
+        "00",
+        "00",
+        "00",
+        "c9",
+        "44",
+        "56",
+        "48",
+        "fc",
+        "fc",
+        "fc",
+        "fc",
+        "45",
+        "03",
+        "4d",
+        "00",
+        "49",
+        "00",
+        "00",
+        "00",
+        "4f",
+        "67",
+        "67",
+        "53",
+        "00",
+        "02",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "7b",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "af",
+        "7e",
+        "e9",
+        "fe",
+        "01",
+        "0e",
+        "63",
+        "6f",
+        "6e",
+        "74",
+        "61",
+        "69",
+        "6e",
+        "65",
+        "72",
+        "2d",
+        "74",
+        "65",
+        "73",
+        "74",
+        "4f",
+        "67",
+        "67",
+        "53",
+        "00",
+        "04",
+        "80",
+        "bb",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "00",
+        "7b",
+        "00",
+        "00",
+        "00",
+        "01",
+        "00",
+        "00",
+        "00",
+        "a6",
+        "e2",
+        "34",
+        "ce",
+        "01",
+        "03",
+        "65",
+        "6e",
+        "64",
+        "ed",
+        "fc",
+        "2b",
+        "7b",
+        "fc",
+        "fc",
+        "fc",
+        "fc",
+        "45",
+        "04",
+        "04",
+        "00",
+        "49",
+        "00",
+        "00",
+        "00",
+        "f3",
+        "71",
+        "86",
+        "2b"
+      ],
+      "accept": true
+    },
+    {
+      "id": "out-of-order",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc4503290049000000722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64a0439edb",
+        "fcfcfcfc45032800240000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e6502dcdfbf",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": true
+    },
+    {
+      "id": "identical-overlap",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": true
+    },
+    {
+      "id": "missing-crc",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7bfcfcfcfc4504040049000000"
+      ],
+      "accept": false
+    },
+    {
+      "id": "bad-crc",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7a",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "truncated-header",
+      "notifications": [
+        "fcfcfcfc450204"
+      ],
+      "accept": false
+    },
+    {
+      "id": "malicious-length",
+      "notifications": [
+        "fcfcfcfc4503ffff"
+      ],
+      "accept": false
+    },
+    {
+      "id": "wrong-magic",
+      "notifications": [
+        "6a756e6bfcfcfcfc4502040049000000c9445648fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7bfcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "hole-at-start",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc4503290049000000722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64a0439edb",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "hole-in-middle",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45030e000a0000004f676753000200000000a4c45eab",
+        "fcfcfcfc45033900490000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e6493f58802",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "conflicting-overlap",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc450305000100000058b9021c57",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "offset-underflow",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc450306000100000058588226d78b",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "offset-overflow",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d004a0000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64821b6be2",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "error-then-done",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc450501000140d1892e",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "empty-error-then-done",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc450500001b80ad2b",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "wrong-completion-size",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc450404004a0000001dde3339"
+      ],
+      "accept": false
+    },
+    {
+      "id": "empty-completion",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc450400002cea6f2a"
+      ],
+      "accept": false
+    },
+    {
+      "id": "missing-completion",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "no-data",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648"
+      ],
+      "accept": false
+    },
+    {
+      "id": "no-response",
+      "notifications": [],
+      "accept": false
+    },
+    {
+      "id": "repeated-size",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "zero-size",
+      "notifications": [
+        "fcfcfcfc45020400000000007e534aae",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "huge-file",
+      "notifications": [
+        "fcfcfcfc45020400ffffffff9d73f170"
+      ],
+      "accept": false
+    },
+    {
+      "id": "data-before-size",
+      "notifications": [
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7b",
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "size-body-truncated",
+      "notifications": [
+        "fcfcfcfc45020100006fd959c4"
+      ],
+      "accept": false
+    },
+    {
+      "id": "empty-data",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc4503040000000000ca583d08",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "trailing-frame-truncated",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7bfcfcfcfc4504040049000000f371862bfc"
+      ],
+      "accept": false
+    },
+    {
+      "id": "error-after-done-same-notification",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64edfc2b7bfcfcfcfc4504040049000000f371862bfcfcfcfc450501000140d1892e"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-truncated-header",
+      "notifications": [
+        "fcfcfcfc4502040014000000b6933171",
+        "fcfcfcfc45031800140000004f676753000200000000000000007b0000000000e19c204a",
+        "fcfcfcfc45040400140000008ca6e112"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-truncated-payload",
+      "notifications": [
+        "fcfcfcfc4502040048000000ac23eaf0",
+        "fcfcfcfc45034c00480000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e93945ce6",
+        "fcfcfcfc450404004800000096163a93"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-trailing-junk",
+      "notifications": [
+        "fcfcfcfc450204004a00000027ebe35a",
+        "fcfcfcfc45034e004a0000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e645863178e90",
+        "fcfcfcfc450404004a0000001dde3339"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-bad-page-crc",
+      "notifications": [
+        "fcfcfcfc4502040049000000c9445648",
+        "fcfcfcfc45034d00490000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e586a804454",
+        "fcfcfcfc4504040049000000f371862b"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-missing-end",
+      "notifications": [
+        "fcfcfcfc450204002a000000241cc561",
+        "fcfcfcfc45032e002a0000004f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d7465737484817498",
+        "fcfcfcfc450404002a0000001e291502"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-wrong-sequence",
+      "notifications": [
+        "fcfcfcfc450204003a000000bb4bdc31",
+        "fcfcfcfc45033e003a0000004f676753000200000000000000007b0000000000000012e4ae2a0101784f676753000401000000000000007b0000000200000005929b2c01017906a94fbe",
+        "fcfcfcfc450404003a000000817e0c52"
+      ],
+      "accept": false
+    },
+    {
+      "id": "ogg-no-beginning",
+      "notifications": [
+        "fcfcfcfc450204001d0000003cdc390c",
+        "fcfcfcfc450321001d0000004f676753000401000000000000007b00000000000000d99dc2df0101789710df42",
+        "fcfcfcfc450404001d00000006e9e96f"
+      ],
+      "accept": false
+    }
+  ],
+  "lists": [
+    {
+      "id": "multiple-responses",
+      "count": 2,
+      "accept": true,
+      "notifications": [
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91",
+        "fcfcfcfc43001b00322c746573742d622c32303236303130313030303030312c37343b679f26ff"
+      ]
+    },
+    {
+      "id": "duplicate-response",
+      "count": 1,
+      "accept": true,
+      "notifications": [
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91",
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91"
+      ]
+    },
+    {
+      "id": "explicit-empty",
+      "count": 0,
+      "accept": true,
+      "notifications": [
+        "fcfcfcfc430000002c1d0d08"
+      ]
+    },
+    {
+      "id": "timeout",
+      "count": 0,
+      "accept": false,
+      "notifications": []
+    },
+    {
+      "id": "unverified-count",
+      "count": null,
+      "accept": false,
+      "notifications": [
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91"
+      ]
+    },
+    {
+      "id": "missing-page",
+      "count": 2,
+      "accept": false,
+      "notifications": [
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91"
+      ]
+    },
+    {
+      "id": "conflict",
+      "count": 1,
+      "accept": false,
+      "notifications": [
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37333b19403a91",
+        "fcfcfcfc43001b00312c746573742d612c32303236303130313030303030302c37343bded67bde"
+      ]
+    },
+    {
+      "id": "malformed",
+      "count": 0,
+      "accept": false,
+      "notifications": [
+        "fcfcfcfc43000a006e6f742d612d6c697374173048fc"
+      ]
+    },
+    {
+      "id": "path-traversal",
+      "count": 1,
+      "accept": false,
+      "notifications": [
+        "fcfcfcfc43001800312c2e2e2f6573636170652c32303236303130312c37333b23d025ad"
+      ]
+    }
+  ],
+  "ogg": [
+    {
+      "id": "normal",
+      "hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e64",
+      "accept": true
+    },
+    {
+      "id": "truncated-header",
+      "hex": "4f676753000200000000000000007b0000000000",
+      "accept": false
+    },
+    {
+      "id": "truncated-payload",
+      "hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e",
+      "accept": false
+    },
+    {
+      "id": "trailing-junk",
+      "hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e6458",
+      "accept": false
+    },
+    {
+      "id": "bad-page-crc",
+      "hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d746573744f676753000480bb0000000000007b00000001000000a6e234ce0103656e58",
+      "accept": false
+    },
+    {
+      "id": "missing-end",
+      "hex": "4f676753000200000000000000007b00000000000000af7ee9fe010e636f6e7461696e65722d74657374",
+      "accept": false
+    },
+    {
+      "id": "wrong-sequence",
+      "hex": "4f676753000200000000000000007b0000000000000012e4ae2a0101784f676753000401000000000000007b0000000200000005929b2c010179",
+      "accept": false
+    },
+    {
+      "id": "no-beginning",
+      "hex": "4f676753000401000000000000007b00000000000000d99dc2df010178",
+      "accept": false
+    }
+  ]
+}
