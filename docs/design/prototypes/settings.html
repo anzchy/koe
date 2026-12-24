@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>koe · 设置（⌘,）</title>
   <link rel="stylesheet" href="proto.css">
+  <link rel="stylesheet" href="settings.css">
 </head>
 <body>
   <header class="proto-head settings-head">
@@ -12,7 +13,7 @@
       <h1>koe · 设置（⌘,）</h1>
       <a class="back-link" href="index.html">返回索引</a>
     </div>
-    <p class="meta">单窗口可交互 macOS 系统设置（§8.1）。完整覆盖「通用 / 转录 / 录音卡 / 关于」四页，统一使用「密钥」用词（§9），不含 v2 云端账号入口。</p>
+    <p class="meta">交互演示 · 仅使用示例密钥，不会连接服务、保存凭证或上传录音。</p>
   </header>
 
   <div class="stage">
@@ -73,59 +74,69 @@
 
         <!-- 转录 -->
         <section class="set-pane on" data-pane="transcribe" role="tabpanel" aria-label="转录设置">
-          <div class="set-group-title">默认引擎</div>
+          <div class="set-group-title" id="purpose">转录偏好</div>
           <div class="set-grp">
             <div class="set-row">
-              <label class="set-lbl" for="engine-sel">默认转录方式<small>本机 Apple 转写不会把录音上传到任何服务器</small></label>
-              <select id="engine-sel" class="input" data-role="engine-select">
-                <option value="apple" selected>本机 · Apple 转写</option>
+              <label class="set-lbl" for="engine-sel"><span id="engine-label">默认转录方式</span>
+                <small id="engine-hint">本机 Apple 转写，录音不会离开这台 Mac。</small>
+              </label>
+              <select id="engine-sel" class="input">
+                <option value="apple">本机 · Apple 转写</option>
                 <option value="gemini">云端 · Gemini</option>
                 <option value="openai">云端 · OpenAI 兼容</option>
               </select>
             </div>
-            <div class="set-row">
-              <div class="set-lbl">自动转录<small>从录音卡下载完成后自动开始转录</small></div>
-              <button type="button" class="switch" role="switch" aria-checked="true" aria-label="自动转录"></button>
+            <div class="set-row" id="automatic">
+              <div class="set-lbl">自动转录<small>录音完整下载到本机后开始转录</small></div>
+              <button type="button" class="switch" role="switch" aria-checked="false" aria-label="自动转录"></button>
             </div>
-          </div>
-
-          <div class="banner info" data-role="cloud-notice" hidden>
-            <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12h7.2a2.8 2.8 0 0 0 .3-5.58A4 4 0 0 0 4.3 5.7 2.7 2.7 0 0 0 4.5 12Z"/></svg>
-            <span class="banner-text">录音将上传到 generativelanguage.googleapis.com 进行转录，首次执行前仍会再次确认。</span>
-          </div>
-
-          <div class="set-group-title">云端引擎配置（按需填写）</div>
-          <div class="set-grp">
-            <div class="set-row">
-              <label class="set-lbl" for="gemini-key">Gemini 密钥<small>仅存本机钥匙串，不写入日志</small></label>
-              <input id="gemini-key" type="password" class="input mono" value="••••••••••••" placeholder="粘贴密钥">
-            </div>
-            <div class="set-row">
-              <label class="set-lbl" for="base-url">接口地址<small>留空使用官方地址</small></label>
-              <input id="base-url" type="url" class="input" value="https://generativelanguage.googleapis.com">
-            </div>
-            <div class="set-row">
+            <div class="set-row" id="wifi" hidden>
               <div class="set-lbl">仅 Wi-Fi 下自动云端转录</div>
               <button type="button" class="switch" role="switch" aria-checked="true" aria-label="仅 Wi-Fi 下自动云端转录"></button>
             </div>
+          </div>
+          <div class="set-grp" id="service" hidden>
+            <div class="set-row">
+              <div class="set-lbl"><span id="service-key"></span><small>演示使用示例密钥，无需填写真实密钥。</small></div>
+              <span class="set-val mono" aria-label="示例密钥">•••• •••• ••••</span>
+            </div>
+            <div class="set-row">
+              <label class="set-lbl" for="model">模型</label>
+              <select id="model" class="input"></select>
+            </div>
+            <div class="set-row">
+              <label class="set-lbl" for="base-url">接口地址<small>留空使用默认地址</small></label>
+              <input id="base-url" type="url" class="input" autocomplete="off" spellcheck="false" aria-describedby="destination">
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">测试连接<small id="test-result" role="status">模拟发送 1 秒示例录音，实际使用可能计费。</small></div>
+              <button class="btn" id="test-service" type="button">测试连接</button>
+            </div>
+          </div>
+          <div class="banner info" id="destination" role="status" hidden></div>
+          <div class="dialog-acts" id="job-actions" hidden>
+            <a class="btn" href="detail.html?scene=read">取消</a>
+            <button class="btn pri" type="button" id="continue">开始本机转录</button>
           </div>
         </section>
 
         <!-- 录音卡 -->
         <section class="set-pane" data-pane="card" role="tabpanel" aria-label="录音卡设置">
-          <div class="set-group-title">已配对录音卡</div>
+          <div class="set-group-title">录音卡 · Get-3A7F2C</div>
           <div class="set-grp">
             <div class="set-row">
-              <label class="set-lbl" for="card-key">Get-3A7F2C 密钥<small>一机一码，仅存本机钥匙串</small></label>
-              <input id="card-key" type="password" class="input mono" value="••••••••••••••••" placeholder="填入 32 位密钥">
+              <div class="set-lbl">录音卡密钥<small>验证通过后才会替换原密钥。</small></div>
+              <button id="replace-key" type="button" class="btn">更换密钥</button>
             </div>
             <div class="set-row">
               <div class="set-lbl">密钥状态</div>
-              <span class="set-val is-ok">
-                <svg class="ico ico-sm" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm2.85 4.65a.65.65 0 0 1 .05.92l-3.4 3.7a.65.65 0 0 1-.95.02L5.1 9.35a.65.65 0 1 1 .92-.92l.97.97 2.94-3.2a.65.65 0 0 1 .92-.05Z"/></svg>
-                <span>与这张卡匹配</span>
-              </span>
+              <span class="set-val is-ok" id="card-status" role="status">与这张卡匹配</span>
             </div>
+          </div>
+          <div class="banner err" id="bad-key" hidden>密钥与这张卡不匹配。请重新填写后再连接。</div>
+          <div class="dialog-acts" id="key-actions" hidden>
+            <a class="btn" href="card.html?scene=found">取消</a>
+            <a class="btn pri" href="card.html?scene=list">验证并重连</a>
           </div>
 
           <div class="set-group-title">下载策略</div>
@@ -160,10 +171,24 @@
           </div>
         </section>
       </div>
+      <div id="upload" class="scrim" hidden>
+        <section class="dialog" role="dialog" aria-modal="true" aria-labelledby="upload-title" aria-describedby="upload-body upload-domain">
+          <h3 id="upload-title">上传「客户访谈」进行转录？</h3>
+          <p id="upload-body">将发送整条录音（1:02:33，11.8 MB）。原有转录稿和编辑会保留。</p>
+          <div id="upload-domain" class="banner info"></div>
+          <p>服务可能收费。更换上传域名后会再次确认。本次为演示，不会上传录音。</p>
+          <div class="dialog-acts">
+            <a class="btn" id="cancel-upload" href="detail.html?scene=read">取消</a>
+            <button class="btn" id="revise" type="button">修改设置</button>
+            <button class="btn pri" type="button" id="approve">上传并转录</button>
+          </div>
+        </section>
+      </div>
     </div>
   </div>
 
-  <p class="cap">设置（⌘,）— 顶部 4 个标签页均可点击切换；切换「默认转录方式」至云端时会即时展示上传域名提示（§1.5）。</p>
+  <p class="cap">首次上传或更换域名时，先确认录音去向。取消后保留已有转录稿。</p>
   <script src="proto.js"></script>
+  <script src="settings.js"></script>
 </body>
 </html>

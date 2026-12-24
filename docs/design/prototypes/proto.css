@@ -310,7 +310,7 @@ button, input, select {
 .stage {
   width: 100%;
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
   overflow-x: auto;
   padding: var(--sp-xs) 0;
 }
@@ -1394,6 +1394,7 @@ select.input { min-width: 180px; }
   z-index: 40;
   transition: opacity var(--dur-toast) var(--ease-out), transform var(--dur-toast) var(--ease-out);
 }
+.mac:has(.playbar) > .toast { bottom: calc(var(--tb-h) + var(--sp-xl)); }
 .toast.show {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
@@ -1485,6 +1486,9 @@ select.input { min-width: 180px; }
 
 /* ================= 悬浮控制条（全 token 化） ================= */
 #sw {
+  white-space: nowrap;
+  max-width: 98vw;
+  overflow-x: auto;
   position: fixed;
   bottom: var(--sp-lg);
   left: 50%;
@@ -1523,6 +1527,12 @@ select.input { min-width: 180px; }
   color: var(--text-secondary);
   font-size: var(--fs-sub);
   white-space: nowrap;
+}
+
+/* 矮视口下让预览工具条跟在窗口后，避免挡住播放和确认按钮。 */
+@media (max-height: 880px) {
+  #sw { position: static; transform: none; }
+  body:not(.embed) { padding-bottom: var(--sp-xl); }
 }
 
 /* 列表行内嵌紧凑进度条（下载中行） */

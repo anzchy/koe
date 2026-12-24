@@ -1,0 +1,41 @@
+.device-card, .side-item.on, .list-scroll div.row { cursor: default; }
+.row { color: inherit; text-decoration: none; }
+.list-scroll:has(.empty) { display: flex; }
+.detail-scroll { display: flex; flex-direction: column; }
+.panel.connection { max-width: var(--dialog-w); margin: auto; }
+.connection .card { padding: var(--sp-xl); }
+.connection .card-head { justify-content: flex-start; gap: var(--sp-md); }
+.connection .card-head p { margin-top: var(--sp-xxs); }
+.card p, .card-head > .tnum {
+  color: var(--text-secondary);
+  font-size: var(--fs-btn);
+  line-height: var(--lh-body);
+}
+.card .banner { line-height: var(--lh-body); }
+.card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-sm);
+  margin-top: var(--sp-lg);
+}
+.demo-key {
+  border-top: var(--stroke-w) solid var(--hairline);
+  margin-top: var(--sp-lg);
+  padding-top: var(--sp-lg);
+  font-size: var(--fs-btn);
+}
+.demo-key input {
+  display: block;
+  width: 100%;
+  height: var(--ctl-h);
+  margin: var(--sp-sm) 0;
+  padding: 0 var(--sp-sm);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-canvas);
+  border: var(--stroke-w) solid var(--stroke);
+  border-radius: var(--r-sm);
+}
+.demo-key + .card-actions { justify-content: flex-start; }
+.task .prog { margin-top: var(--sp-md); }

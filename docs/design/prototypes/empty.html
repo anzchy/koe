@@ -12,7 +12,7 @@
       <h1>koe · 空态与首次使用引导</h1>
       <a class="back-link" href="index.html">返回索引</a>
     </div>
-    <p class="meta">首次打开：空录音库、未连接录音卡（§9）。遵循每页最多一个主按钮（§7.5）：中栏「下载」在未连卡时降级为禁用次按钮，仅保留「连接录音卡」为主按钮。</p>
+    <p class="meta">从一张未连接的录音卡开始，下载第一条录音，再选择是否使用本机 Apple 转写。</p>
   </header>
 
   <div class="stage">
@@ -43,10 +43,10 @@
             </button>
 
             <div class="side-h">录音卡</div>
-            <button type="button" class="side-item muted" data-toast="开始扫描附近的录音卡">
+            <a class="side-item muted" href="card.html?scene=scan">
               <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
               <span>未连接</span>
-            </button>
+            </a>
           </nav>
 
           <div class="side-foot">
@@ -90,9 +90,9 @@
             <div class="step-list">
               <div class="kv"><span class="kv-k"><span class="step-num tnum">1</span>连接录音卡</span><span class="kv-v">等卡上白灯闪烁</span></div>
               <div class="kv"><span class="kv-k"><span class="step-num tnum">2</span>下载到本机</span><span class="kv-v">完整校验，不留残缺</span></div>
-              <div class="kv"><span class="kv-k"><span class="step-num tnum">3</span>本机转录</span><span class="kv-v">默认 Apple 转写</span></div>
+              <div class="kv"><span class="kv-k"><span class="step-num tnum">3</span>本机转录</span><span class="kv-v">下载后选择是否转录</span></div>
             </div>
-            <a class="btn pri" href="card.html">连接录音卡</a>
+            <a class="btn pri" href="card.html?scene=scan">连接录音卡</a>
             <p class="empty-note">请先关闭「得到」App，避免占用录音卡连接。</p>
           </div>
         </main>
@@ -100,7 +100,7 @@
     </div>
   </div>
 
-  <p class="cap">首次使用 — 严格采用 §9 空录音库文案；整页仅「连接录音卡」一个蓝色主按钮（§7.5）。</p>
+  <p class="cap">原型演示仅使用模拟录音卡和示例密钥。</p>
   <script src="proto.js"></script>
 </body>
 </html>
