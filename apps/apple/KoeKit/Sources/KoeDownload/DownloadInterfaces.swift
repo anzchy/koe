@@ -1,0 +1,37 @@
+import Foundation
+import KoeTransport
+
+public protocol DownloadClock: DownloadTimeSource {
+    func sleep(until deadline: Duration) async throws
+}
+public struct MonotonicDownloadClock: DownloadClock {
+    private let start = ContinuousClock.now
+    public init() {}
+    public func elapsed() async -> Duration { start.duration(to: .now) }
+    public func sleep(until deadline: Duration) async throws { try await ContinuousClock().sleep(until: start.advanced(by: deadline)) }
+}
+public enum DownloadVerification: Sendable { case unchanged, changed, unknown }
+public enum DownloadInput: Sendable {
+    case bytes(attempt: UUID, Data)
+    case windowEnded(attempt: UUID)
+}
+public struct DownloadTransferStart: Sendable {
+    public let outcome: SendOutcome
+    public let input: AsyncThrowingStream<DownloadInput, Error>
+    public init(outcome: SendOutcome, input: AsyncThrowingStream<DownloadInput, Error>) { self.outcome = outcome; self.input = input }
+}
+// Explicit selected requests only. Adapters bind every callback to its attempt and
+// close the full response window after ALL data/errors. end() must finish closing
+// even when its caller was cancelled, and return only after old traffic is isolated.
+public protocol DownloadSource: Sendable {
+    func verify(_ request: DownloadRequest) async throws -> DownloadVerification
+    func begin(_ request: DownloadRequest, attempt: UUID) async throws -> DownloadTransferStart
+    func end(attempt: UUID) async
+}
+public enum DownloadQueueEvent: Sendable {
+    case state(UUID, DownloadItemState)
+    case bytesAccounted(UUID, UInt64) // raw core accounting; not the UI refresh channel
+    case progress(DownloadBatchSnapshot, at: Duration) // throttled UI channel
+    case report(UUID, DownloadReport)
+    case issue(UUID, DownloadIssue)
+}
