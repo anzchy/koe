@@ -12,7 +12,7 @@
       <h1>koe · macOS v1 原型</h1>
     </div>
     <p class="meta">
-      严格依据 <code>../design-style.md</code> token、WCAG AA 对比度与 macOS <code>NavigationSplitView</code> 规范。v1 仅含本机与录音卡流程，不含云端历史页面。评审清单见 <code>_agy/NOTES.md</code>。快捷键：<b>d</b> 切深/浅色，悬浮条可切换 <b>1120×720</b> / <b>1020×560</b> 窗口尺寸；journey 页用 <b>←</b> / <b>→</b> 翻步。
+      严格依据 <code>../design-style.md</code> token、WCAG AA 对比度与 macOS <code>NavigationSplitView</code> 规范。v1 仅含本机与录音卡流程，不含云端历史页面。评审清单见 <code>_agy/NOTES.md</code>。快捷键：<b>d</b> 切深/浅色，悬浮条可切换 <b>1120×720</b> / <b>1020×560</b> 窗口尺寸。用户旅程改为一屏平铺的旅程地图。
     </p>
   </header>
 
@@ -80,26 +80,12 @@
         </div>
         <p>列表进度环与详情页本机转录进度。</p>
       </a>
-      <a class="launch-card" href="journey-first-run.html">
+      <a class="launch-card featured" href="user-journey.html">
         <div class="launch-card-top">
-          <b>Journey A · 首次使用</b>
+          <b>用户旅程地图（A / B / C）</b>
           <span class="tag is-new">已优化</span>
         </div>
-        <p>连卡 → 下载 → 转录 → 阅读，5 步走查（← → 翻步）。</p>
-      </a>
-      <a class="launch-card" href="journey-daily.html">
-        <div class="launch-card-top">
-          <b>Journey B · 日常浏览与导出</b>
-          <span class="tag is-new">已优化</span>
-        </div>
-        <p>浏览录音库 → 播放 → 导出，3 步走查。</p>
-      </a>
-      <a class="launch-card" href="journey-recovery.html">
-        <div class="launch-card-top">
-          <b>Journey C · 异常恢复</b>
-          <span class="tag is-new">已优化</span>
-        </div>
-        <p>蓝牙关闭 → 扫不到卡 → 认证失败 → 下载中断，4 步走查。</p>
+        <p>三条旅程一屏平铺：首次使用、日常浏览与导出、异常恢复。每步是原型页的缩放实时预览，箭头串联，点击放大；附界面索引便于导入 Figma。</p>
       </a>
     </div>
   </main>

@@ -1,0 +1,302 @@
+<!doctype html>
+<html data-mode="light" lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>koe · macOS v1 用户旅程地图</title>
+  <!-- 复用原型设计 token（:root 颜色/尺寸/深浅色），本页用 jm- 前缀类，不加载 proto.js -->
+  <link rel="stylesheet" href="proto.css">
+  <style>
+    /* 覆盖 proto.css 的 body（原型页用居中 flex 列，这里是文档流） */
+    body {
+      display: block;
+      align-items: initial;
+      gap: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: var(--stage-bg);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+    }
+
+    .jm-head {
+      padding: var(--sp-xl) var(--sp-xxl) var(--sp-lg);
+      background: var(--bg-canvas);
+      border-bottom: var(--stroke-w) solid var(--stroke);
+    }
+    .jm-head h1 { margin: 0 0 var(--sp-xs); font-size: var(--fs-page-h1); font-weight: 700; letter-spacing: -0.02em; }
+    .jm-head p { margin: 0; color: var(--text-secondary); max-width: 920px; font-size: var(--fs-btn); line-height: 1.55; }
+    .jm-head code {
+      font-family: var(--font-mono); font-size: var(--fs-sub);
+      background: var(--bg-surface); border: var(--stroke-w) solid var(--stroke);
+      border-radius: var(--r-sm); padding: 1px var(--sp-tight);
+    }
+
+    /* 深浅色切换胶囊 */
+    .jm-mode { display: inline-flex; margin-top: var(--sp-md); border: var(--stroke-w) solid var(--stroke); border-radius: 999px; overflow: hidden; }
+    .jm-mode button { font: inherit; font-size: var(--fs-btn); padding: 5px 16px; border: 0; background: transparent; color: var(--text-primary); cursor: pointer; }
+    .jm-mode button.on { background: var(--accent); color: var(--accent-on); }
+
+    /* 吸顶目录 */
+    .jm-toc {
+      position: sticky; top: 0; z-index: 5; display: flex; gap: 6px; flex-wrap: wrap;
+      padding: var(--sp-xs) var(--sp-xxl); background: var(--stage-bg);
+      border-bottom: var(--stroke-w) solid var(--stroke);
+    }
+    .jm-toc a {
+      padding: 4px 12px; border-radius: 999px; background: var(--bg-chip);
+      color: var(--text-primary); text-decoration: none; font-size: var(--fs-sub); font-weight: 600;
+    }
+    .jm-toc a:hover { background: var(--accent); color: var(--accent-on); }
+
+    main { padding: var(--sp-xs) var(--sp-xxl) 80px; max-width: 1600px; margin: 0 auto; }
+    section { margin-top: var(--sp-xxl); }
+    .jm-h2 { font-size: 19px; margin: 0 0 2px; font-weight: 700; }
+    .jm-sub { color: var(--text-secondary); margin: 0 0 var(--sp-md); font-size: var(--fs-btn); max-width: 920px; }
+
+    /* 状态标签 */
+    .jm-tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: var(--fs-sub); font-weight: 600; margin-right: 4px; }
+    .jm-tag.ok   { background: color-mix(in srgb, var(--status-ok-t) 16%, transparent);   color: var(--status-ok-t); }
+    .jm-tag.warn { background: color-mix(in srgb, var(--status-warn-t) 16%, transparent); color: var(--status-warn-t); }
+    .jm-tag.bad  { background: color-mix(in srgb, var(--status-err-t) 16%, transparent);  color: var(--status-err-t); }
+    .jm-tag.info { background: color-mix(in srgb, var(--status-run-t) 16%, transparent);  color: var(--status-run-t); }
+    .jm-tag.mute { background: var(--bg-chip); color: var(--text-secondary); }
+
+    /* 旅程卡 */
+    .jm-journey { background: var(--bg-canvas); border: var(--stroke-w) solid var(--stroke); border-radius: var(--r-row); padding: 18px 20px; margin-bottom: var(--sp-md); }
+    .jm-journey h3 { margin: 0 0 2px; font-size: 15.5px; font-weight: 700; }
+    .jm-goal { color: var(--text-secondary); margin: 0 0 14px; font-size: var(--fs-btn); }
+
+    /* 横向 flow：所有步骤一屏平铺，箭头串联 */
+    .jm-flow { display: flex; align-items: flex-start; gap: 0; overflow-x: auto; padding-bottom: 6px; }
+    .jm-step { flex: 0 0 auto; width: 236px; text-align: center; }
+    .jm-step a { display: block; color: inherit; text-decoration: none; }
+    .jm-arrow { flex: 0 0 30px; align-self: flex-start; text-align: center; color: var(--text-secondary); margin-top: 60px; font-size: 20px; }
+    .jm-flow-banner .jm-arrow { margin-top: 20px; }
+
+    /* Journey C：直接内联真实横幅（一句原因 + 一个动作，§9） */
+    .jm-banner-step .banner { text-align: left; }
+    .jm-banner-step .banner .btn { pointer-events: none; }
+
+    /* 缩放 iframe 缩略图：.mac 1120×720，按 box 宽度等比缩放 */
+    .jm-thumb {
+      position: relative; width: 220px; height: 141px; margin: 0 auto;
+      border-radius: var(--r-sm); overflow: hidden;
+      border: var(--stroke-w) solid var(--stroke); background: var(--bg-canvas);
+      box-shadow: var(--shadow-float);
+    }
+    .jm-thumb iframe { position: absolute; top: 0; left: 0; border: 0; pointer-events: none; transform-origin: top left; }
+    .jm-step a:hover .jm-thumb { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .jm-cap { font-size: var(--fs-sub); margin-top: 8px; line-height: 1.4; font-weight: 600; }
+    .jm-cap small { display: block; color: var(--text-secondary); font-weight: 500; margin-top: 2px; }
+
+    /* 界面索引网格 */
+    .jm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: var(--sp-md); }
+    .jm-screen { background: var(--bg-canvas); border: var(--stroke-w) solid var(--stroke); border-radius: var(--r-row); overflow: hidden; display: flex; flex-direction: column; }
+    .jm-shot { background: var(--bg-chip); padding: 14px; display: flex; justify-content: center; }
+    .jm-shot .jm-thumb { width: 330px; box-shadow: var(--shadow-win); }
+    .jm-screen .jm-body { padding: 12px 16px 16px; font-size: var(--fs-btn); }
+    .jm-screen h4 { margin: 0 0 6px; font-size: 14.5px; font-weight: 700; }
+    .jm-screen .jm-id { color: var(--text-secondary); font-weight: 600; margin-right: 6px; font-variant-numeric: tabular-nums; }
+    .jm-screen dl { margin: 6px 0 0; display: grid; grid-template-columns: 52px 1fr; gap: 3px 10px; }
+    .jm-screen dt { color: var(--text-secondary); }
+    .jm-screen dd { margin: 0; }
+    .jm-screen a.jm-open { color: var(--status-run-t); font-weight: 600; text-decoration: none; }
+    .jm-screen a.jm-open:hover { text-decoration: underline; }
+
+    footer { padding: 24px var(--sp-xxl); color: var(--text-secondary); font-size: var(--fs-sub); border-top: var(--stroke-w) solid var(--stroke); }
+  </style>
+</head>
+<body>
+  <header class="jm-head">
+    <h1>koe · macOS v1 用户旅程地图</h1>
+    <p>一屏平铺三条 v1 用户旅程：每一步是真实原型页的缩放实时预览（点击放大到完整页面），箭头串联走向。右侧「界面索引」汇总核心屏，便于后续导入 Figma / Claude design 继续设计。严格基于 <code>../design-style.md</code> token，仅 v1 范围（本机 + 录音卡，不含云端历史）。单屏本身布局与原型页保持一致。</p>
+    <div class="jm-mode" role="group" aria-label="深浅色">
+      <button type="button" data-mode="light" class="on">浅色</button>
+      <button type="button" data-mode="dark">深色</button>
+    </div>
+  </header>
+
+  <nav class="jm-toc">
+    <a href="#journeys">用户旅程</a>
+    <a href="#jA">A 首次使用</a>
+    <a href="#jB">B 日常浏览与导出</a>
+    <a href="#jC">C 异常恢复</a>
+    <a href="#screens">界面索引</a>
+  </nav>
+
+  <main>
+    <section id="journeys">
+      <h2 class="jm-h2">1 · 用户旅程</h2>
+      <p class="jm-sub">A/B/C 为 v1 现状旅程。每一步缩略图是对应原型页的实时渲染（<code>?embed=1</code> 仅隐藏说明外壳，不改窗口内部布局）；点任意一步在新标签打开完整原型页。深浅色用右上角切换，缩略图会跟随。</p>
+      <div id="jm-journeys"></div>
+    </section>
+
+    <section id="screens">
+      <h2 class="jm-h2">2 · 界面索引</h2>
+      <p class="jm-sub">每张卡：屏幕实时预览 + 进入方式、关键状态与主要元素。点标题在新标签打开完整原型页。</p>
+      <div class="jm-grid" id="jm-screens"></div>
+    </section>
+  </main>
+
+  <footer>koe macOS v1 原型 · 旅程地图布局参考 SmartTube iOS 的 user-journey 稿 · 缩略图为 <code>docs/design/prototypes/</code> 下原型页的实时缩放预览。</footer>
+
+  <script>
+  (function () {
+    var root = document.documentElement;
+    // ---- 深浅色（本页独立持久化，默认跟随系统；不影响原型页自身的 koe-agy-mode 偏好） ----
+    var MODE = 'light';
+    try { MODE = localStorage.getItem('koe-jm-mode') || ((window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light'); } catch (e) {}
+
+    // ---- 旅程数据 ----
+    var MAC = { w: 1120, h: 720 };          // 标准三栏窗口
+    var SETTINGS = { w: 600, h: 560 };       // 设置窗口
+
+    var journeys = [
+      { id: 'jA', title: 'A · 首次使用', goal: '目标：不碰复杂设置也能从「空」走到「读到转录」。入口是空态右侧的单一主按钮「连接录音卡」。', steps: [
+        { page: 'empty.html',    cap: '空录音库 · 首次引导', sub: '未连卡，右侧三步引导 + 单一主按钮「连接录音卡」', tag: 'info', tagt: '空态' },
+        { page: 'card.html',     cap: '连接录音卡成功',       sub: '识别 Get-3A7F2C，列出 3 条待下载，右栏电量/空间/「全部下载」', tag: 'ok', tagt: '已连接' },
+        { page: 'progress.html', cap: '下载到本机',           sub: '进度环 + 真实百分比，严格校验，中断不留残缺录音', tag: 'info', tagt: '下载中' },
+        { page: 'library.html',  cap: '下载完成自动转录',     sub: '默认「本机 · Apple 转写」，录音不出设备', tag: 'info', tagt: '转录中' },
+        { page: 'detail.html',   cap: '转录完成开始阅读',     sub: '顶部标明双来源，点时间戳跳播并高亮当前段', tag: 'ok', tagt: '已转录' }
+      ]},
+      { id: 'jB', title: 'B · 日常浏览与导出', goal: '目标：回到录音库，找到一条录音、播放、导出。', steps: [
+        { page: 'library.html', cap: '打开录音库',   sub: '按今天/昨天/本周分组，右侧状态图标区分已/未转录与失败', tag: 'mute', tagt: '浏览' },
+        { page: 'detail.html',  cap: '选中并播放',   sub: '空格播放 · ±15 秒 · 倍速 · 时间戳跳播并高亮当前段', tag: 'info', tagt: '播放' },
+        { page: 'detail.html',  cap: '导出转录',     sub: '⌘E 或「导出」→ 短提示「已导出」约 2 秒；录音可拖出到访达', tag: 'ok', tagt: '导出' }
+      ]},
+      { id: 'jC', title: 'C · 异常恢复', goal: '目标：任何异常都给一句人话原因 + 一个明确动作，不露裸错误码（§7.6 / §9）。下方直接是页内横幅样式，点任意一步打开 states 全集。', steps: [
+        { page: 'states.html', cap: '蓝牙关闭', sub: '不显示裸错误码，一步跳到系统设置', tag: 'warn', tagt: '警告', banner: { kind: 'warn', text: '蓝牙已关闭。', act: '打开设置' } },
+        { page: 'states.html', cap: '扫不到卡', sub: '常因「得到」App 占用连接；关闭后待白灯闪再扫', tag: 'warn', tagt: '警告', banner: { kind: 'warn', text: '扫不到录音卡，请关闭「得到」App 后重试。', act: '重新扫描' } },
+        { page: 'states.html', cap: '认证失败', sub: '清晰区分「密钥不匹配」与普通连接故障', tag: 'bad', tagt: '错误', banner: { kind: 'err', text: '密钥与这张卡不匹配。', act: '修改密钥' } },
+        { page: 'states.html', cap: '下载中断', sub: '残缺内容自动丢弃，不留看似成功的损坏录音', tag: 'bad', tagt: '错误', banner: { kind: 'err', text: '连接断开，这条录音没有下载完整。', act: '重新下载' } }
+      ]}
+    ];
+
+    var screens = [
+      { page: 'empty.html',    id: 'E1', title: '空态与首次引导',       enter: '首次打开 / 空录音库', state: '空态 · 未连卡', el: '三步引导 + 单一主按钮「连接录音卡」（§7.5）' },
+      { page: 'card.html',     id: 'C1', title: '录音卡面板',           enter: '连接录音卡后', state: '已连接 · 有待下载', el: '卡内录音队列 + 设备电量/空间 + 真实下载进度（§7.4）' },
+      { page: 'library.html',  id: 'L1', title: '录音库（三栏主界面）', enter: '有录音时的默认落地', state: '已转录 / 转录中 / 失败', el: '贯通式三栏工具栏、吸底设备卡、状态图标、播放条（§7.1 / §8.1）' },
+      { page: 'detail.html',   id: 'D1', title: '录音详情与转录视图',   enter: '在录音库选中一条', state: '已转录', el: '40pt 详情徽章、双来源标注、字号切换、时间戳跳播（§7.3）' },
+      { page: 'progress.html', id: 'P1', title: '下载中 / 转录中',      enter: '下载或转录进行时', state: '进行中', el: '列表进度环 + 剩余时间、详情页本机转录进度条（§5.4 / §7.4）' },
+      { page: 'states.html',   id: 'S1', title: '关键异常态与删除确认', enter: '异常发生时 / 删除录音', state: '警告 · 错误 · 确认', el: 'v1 全部异常横幅（一句原因 + 一个动作）+ 删除二次确认（§7.6 / §9）' },
+      { page: 'settings.html', id: 'G1', title: '设置（⌘,）', win: SETTINGS, enter: '⌘, 或侧栏齿轮', state: '四标签', el: '通用 / 转录 / 录音卡 / 关于，统一「密钥」用词（§9）' }
+    ];
+
+    // 警告/错误三角 + info 圆圈图标（与 states.html 一致）
+    var TRI = '<svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>';
+    function bannerEl(b) {
+      var d = document.createElement('div');
+      d.className = 'banner ' + b.kind;
+      d.innerHTML = TRI + '<span class="banner-text">' + b.text + '</span>' +
+        '<span class="btn btn-sm" aria-hidden="true">' + b.act + '</span>';
+      return d;
+    }
+
+    // ---- 渲染 ----
+    function thumb(page, win, boxW) {
+      win = win || MAC;
+      var scale = boxW / win.w;
+      var boxH = Math.round(win.h * scale);
+      var d = document.createElement('div');
+      d.className = 'jm-thumb';
+      d.style.width = boxW + 'px';
+      d.style.height = boxH + 'px';
+      var f = document.createElement('iframe');
+      f.setAttribute('loading', 'lazy');
+      f.setAttribute('scrolling', 'no');
+      f.setAttribute('tabindex', '-1');
+      f.setAttribute('aria-hidden', 'true');
+      f.dataset.page = page;
+      f.style.width = win.w + 'px';
+      f.style.height = win.h + 'px';
+      f.style.transform = 'scale(' + scale + ')';
+      f.src = page + '?embed=1&mode=' + MODE;
+      d.appendChild(f);
+      return d;
+    }
+
+    var journeysEl = document.getElementById('jm-journeys');
+    journeys.forEach(function (j) {
+      var card = document.createElement('div');
+      card.className = 'jm-journey';
+      card.id = j.id;
+      card.innerHTML = '<h3>' + j.title + '</h3><p class="jm-goal">' + j.goal + '</p>';
+      var flow = document.createElement('div');
+      flow.className = 'jm-flow' + (j.steps[0].banner ? ' jm-flow-banner' : '');
+      j.steps.forEach(function (s, i) {
+        var step = document.createElement('div');
+        step.className = 'jm-step' + (s.banner ? ' jm-banner-step' : '');
+        var a = document.createElement('a');
+        a.href = s.page; a.target = '_blank'; a.rel = 'noopener';
+        a.appendChild(s.banner ? bannerEl(s.banner) : thumb(s.page, null, 220));
+        var cap = document.createElement('div');
+        cap.className = 'jm-cap';
+        cap.innerHTML = '<span class="jm-tag ' + s.tag + '">' + s.tagt + '</span>' + s.cap + '<small>' + s.sub + '</small>';
+        a.appendChild(cap);
+        step.appendChild(a);
+        flow.appendChild(step);
+        if (i < j.steps.length - 1) {
+          var arr = document.createElement('div');
+          arr.className = 'jm-arrow'; arr.textContent = '→'; arr.setAttribute('aria-hidden', 'true');
+          flow.appendChild(arr);
+        }
+      });
+      card.appendChild(flow);
+      journeysEl.appendChild(card);
+    });
+
+    var screensEl = document.getElementById('jm-screens');
+    screens.forEach(function (s) {
+      var art = document.createElement('article');
+      art.className = 'jm-screen';
+      var shot = document.createElement('div');
+      shot.className = 'jm-shot';
+      if (s.page === 'states.html') {
+        // 横幅集：直接内联几条代表性横幅，而非缩放整页目录
+        var stack = document.createElement('div');
+        stack.style.cssText = 'display:flex;flex-direction:column;gap:8px;width:330px';
+        [{ kind: 'warn', text: '蓝牙已关闭。', act: '打开设置' },
+         { kind: 'info', text: '还没有可用的转录方式。', act: '设置转录' },
+         { kind: 'err', text: '密钥与这张卡不匹配。', act: '修改密钥' }].forEach(function (b) { stack.appendChild(bannerEl(b)); });
+        shot.appendChild(stack);
+      } else {
+        shot.appendChild(thumb(s.page, s.win, 330));
+      }
+      art.appendChild(shot);
+      var body = document.createElement('div');
+      body.className = 'jm-body';
+      body.innerHTML =
+        '<h4><span class="jm-id">' + s.id + '</span>' + s.title + '</h4>' +
+        '<dl>' +
+          '<dt>进入</dt><dd>' + s.enter + '</dd>' +
+          '<dt>状态</dt><dd>' + s.state + '</dd>' +
+          '<dt>元素</dt><dd>' + s.el + '</dd>' +
+        '</dl>' +
+        '<p style="margin:10px 0 0"><a class="jm-open" href="' + s.page + '" target="_blank" rel="noopener">打开完整原型 →</a></p>';
+      art.appendChild(body);
+      screensEl.appendChild(art);
+    });
+
+    // ---- 深浅色切换 ----
+    function applyMode(m) {
+      MODE = m;
+      root.dataset.mode = m;
+      try { localStorage.setItem('koe-jm-mode', m); } catch (e) {}
+      document.querySelectorAll('.jm-mode button').forEach(function (b) { b.classList.toggle('on', b.dataset.mode === m); });
+      document.querySelectorAll('.jm-thumb iframe').forEach(function (f) { f.src = f.dataset.page + '?embed=1&mode=' + m; });
+    }
+    document.querySelectorAll('.jm-mode button').forEach(function (b) {
+      b.addEventListener('click', function () { applyMode(b.dataset.mode); });
+    });
+    document.addEventListener('keydown', function (e) {
+      var tag = e.target && e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'd' || e.key === 'D') applyMode(MODE === 'dark' ? 'light' : 'dark');
+    });
+
+    applyMode(MODE);
+  })();
+  </script>
+</body>
+</html>
