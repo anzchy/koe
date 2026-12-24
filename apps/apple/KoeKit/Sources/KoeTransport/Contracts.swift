@@ -27,9 +27,12 @@ public enum ReadOnlyCommandPolicy {
             func u32(_ at: Int) -> UInt32 {
                 (0..<4).reduce(0) { $0 | UInt32(bytes[at + $1]) << ($1 * 8) }
             }
-            let start = u32(0), count = u32(4)
-            guard start >= 1, count >= 1, count <= 5,
-                  UInt64(start) + UInt64(count) - 1 <= UInt64(ReceiveLimits.maximumListCount) else {
+            // The two LE UInt32 values are inclusive start/end indices, not
+            // start/count. Order and bounds are checked before widened arithmetic.
+            let start = u32(0), end = u32(4)
+            guard start >= 1, end >= start,
+                  end <= UInt32(ReceiveLimits.maximumListCount),
+                  UInt64(end) - UInt64(start) + 1 <= 5 else {
                 throw TransportFailure.invalidRequest
             }
         default: throw TransportFailure.forbiddenCommand

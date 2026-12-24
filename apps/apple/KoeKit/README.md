@@ -11,6 +11,10 @@ The independent `../KoeCLI` executable package depends on this package locally.
   a timeout is never an empty card. This does not discover pagination parameters.
 - `KoeTransport`: `ByteTransport` adapter seam and `SafeCommandChannel` send boundary.
   Only storage/status reads and bounded list requests are allowed in ticket 01.
+  List command `0x0043` encodes two little-endian UInt32 values as **inclusive
+  start/end**, with `1 <= start <= end <= 1000` and `end - start + 1 <= 5`.
+  Ordering and bounds are checked before widened arithmetic. This is send-boundary
+  validation, not an implementation of pagination or session authorization.
   All other opcodes and malformed request bodies are rejected before writing bytes.
   Known-sent operation tokens cannot replay. Unknown or throwing writes seal the
   channel; no automatic resend occurs. An explicitly not-sent write is not retried
@@ -53,12 +57,40 @@ checks the UInt16 opcode space and tests invalid bodies and unknown-send replay.
 package. CLI success means all nine **list** vectors match independent expectations
 (three accepts, six rejects). Each vector prints PASS/FAIL, acceptance, record count
 or a sanitized failure code. A mismatch or invalid/unreadable contract returns 1;
-usage errors return 2. The 36 download and eight Ogg cases belong to ticket 04 and
+usage errors return 2. Transport and other unexpected execution errors are separate
+failures (`reason=transportFailure` or `reason=unexpectedFailure`), never
+`invalidList` and never a passing expected rejection. PASS/FAIL line formatting is
+shared by the CLI and replay tests. The 36 download and eight Ogg cases belong to ticket 04 and
 are explicitly reported as deferred, not passed. No media playback is performed.
 
 Local verification environment: Apple Swift 6.4.4, Xcode 27.3 (27C47), running on
 macOS 27.0.1 (26A434). The executable's Mach-O minimum OS is 26.0; tests executed on
 27.0.1, not macOS 26. The shared package compiled for the iOS 26.0 Simulator target
 using the installed 27.3 Simulator SDK. No simulator was booted; no iOS runtime or
-26.x SDK test was performed. CI, Python vector rebuilding and credential scanning
-are owned by the other implementation worktree and are not claimed here.
+26.x SDK test was performed.
+
+## Integrated CI
+
+The integrated `.github/workflows/koe-p1.yml` has five independent gates:
+`python-contracts`, `swift-macos`, `swift-ios`, `command-safety` and
+`credential-safety`. Python rebuilds and compares the shared contract; Swift loads
+that same file. The macOS gate builds/tests the packages, runs KoeCLI, and reruns
+the built executable without Python in PATH. Command safety executes this package's
+`CommandSafety` suite and validates the nonempty test report, rather than accepting
+an empty or unrelated test run. Credential checks include the Swift syntax scanner.
+
+From the repository root in a matching Apple environment:
+
+```sh
+bash tools/ci/apple_ci.sh macos
+bash tools/ci/apple_ci.sh ios
+python3 -B tools/ci/run_command_safety.py --package apps/apple/KoeKit
+python3 -B tools/ci/swift_credential_guard.py
+```
+
+The platform gates verify actual macOS 26 and the iOS 26 Simulator SDK; unsuitable
+versions report nonzero `BLOCKED`. A deployment target of 26 compiled/run with the
+local 27.x environment is not evidence that these exact-platform gates passed.
+See `tools/ci/README.md` for all gates and evidence requirements. These integrated
+commands are documented here; local targeted Swift tests do not claim a complete
+CI or platform acceptance run.

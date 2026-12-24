@@ -46,4 +46,31 @@ import KoeTestSupport
         }
         #expect(await wire.capturedWrites().count == 1)
     }
+    private static func rangeBody(_ start: UInt32, _ end: UInt32) -> Data {
+        Data([start, end].flatMap { value in
+            (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
+        })
+    }
+
+    @Test(arguments: [[UInt32(1), 5], [6, 8], [996, 1000], [1000, 1000]])
+    func closedListRangesReachWireUnchanged(bounds: [UInt32]) async throws {
+        let wire = TransportStub()
+        let channel = SafeCommandChannel(transport: wire)
+        let body = Self.rangeBody(bounds[0], bounds[1])
+        #expect(try await channel.send(id: UUID(), command: 0x43, body: body) == .sent)
+        #expect(try await wire.capturedWrites() == [Frame(command: 0x43, body: body).encoded()])
+    }
+
+    @Test(arguments: [[UInt32(6), 5], [10, 5], [1, 6], [997, 1001],
+                      [0, 0], [0, 5], [1, 0], [UInt32.max, UInt32.max],
+                      [1, UInt32.max], [UInt32.max, 1], [UInt32.max - 4, UInt32.max]])
+    func invalidClosedListRangesNeverReachWire(bounds: [UInt32]) async {
+        let wire = TransportStub()
+        let channel = SafeCommandChannel(transport: wire)
+        await #expect(throws: TransportFailure.invalidRequest) {
+            try await channel.send(id: UUID(), command: 0x43, body: Self.rangeBody(bounds[0], bounds[1]))
+        }
+        #expect(await wire.capturedWrites().isEmpty)
+    }
+
 }
