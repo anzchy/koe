@@ -101,6 +101,54 @@ private func eventually(_ condition: @escaping @Sendable () async -> Bool) async
 }
 
 @Suite struct ProbeAdapterTests {
+    @Test func preCancelledReadEntriesNeverTouchThePhysicalConnection() async throws {
+        let radio = SyntheticRadio(), (sessions, _, adapter) = try await configured(radio)
+        let session = try await sessions.currentSession(), link = try await adapter.link(for: session)
+        let physical = try #require(await radio.last())
+        let read = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await link.read(session: session, command: 0x42, body: Data())
+        }
+        await #expect(throws: CancellationError.self) { try await read.value }
+        let auth = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await link.readAuthentication()
+        }
+        await #expect(throws: CancellationError.self) { try await auth.value }
+        #expect(await radio.ledger.counts().1 == 0)
+        #expect(await physical.closed == false)
+        await sessions.disconnect()
+    }
+
+    @Test func failedRuntimeConnectClearsInstalledCredentials() async throws {
+        let vault = ProbeCredentials(), runtime = try ProbeRuntime(radio: SyntheticRadio(), credentials: vault)
+        _ = try await runtime.discover()
+        await #expect(throws: ConnectionIssue.invalidSelection) {
+            try await runtime.connect(UUID(), device: String(repeating: "11", count: 16), transport: String(repeating: "22", count: 16))
+        }
+        await #expect(throws: ConnectionIssue.missingCredential) { try await vault.keys() }
+    }
+    @Test func failedOrDisconnectedSessionClearsRuntimeCredentials() async throws {
+        for interrupted in [true, false] {
+            let radio = SyntheticRadio(), vault = ProbeCredentials()
+            let runtime = try ProbeRuntime(radio: radio, credentials: vault)
+            let cards = try await runtime.discover(), card = try #require(cards.first)
+            try await runtime.connect(card.id, device: String(repeating: "11", count: 16), transport: String(repeating: "22", count: 16))
+            _ = try await vault.keys()
+            if interrupted {
+                let physical = try #require(await radio.last())
+                await physical.loseLink()
+                try await eventually { await runtime.sessions.status() == .failed(.interrupted) }
+            } else { await runtime.sessions.disconnect() }
+            for _ in 0..<10000 {
+                do { _ = try await vault.keys() } catch { break }
+                await Task.yield()
+            }
+            await #expect(throws: ConnectionIssue.missingCredential) { try await vault.keys() }
+            await runtime.disconnect()
+        }
+    }
+
     @Test(arguments: [1, 2])
     func freshAuthenticationMustMatchSNAndPhysicalPacketEpochBeforeAnyRead(fault: Int) async throws {
         let radio = SyntheticRadio(reauthenticationFault: fault), (sessions, listing, _) = try await configured(radio)

@@ -56,6 +56,9 @@ public actor ProbeConnectionAdapter: ConnectionAdapter {
             return link
         } catch is CancellationError { throw CancellationError() }
         catch let issue as ConnectionIssue { throw issue }
+        catch BluetoothFailure.denied { throw ConnectionIssue.permissionDenied }
+        catch BluetoothFailure.poweredOff { throw ConnectionIssue.bluetoothOff }
+        catch BluetoothFailure.staleGeneration { throw ConnectionIssue.staleReply }
         catch { throw ConnectionIssue.connectionFailed }
     }
     public func link(for session: SessionContext) throws -> ProbeLink {
@@ -101,6 +104,7 @@ public actor ProbeLink: SessionLink {
         return try await physical.writeAuthentication(encryptedBlock)
     }
     public func readAuthentication() async throws -> GenerationPacket {
+        try Task.checkCancellation()
         guard !closed, !reading, let physical else { throw ConnectionIssue.notReady }
         let packet = try await physical.readAuthentication()
         guard !closed, self.physical?.generation == physical.generation, packet.generation == physical.generation else { throw ConnectionIssue.staleReply }
@@ -120,6 +124,7 @@ public actor ProbeLink: SessionLink {
         await owned?.close()
     }
     public func read(session: SessionContext, command: UInt16, body: Data) async throws -> [Data] {
+        try Task.checkCancellation()
         try ReadOnlyCommandPolicy.validate(command: command, body: body)
         guard session.generation == generation, !closed, !reading else { throw ConnectionIssue.notReady }
         reading = true; defer { reading = false }
@@ -129,7 +134,7 @@ public actor ProbeLink: SessionLink {
         do {
             try Task.checkCancellation()
             let radio = self.radio, id = card.id, epoch = UUID()
-            let next = try await probeDeadline(.seconds(30)) { try await radio.connect(id: id, generation: epoch) }
+            let next = try await probeDeadline(.seconds(30), discard: { await $0.close() }) { try await radio.connect(id: id, generation: epoch) }
             guard next.generation == epoch else { await next.close(); throw ConnectionIssue.staleReply }
             guard !closed else { await next.close(); throw ConnectionIssue.cancelled }
             physical = next
@@ -165,13 +170,59 @@ private struct PhysicalAuthenticationLink: SessionLink {
     func notices() -> AsyncStream<ConnectionNotice> { AsyncStream { $0.finish() } }
     func close() async { await connection.close() }
 }
-private func probeDeadline<T: Sendable>(_ duration: Duration, operation: @escaping @Sendable () async throws -> T) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await operation() }
-        group.addTask { try await ContinuousClock().sleep(for: duration); throw ProtocolFailure.timeout }
-        defer { group.cancelAll() }
-        guard let result = try await group.next() else { throw ProtocolFailure.timeout }; return result
+protocol ProbeDeadlineClock: Sendable { func wait(_ duration: Duration) async throws }
+struct ContinuousProbeDeadlineClock: ProbeDeadlineClock {
+    func wait(_ duration: Duration) async throws { try await ContinuousClock().sleep(for: duration) }
+}
+private final class ProbeDeadlineLatch<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Value, any Error>?
+    private var waiting: CheckedContinuation<Value, any Error>?
+    private var tasks: [Task<Void, Never>] = []
+    func attach(_ continuation: CheckedContinuation<Value, any Error>) {
+        lock.lock(); let resolved = result
+        if resolved == nil { waiting = continuation }
+        lock.unlock(); if let resolved { continuation.resume(with: resolved) }
     }
+    func track(_ task: Task<Void, Never>) {
+        lock.lock(); let finished = result != nil
+        if !finished { tasks.append(task) }; lock.unlock()
+        if finished { task.cancel() }
+    }
+    @discardableResult func resolve(_ value: Result<Value, any Error>) -> Bool {
+        lock.lock(); guard result == nil else { lock.unlock(); return false }
+        result = value; let continuation = waiting; waiting = nil
+        let running = tasks; tasks.removeAll(); lock.unlock()
+        continuation?.resume(with: value); for task in running { task.cancel() }; return true
+    }
+}
+func probeDeadline<T: Sendable>(_ duration: Duration, clock: any ProbeDeadlineClock = ContinuousProbeDeadlineClock(),
+    discard: @escaping @Sendable (T) async -> Void = { _ in },
+    operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let latch = ProbeDeadlineLatch<T>()
+    let value = try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            latch.attach(continuation)
+            let work = Task<Void, Never> {
+                do {
+                    try Task.checkCancellation()
+                    let result = try await operation()
+                    if !latch.resolve(.success(result)) { await discard(result) }
+                } catch { latch.resolve(.failure(error)) }
+            }
+            latch.track(work)
+            let timer = Task<Void, Never> {
+                do { try await clock.wait(duration); try Task.checkCancellation(); latch.resolve(.failure(ProtocolFailure.timeout)) }
+                catch { if !Task.isCancelled { latch.resolve(.failure(error)) } }
+            }
+            latch.track(timer)
+        }
+    } onCancel: { latch.resolve(.failure(CancellationError())) }
+    // Cancellation can win just after work has transferred ownership to this
+    // continuation but before its caller resumes. Dispose that value as well.
+    if Task.isCancelled { await discard(value); throw CancellationError() }
+    return value
 }
 
 public struct ProbeListingAdapter: ListingAdapter {

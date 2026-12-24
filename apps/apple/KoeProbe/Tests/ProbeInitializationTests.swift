@@ -66,3 +66,87 @@ private actor UninitializedRadio: BluetoothRadio {
         #expect(await clock.now() == .seconds(30))
     }
 }
+
+private actor HeldDeadlineClock: ProbeDeadlineClock {
+    private var pending: CheckedContinuation<Void, any Error>?
+    func wait(_ duration: Duration) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled { c.resume(throwing: CancellationError()) } else { pending = c }
+            }
+        } onCancel: { Task { await self.cancel() } }
+    }
+    private func cancel() { let c = pending; pending = nil; c?.resume(throwing: CancellationError()) }
+    func registered() -> Bool { pending != nil }
+    func fire() { let c = pending; pending = nil; c?.resume() }
+}
+private actor LateConnection: BluetoothConnection {
+    nonisolated let generation = UUID()
+    private(set) var closes = 0
+    func writeAuthentication(_ bytes: Data) -> SendOutcome { .notSent }
+    func readAuthentication() throws -> BluetoothPacket { throw BluetoothFailure.disconnected }
+    func readOnlyWindow(command: UInt16, body: Data) throws -> [Data] { throw BluetoothFailure.disconnected }
+    func notices() -> AsyncStream<BluetoothNotice> { AsyncStream { $0.finish() } }
+    func close() { closes += 1 }
+}
+private actor HeldConnectionResult {
+    private var pending: CheckedContinuation<any BluetoothConnection, Never>?
+    let connection = LateConnection()
+    func wait() async -> any BluetoothConnection { await withCheckedContinuation { pending = $0 } }
+    func registered() -> Bool { pending != nil }
+    func release() { let c = pending; pending = nil; c?.resume(returning: connection) }
+}
+private actor DeadlineCompletion {
+    private(set) var done = false
+    func finish() { done = true }
+}
+private func deadlineEventually(_ condition: @escaping @Sendable () async -> Bool) async -> Bool {
+    for _ in 0..<10000 { if await condition() { return true }; await Task.yield() }; return false
+}
+@Suite struct ProbeDeadlineRegressionTests {
+    @Test(arguments: [false, true])
+    func expiredOrCancelledCallerDoesNotWaitForOrLeakLateConnect(cancelled: Bool) async throws {
+        let clock = HeldDeadlineClock(), operation = HeldConnectionResult(), completion = DeadlineCompletion()
+        let task = Task {
+            defer { Task { await completion.finish() } }
+            return try await probeDeadline(.seconds(30), clock: clock, discard: { await $0.close() }) { await operation.wait() }
+        }
+        let registered = await deadlineEventually {
+            let work = await operation.registered(), timer = await clock.registered(); return work && timer
+        }
+        try #require(registered)
+        if cancelled { task.cancel() } else { await clock.fire() }
+        let endedBeforeLateResult = await deadlineEventually { await completion.done }
+        #expect(endedBeforeLateResult)
+        await operation.release()
+        do { _ = try await task.value; Issue.record("An expired acquisition returned a connection") } catch { }
+        let discarded = await deadlineEventually { await operation.connection.closes == 1 }
+        #expect(discarded)
+    }
+}
+
+@Suite struct ProbeDeadlineRaceTests {
+    @Test func resultTimeoutAndCancellationRaceHasExactlyOneOwner() async throws {
+        for iteration in 0..<24 {
+            let clock = HeldDeadlineClock(), operation = HeldConnectionResult()
+            let task = Task {
+                try await probeDeadline(.seconds(30), clock: clock, discard: { await $0.close() }) { await operation.wait() }
+            }
+            let registered = await deadlineEventually {
+                let work = await operation.registered(), timer = await clock.registered(); return work && timer
+            }
+            try #require(registered)
+            async let returned: Void = operation.release()
+            async let expired: Void = clock.fire()
+            if iteration.isMultiple(of: 2) { task.cancel() }
+            _ = await (returned, expired)
+            do {
+                let acquired = try await task.value
+                #expect(await operation.connection.closes == 0)
+                await acquired.close() // successful caller owns it, not discard
+            } catch { }
+            let closed = await deadlineEventually { await operation.connection.closes == 1 }
+            #expect(closed)
+        }
+    }
+}
