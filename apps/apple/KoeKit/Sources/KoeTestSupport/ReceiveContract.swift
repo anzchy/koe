@@ -8,9 +8,24 @@ public struct ListVector: Decodable, Sendable {
     public let notifications: [String]
 }
 
+public struct DownloadVector: Decodable, Sendable {
+    public let id: String
+    public let notifications: [String]
+    public let accept: Bool
+}
+public struct OggVector: Decodable, Sendable {
+    public let id: String
+    public let hex: String
+    public let accept: Bool
+}
+
 public struct ReceiveContract: Decodable, Sendable {
     public let schema: String
     public let lists: [ListVector]
+    public let downloads: [DownloadVector]
+    public let ogg: [OggVector]
+    public let expected_hex: String
+    public let expected_sha256: String
     public static func load(from url: URL) throws -> Self {
         let contract = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         guard contract.schema == "koe-p0-v1", contract.lists.count == 9,
