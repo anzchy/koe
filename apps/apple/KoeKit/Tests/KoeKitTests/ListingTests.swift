@@ -31,7 +31,7 @@ actor ListingScript: ListingAdapter {
         if request.range.lowerBound == 1 { return ListingWindowReply(request: request, notifications: [try listingFrame(request.range)]) }
         var frames = [try listingFrame(request.range)]
         switch mode {
-        case .repeatPrevious: frames.append(try listingFrame(request.range))
+        case .repeatPrevious: frames.append(try listingFrame(1...5))
         case .repeatOnly: frames = [try listingFrame(1...3)]
         case .conflict:
             frames.insert(try Frame(command: 0x43, body: Data("1,synthetic-1,20260101000000,74;".utf8)).encoded(), at: 0)

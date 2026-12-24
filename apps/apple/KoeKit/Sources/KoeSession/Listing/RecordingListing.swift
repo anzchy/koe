@@ -128,11 +128,20 @@ public actor RecordingListing: ListProviding {
     }
 
     public func candidate(for entry: RecordingEntry) async throws -> CandidateMatch {
+        guard !reading else { throw ListingFailure.busy }
+        let operation = revision
         do {
             let resolved = try await resolveCandidate(entry)
             guard revision == resolved.operation, !reading else { throw ListingFailure.invalidated }
             return resolved.match
-        } catch { invalidate(); throw listingError(error) }
+        } catch {
+            let mapped = listingError(error)
+            // A pure query cannot revoke a view for a missing selection, nor
+            // invalidate a newer refresh after this query has been superseded.
+            if revision == operation, !reading,
+               mapped != .busy && mapped != .selectionChanged && mapped != .incomplete { invalidate() }
+            throw mapped
+        }
     }
 
     // Legacy interface remains: invocation is a new explicit choice in the currently
@@ -168,7 +177,8 @@ public actor RecordingListing: ListProviding {
     }
 
     private func resolveCandidate(_ entry: RecordingEntry) async throws -> (entry: RecordingEntry, session: SessionContext, match: CandidateMatch, operation: UInt64) {
-        guard let result = lastResult, result.isDownloadReady, viewID != nil, !reading else { throw ListingFailure.incomplete }
+        guard !reading else { throw ListingFailure.busy }
+        guard let result = lastResult, result.isDownloadReady, viewID != nil else { throw ListingFailure.incomplete }
         let operation = revision
         let session = result.snapshot.session
         try await verify(session, operation: operation)

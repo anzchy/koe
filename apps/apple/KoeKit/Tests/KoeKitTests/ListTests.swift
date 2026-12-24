@@ -93,3 +93,36 @@ func repositoryContractURL() -> URL {
         }
     }
 }
+
+@Suite struct ListR2DuplicateTests {
+    @Test func oldRowsAcrossFramesDoNotConsumeNewWindowCapacity() throws {
+        let previous = try ListResponse.decodeWindow(notifications: [listingFrame(1...5)], range: 1...5)
+        let renumbered = try Frame(command: 0x43, body: Data("77,synthetic-1,2026-01-01 00:00:00,73;".utf8)).encoded()
+        let frames = try [listingFrame(1...5), renumbered, listingFrame(6...8)]
+        let result = try ListResponse.decodeWindow(notifications: frames, range: 6...8, previous: previous)
+        #expect(result.map(\.originalName) == ["synthetic-6","synthetic-7","synthetic-8"])
+        let oneOld = try ListResponse.decodeWindow(notifications: [renumbered,listingFrame(6...8)], range: 6...8, previous: previous)
+        #expect(oneOld.count == 3)
+    }
+    @Test func oldRowsCannotFillHoleOrPermitOneExtraNewRecord() throws {
+        let previous = try ListResponse.decodeWindow(notifications: [listingFrame(1...5)], range: 1...5)
+        #expect(throws: ProtocolFailure.incompleteList) {
+            try ListResponse.decodeWindow(notifications: [listingFrame(1...5),listingFrame(6...7)], range: 6...8, previous: previous)
+        }
+        #expect(throws: ProtocolFailure.invalidList) {
+            try ListResponse.decodeWindow(notifications: [listingFrame(1...5),listingFrame(6...9)], range: 6...8, previous: previous)
+        }
+    }
+    @Test func sameFrameSameNameDifferentIndexRejectsButCrossFrameRenumberingDeduplicates() throws {
+        for pair in [("1","2"),("1","01")] {
+            let text = "\(pair.0),a,20260101000000,73;\(pair.1),a,2026-01-01 00:00:00,73;"
+            let frame = try Frame(command: 0x43, body: Data(text.utf8)).encoded()
+            #expect(throws: ProtocolFailure.invalidList) { try ListResponse.decode(notifications: [frame], independentCount: 1) }
+        }
+        let first = try Frame(command: 0x43, body: Data("1,a,20260101000000,73;".utf8)).encoded()
+        let second = try Frame(command: 0x43, body: Data("2,a,2026-01-01 00:00:00,73;".utf8)).encoded()
+        #expect(try ListResponse.decode(notifications: [first,second], independentCount: 1).count == 1)
+        let identical = try Frame(command: 0x43, body: Data("1,a,20260101000000,73;1,a,20260101000000,73;".utf8)).encoded()
+        #expect(try ListResponse.decode(notifications: [identical], independentCount: 1).count == 1)
+    }
+}

@@ -44,12 +44,14 @@ public enum ListResponse {
             oldByName[old.originalName] = old
         }
         let records = try decodeRecords(notifications: notifications, maximumRecords: ReceiveLimits.maximumListCount)
-        guard records.count <= range.count else { throw ProtocolFailure.invalidList }
         var newRecords: [RecordingEntry] = []
         for entry in records {
             if let old = oldByName[entry.originalName] {
                 guard try sameMetadata(old, entry) else { throw ProtocolFailure.invalidList }
-            } else { newRecords.append(entry) }
+            } else {
+                guard newRecords.count < range.count else { throw ProtocolFailure.invalidList }
+                newRecords.append(entry)
+            }
         }
         guard newRecords.count == range.count else { throw ProtocolFailure.incompleteList }
         return newRecords
@@ -78,6 +80,7 @@ public enum ListResponse {
                           bodyCount <= ReceiveLimits.maximumWindowBodyBytes,
                           let text = String(data: frame.body, encoding: .utf8) else { throw ProtocolFailure.invalidList }
                     var indexes: [String: String] = [:] // conflict checks are per frame
+                    var nameIndexes: [String: String] = [:]
                     for row in text.split(separator: ";", omittingEmptySubsequences: false) {
                         let trimmed = row.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.isEmpty { continue }
@@ -91,9 +94,13 @@ public enum ListResponse {
                         let numericIndex = String(entry.index.drop(while: { $0 == "0" }))
                         let indexKey = numericIndex.isEmpty ? "0" : numericIndex
                         if let old = indexes[indexKey], old != entry.originalName { throw ProtocolFailure.invalidList }
+                        // P0 parse_list rejects a name at different raw indices in
+                        // one frame; only separate frames may renumber repeats.
+                        if let old = nameIndexes[entry.originalName], old != entry.index { throw ProtocolFailure.invalidList }
                         if names[entry.originalName] == nil { records.append(entry) }
                         names[entry.originalName] = entry
                         indexes[indexKey] = entry.originalName
+                        nameIndexes[entry.originalName] = entry.index
                         guard records.count <= maximumRecords else { throw ProtocolFailure.incompleteList }
                     }
                 }
