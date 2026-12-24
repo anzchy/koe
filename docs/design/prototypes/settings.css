@@ -1,0 +1,10 @@
+/* Keep the destination and the action visible together in the 600 × 560 window. */
+[data-pane="transcribe"] { gap: var(--sp-sm); }
+[data-pane="transcribe"] .set-row { padding-block: var(--sp-sm); }
+[data-pane="transcribe"] .input { width: 54%; }
+#destination, #upload-domain { overflow-wrap: anywhere; }
+#upload-domain { margin-bottom: var(--sp-md); display: block; }
+#upload-domain strong { display: block; margin-top: var(--sp-xs); }
+#card-status.invalid { color: var(--status-err-t); }
+#test-result.valid { color: var(--status-ok-t); }
+.mac-settings .btn { text-decoration: none; }

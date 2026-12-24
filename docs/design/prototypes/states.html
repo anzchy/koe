@@ -12,7 +12,7 @@
       <h1>koe · 关键异常态</h1>
       <a class="back-link" href="index.html">返回索引</a>
     </div>
-    <p class="meta">每个异常状态 = 一句原因 + 一个可执行按钮，不显示裸错误码（§9）。图形与小字使用分离的状态色 token（§3.3 / §3.4），深浅色均通过 WCAG AA。</p>
+    <p class="meta">这里汇总各类异常提示。可通过按钮进入恢复步骤，也可从<a class="back-link" href="user-journey.html#jC">异常恢复旅程</a>在原窗口中查看每一种故障。</p>
   </header>
 
   <main class="gallery-card">
@@ -20,50 +20,50 @@
     <div class="banner warn">
       <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
       <span class="banner-text">蓝牙已关闭。</span>
-      <button type="button" class="btn btn-sm" data-toast="正在打开系统蓝牙设置">打开设置</button>
+      <a class="btn btn-sm" href="card.html?scene=enable">打开设置</a>
     </div>
 
     <div class="banner warn">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 3 3.8v3.9c0 3.1 2.1 5.6 5 6.5 2.9-.9 5-3.4 5-6.5V3.8L8 1.8Z"/><rect x="6.2" y="7.5" width="3.6" height="2.8" rx=".6"/><path d="M7 7.5V6.6a1 1 0 0 1 2 0v.9"/></svg>
       <span class="banner-text">koe 需要蓝牙权限才能连接录音卡。</span>
-      <button type="button" class="btn btn-sm" data-toast="正在打开隐私与安全性设置">打开设置</button>
+      <a class="btn btn-sm" href="card.html?scene=allow">打开设置</a>
     </div>
 
     <div class="banner warn">
       <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
       <span class="banner-text">这个固件版本尚未验证，可能无法下载。</span>
-      <button type="button" class="btn btn-sm" data-toast="继续尝试下载">仍然尝试</button>
+      <a class="btn btn-sm" href="card.html?scene=key&amp;unverified=1">仍然尝试</a>
     </div>
 
     <div class="banner info">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h7M3 11.5h5"/></svg>
       <span class="banner-text">还没有可用的转录方式。</span>
-      <a class="btn btn-sm" href="settings.html">设置转录</a>
+      <a class="btn btn-sm" href="settings.html?scene=transcription">设置转录</a>
     </div>
 
     <div class="banner info">
       <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg>
       <span class="banner-text">需要先下载中文转写模型，约 <span class="tnum">600 MB</span>。</span>
-      <button type="button" class="btn btn-sm" data-toast="开始下载中文转写模型">下载模型</button>
+      <a class="btn btn-sm" href="library.html?scene=model">下载模型</a>
     </div>
 
     <div class="gallery-label">错误与容量横幅 · 认证 / 下载 / 空间</div>
     <div class="banner err">
       <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
       <span class="banner-text">密钥与这张卡不匹配。</span>
-      <a class="btn btn-sm" href="settings.html">修改密钥</a>
+      <a class="btn btn-sm" href="settings.html?scene=repair">修改密钥</a>
     </div>
 
     <div class="banner err">
       <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
       <span class="banner-text">连接断开，这条录音没有下载完整。</span>
-      <button type="button" class="btn btn-sm" data-toast="开始重新下载">重新下载</button>
+      <a class="btn btn-sm" href="card.html?scene=download">重新下载</a>
     </div>
 
     <div class="banner warn">
       <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
-      <span class="banner-text">本机空间不足，还需要 <span class="tnum">120 MB</span>。</span>
-      <a class="btn btn-sm" href="library.html">管理录音</a>
+      <span class="banner-text">本机空间不足，还需要 <span class="tnum">8 MB</span>。</span>
+      <a class="btn btn-sm" href="library.html?scene=manage">管理录音</a>
     </div>
 
     <div class="gallery-label">部分转录失败（页内分段重试）</div>
@@ -71,10 +71,10 @@
       <div class="banner warn">
         <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
         <span class="banner-text">有 <span class="tnum">1</span> 段没有转录成功，其余内容已保存。</span>
-        <button type="button" class="btn btn-sm" data-toast="正在重试 09:20 这一段">重试这一段</button>
+        <a class="btn btn-sm" href="library.html?scene=retry">重试这一段</a>
       </div>
       <div class="seg">
-        <button type="button" class="seg-ts" data-sec="560">09:20</button>
+        <a class="seg-ts" href="library.html?scene=partial">09:20</a>
         <div class="seg-body"><p class="seg-text">这一段没有转录成功，其余段落可正常阅读与导出。</p></div>
       </div>
     </div>
@@ -85,7 +85,7 @@
         <svg class="ico-empty" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
         <h3>没找到录音卡</h3>
         <p>请关闭「得到」App，等卡上白灯闪烁后再试。</p>
-        <button type="button" class="btn" data-toast="正在重新扫描录音卡">重新扫描</button>
+        <a class="btn" href="card.html?scene=scan">重新扫描</a>
       </div>
     </div>
 
@@ -96,8 +96,8 @@
           <h3 id="demo-del-h">删除「产品周会」？</h3>
           <p>只删除本机副本，卡上的录音不受影响。转录文字也会一并删除，此操作不可恢复。</p>
           <div class="dialog-acts">
-            <button type="button" class="btn">取消</button>
-            <button type="button" class="btn danger" data-toast="已删除本机副本">删除本机副本</button>
+            <a class="btn" href="library.html">取消</a>
+            <a class="btn danger" href="library.html?scene=delete&amp;record=weekly">体验删除确认</a>
           </div>
         </div>
       </div>
