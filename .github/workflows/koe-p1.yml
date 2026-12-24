@@ -77,6 +77,18 @@
           }
         },
         {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh check-macos"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_ci_swift_reports.py -v"
+        },
+        {
           "run": "bash tools/ci/apple_ci.sh macos"
         }
       ],

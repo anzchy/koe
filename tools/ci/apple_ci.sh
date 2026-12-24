@@ -2,6 +2,7 @@
 # Actual platform gates; fixture tests of this script are not platform evidence.
 set -euo pipefail
 mode=${1:-}
+ci_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 fail() { printf 'BLOCKED: %s\n' "$1"; exit 78; }
 case "$mode" in macos|ios|check-macos) ;; *) fail INVALID_APPLE_CHECK_MODE;; esac
 [[ $(uname -s) == Darwin ]] || fail MACOS_RUNNER_REQUIRED
@@ -30,7 +31,7 @@ if [[ -n ${DEVELOPER_DIR:-} ]]; then clean_env+=("DEVELOPER_DIR=$DEVELOPER_DIR")
 common=(--disable-automatic-resolution --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -strict-concurrency=complete)
 run_captured() {
   label=$1; shift
-  if ! "$@" >"$scratch/command.log" 2>&1; then printf 'FAIL: %s (compiler/test output withheld)\n' "$label"; exit 1; fi
+  if ! "$@" >"$scratch/command.log" 2>&1; then printf 'FAIL: %s (compiler/test output withheld)\n' "$label"; return 1; fi
   printf 'PASS: %s\n' "$label"
 }
 if [[ $mode == ios ]]; then
@@ -42,14 +43,27 @@ if [[ $mode == ios ]]; then
 else
   [[ -f apps/apple/KoeCLI/Package.swift ]] || fail KOECLI_NOT_INTEGRATED
   clean_env+=("SDKROOT=$(xcrun --sdk macosx --show-sdk-path)")
-  run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"
-  run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"
+  # Build/replay independently before unit tests, so a failed test run cannot
+  # hide the offending public contract case. Never print a raw replay log.
   run_captured cli-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeCLI "${common[@]}"
-  run_captured cli-contract-replay "${clean_env[@]}" swift run --package-path apps/apple/KoeCLI KoeCLI contracts/p0/v1/receive.json
-  # CLI output contains only the public synthetic contract's per-case results.
-  cat "$scratch/command.log"
-  bin_path=$("${clean_env[@]}" swift build --package-path apps/apple/KoeCLI --show-bin-path)
+  bin_path=$("${clean_env[@]}" swift build --package-path apps/apple/KoeCLI --show-bin-path 2>"$scratch/path.log") || fail CLI_BINARY_PATH_UNAVAILABLE
+  [[ $bin_path == /* && $bin_path != *$'\n'* && -x "$bin_path/KoeCLI" ]] || fail CLI_BINARY_PATH_INVALID
+  failed=0
+  replay() {
+    label=$1; shift
+    process_code=0
+    "$@" >"$scratch/replay.log" 2>&1 || process_code=$?
+    if python3 "$ci_dir/replay_summary.py" --contract contracts/p0/v1/receive.json --log "$scratch/replay.log" --exit-code "$process_code"; then
+      printf 'PASS: %s\n' "$label"
+    else
+      printf 'FAIL: %s (raw replay output withheld)\n' "$label"
+      failed=1
+    fi
+  }
+  replay cli-contract-replay "${clean_env[@]}" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
   mkdir "$scratch/no-python-path"
-  run_captured cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
-  cat "$scratch/command.log"
+  replay cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
+  if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
+  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
+  exit "$failed"
 fi

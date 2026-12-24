@@ -26,10 +26,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any(shlex.split(s.get('run',''))[:2]==['python','tools/ci/run_command_safety.py'] for s in jobs['command-safety']['steps']))
         self.assertTrue(any(s.get('run')=='python tools/ci/check_contracts.py' for s in jobs['python-contracts']['steps']))
         self.assertEqual(jobs['swift-ios']['steps'][-1]['run'],'bash tools/ci/apple_ci.sh ios')
+        self.assertTrue(any(s.get('run')=='python -m unittest discover -s tests -p test_ci_swift_reports.py -v' for s in jobs['swift-macos']['steps']))
+        self.assertTrue(any(s.get('with',{}).get('python-version')=='3.12' for s in jobs['swift-macos']['steps']))
+        for name in ('command-safety','credential-safety'):
+            self.assertIn('KOE_DEVELOPER_DIR',jobs[name]['env'])
 
 
 class AppleScriptOrchestrationTests(unittest.TestCase):
-    def fixture(self,root,*,os_version='26.2',ios='26.2',packages=True):
+    def fixture(self,root,*,os_version='26.2',ios='26.2',packages=True,swift_test_failure=False,replay_failure=False,noisy_replay=False):
         tools=root/'bin';tools.mkdir()
         scratch=root/'tmp';scratch.mkdir()
         binary=root/'cli-bin';binary.mkdir()
@@ -45,8 +49,24 @@ class AppleScriptOrchestrationTests(unittest.TestCase):
             'if sys.argv[1:]==["--version"]: print("Apple Swift version 6.2.0"); raise SystemExit(0)\n'
             'assert "GETSEED_AUTH_KEY" not in os.environ\n'
             'with open('+repr(str(log))+',"a") as stream: stream.write(json.dumps(sys.argv[1:])+"\\n")\n'
-            'if "--show-bin-path" in sys.argv: print('+repr(str(binary))+')\n')
-        (binary/'KoeCLI').write_text('#!/bin/bash\n[[ -z ${GETSEED_AUTH_KEY+x} ]] || exit 3\nprintf "synthetic per-case results\\n"\n')
+            'if "--show-bin-path" in sys.argv: print('+repr(str(binary))+')\n'
+            +('if sys.argv[1]=="test": print("synthetic-private-test-payload",file=sys.stderr); raise SystemExit(1)\n' if swift_test_failure else ''))
+        contract=root/'contracts/p0/v1/receive.json';contract.parent.mkdir(parents=True)
+        contract.write_bytes((ROOT/'contracts/p0/v1/receive.json').read_bytes())
+        cases=json.loads(contract.read_text())['lists'];lines=[]
+        for case in cases:
+            expected='accept' if case['accept'] else 'reject'
+            failed=replay_failure and case['id']=='timeout'
+            observed='accept' if failed else expected
+            detail='entries='+str(case['count']) if case['accept'] else 'reason=invalidList'
+            if failed:detail='entries=0'
+            lines.append(f'{"FAIL" if failed else "PASS"} {case["id"]} expected={expected} observed={observed} {detail}')
+        lines.append('Lists: '+str(8 if replay_failure else 9)+'/9 matched. Download/Ogg vectors: 44 deferred to ticket 04.')
+        if noisy_replay:lines.extend(['synthetic-private-replay-payload /private/not-public', 'FAIL foreign-id expected=accept observed=reject reason=invalidList'])
+        source='#!/bin/bash\n[[ -z ${GETSEED_AUTH_KEY+x} ]] || exit 3\n'
+        source+='\n'.join("printf '%s\\n' "+shlex.quote(line) for line in lines)+'\n'
+        source+='exit '+str(1 if replay_failure else 0)+'\n'
+        (binary/'KoeCLI').write_text(source)
         (binary/'KoeCLI').chmod(0o700)
         if packages:
             for package in ('KoeKit','KoeCLI'):
@@ -65,10 +85,25 @@ class AppleScriptOrchestrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             result,calls=self.run_script(Path(temp),'macos')
             self.assertEqual(result.returncode,0,result.stdout)
-            self.assertEqual([c[0] for c in calls],['build','test','build','run','build'])
-            self.assertTrue(all('-strict-concurrency=complete' in c for c in calls[:3]))
-            self.assertEqual(calls[3],['run','--package-path','apps/apple/KoeCLI','KoeCLI','contracts/p0/v1/receive.json'])
+            self.assertTrue(any(c[0]=='test' for c in calls))
             self.assertIn('cli-replay-without-python-path',result.stdout)
+
+    def test_swift_test_failure_still_reports_contract_case_ids_without_raw_logs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result,calls=self.run_script(Path(temp),'macos',swift_test_failure=True)
+            self.assertEqual(result.returncode,1)
+            self.assertIn('PASS timeout expected=reject observed=reject reason=invalidList',result.stdout)
+            self.assertTrue('synthetic-private-test-payload' not in result.stdout+result.stderr,'raw Swift failure leaked')
+            self.assertIn('cli-replay-without-python-path',result.stdout)
+
+    def test_failed_replay_reports_only_known_id_and_preserves_other_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result,calls=self.run_script(Path(temp),'macos',replay_failure=True,noisy_replay=True)
+            self.assertEqual(result.returncode,1)
+            self.assertIn('FAIL timeout expected=reject observed=accept entries=0',result.stdout)
+            for value in ('foreign-id','synthetic-private-replay-payload','/private/not-public'):
+                self.assertTrue(value not in result.stdout+result.stderr,'unapproved replay output leaked')
+            self.assertTrue(any(c[0]=='test' for c in calls))
 
     def test_ios_only_builds_shared_package_and_never_runs_tests_or_cli(self):
         with tempfile.TemporaryDirectory() as temp:

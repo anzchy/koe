@@ -18,8 +18,18 @@ func literal(_ expression: ExprSyntax) -> String? {
        let inner = tuple.elements.first { return literal(inner.expression) }
     if let sequence = expression.as(SequenceExprSyntax.self) {
         let parts = Array(sequence.elements)
-        if parts.count == 3, parts[1].as(BinaryOperatorExprSyntax.self)?.operator.text == "+",
-           let a = literal(parts[0]), let b = literal(parts[2]), a.utf8.count + b.utf8.count <= 4096 { return a + b }
+        if parts.count >= 3 && parts.count % 2 == 1 {
+            var value = ""
+            for i in parts.indices {
+                if i % 2 == 1 {
+                    guard parts[i].as(BinaryOperatorExprSyntax.self)?.operator.text == "+" else { return nil }
+                } else {
+                    guard let part = literal(parts[i]), value.utf8.count + part.utf8.count <= 4096 else { return nil }
+                    value += part
+                }
+            }
+            return value
+        }
     }
     if let call = expression.as(FunctionCallExprSyntax.self),
        call.calledExpression.as(DeclReferenceExprSyntax.self)?.baseName.text == "String" {
@@ -29,6 +39,42 @@ func literal(_ expression: ExprSyntax) -> String? {
            let count = args[1].expression.as(IntegerLiteralExprSyntax.self)?.representedLiteralValue,
            count >= 0, count <= 512, text.utf8.count * count <= 4096 {
             return String(repeating: text, count: count)
+        }
+    }
+    return nil
+}
+
+func byteValue(_ expression: ExprSyntax) -> [UInt8]? {
+    if let tuple = expression.as(TupleExprSyntax.self), tuple.elements.count == 1, let inner = tuple.elements.first {
+        return byteValue(inner.expression)
+    }
+    if let array = expression.as(ArrayExprSyntax.self) {
+        guard array.elements.count <= 4096 else { return nil }
+        var bytes: [UInt8] = []
+        for element in array.elements {
+            guard let number = element.expression.as(IntegerLiteralExprSyntax.self)?.representedLiteralValue,
+                  number >= 0 && number <= 255 else { return nil }
+            bytes.append(UInt8(number))
+        }
+        return bytes
+    }
+    if let member = expression.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "utf8",
+       let base = member.base, let value = literal(base), value.utf8.count <= 4096 { return Array(value.utf8) }
+    guard let call = expression.as(FunctionCallExprSyntax.self) else { return nil }
+    let spelling = call.calledExpression.tokens(viewMode: .sourceAccurate).map(\.text)
+    let constructors: [[String]] = [["Data"], ["Foundation", ".", "Data"], ["Array"], ["Array", "<", "UInt8", ">"],
+        ["Swift", ".", "Array", "<", "UInt8", ">"], ["[", "UInt8", "]"], ["[", "Swift", ".", "UInt8", "]"]]
+    guard constructors.contains(spelling) else { return nil }
+    let arguments = Array(call.arguments)
+    if arguments.count == 1 { return byteValue(arguments[0].expression) }
+    if arguments.count == 2, arguments[1].label?.text == "count",
+       let count = arguments[1].expression.as(IntegerLiteralExprSyntax.self)?.representedLiteralValue,
+       count >= 0 && count <= 4096 {
+        if arguments[0].label?.text == "repeating",
+           let value = arguments[0].expression.as(IntegerLiteralExprSyntax.self)?.representedLiteralValue,
+           value >= 0 && value <= 255 { return Array(repeating: UInt8(value), count: count) }
+        if arguments[0].label?.text == "bytes", let value = byteValue(arguments[0].expression), count <= value.count {
+            return Array(value.prefix(count))
         }
     }
     return nil
@@ -53,12 +99,12 @@ final class Policy: SyntaxVisitor {
             if ["<REDACTED>", "REDACTED", "<redacted>"].contains(value) { return }
             if synthetic && ["", "invalid", String(repeating: "ab", count: 16), String(repeating: "z", count: 32)].contains(value) { return }
             emit(expression, "CREDENTIAL_LITERAL")
-        } else if let array = expression.as(ArrayExprSyntax.self), !array.elements.isEmpty,
-                  array.elements.allSatisfy({ $0.expression.is(IntegerLiteralExprSyntax.self) }) {
-            if synthetic && array.elements.count == 16 && array.elements.allSatisfy({ $0.expression.as(IntegerLiteralExprSyntax.self)?.representedLiteralValue == 0 }) { return }
+        } else if let bytes = byteValue(expression), !bytes.isEmpty {
+            if synthetic && bytes.count == 16 && (bytes.allSatisfy({ $0 == 0 }) || bytes.allSatisfy({ $0 == 0xab })) { return }
             emit(expression, "CREDENTIAL_LITERAL")
         }
     }
+
     func tainted(_ expression: ExprSyntax) -> Bool {
         if let reference = expression.as(DeclReferenceExprSyntax.self) {
             return sensitive(reference.baseName.text) || scopes.last!.contains(reference.baseName.text)
@@ -106,6 +152,13 @@ final class Policy: SyntaxVisitor {
                 ?? elements[0].as(MemberAccessExprSyntax.self)?.declName.baseName.text ?? ""
             material(elements[2], name: name)
             if sensitive(name) || tainted(elements[2]) { scopes[scopes.count - 1].insert(name) }
+        }
+        return .visitChildren
+    }
+    override func visit(_ node: FunctionParameterSyntax) -> SyntaxVisitorContinueKind {
+        if let value = node.defaultValue?.value {
+            material(value, name: node.firstName.text)
+            if let name = node.secondName?.text { material(value, name: name) }
         }
         return .visitChildren
     }

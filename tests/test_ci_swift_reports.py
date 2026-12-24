@@ -12,12 +12,13 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools/ci'))
 from run_command_safety import run_safety
 from verify_safety_report import ReportFailure
+from apple_environment import tool_environment
 
 
 @unittest.skipUnless(sys.platform=='darwin' and shutil.which('swift'),'host Swift reporting fixture requires Swift')
 class SwiftReportingIntegrationTests(unittest.TestCase):
     def run_fixture(self,root):
-        compiler=Path(subprocess.check_output(['xcrun','--find','swiftc'],text=True).strip()).resolve()
+        compiler=Path(subprocess.check_output(['xcrun','--find','swiftc'],text=True,env=tool_environment()).strip()).resolve()
         developer=next(p for p in compiler.parents if p.name=='Developer' and (p/'Toolchains').is_dir())
         with patch.dict(os.environ,{'DEVELOPER_DIR':str(developer)}):
             return run_safety(root,disable_manifest_sandbox=True)

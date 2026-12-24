@@ -83,11 +83,22 @@ class PythonPolicy(ast.NodeVisitor):
             key=node.slice.value if isinstance(node.slice,ast.Index) else node.slice
             if sensitive(constant(key,self.constants)):return True
         return any(self.tainted(child) for child in ast.iter_child_nodes(node))
+    def defaults(self,args):
+        positional=[*args.posonlyargs,*args.args]
+        for argument,default in zip(positional[len(positional)-len(args.defaults):],args.defaults):
+            self.material(default,argument.arg);self.visit(default)
+        for argument,default in zip(args.kwonlyargs,args.kw_defaults):
+            if default is not None:self.material(default,argument.arg);self.visit(default)
     def visit_FunctionDef(self,node):
+        self.defaults(node.args)
         self.scopes.append((dict(self.constants),{a.arg for a in (*node.args.posonlyargs,*node.args.args,*node.args.kwonlyargs) if sensitive(a.arg)}))
         for statement in node.body:self.visit(statement)
         self.scopes.pop()
     visit_AsyncFunctionDef=visit_FunctionDef
+    def visit_Lambda(self,node):
+        self.defaults(node.args)
+        self.scopes.append((dict(self.constants),{a.arg for a in (*node.args.posonlyargs,*node.args.args,*node.args.kwonlyargs) if sensitive(a.arg)}))
+        self.visit(node.body);self.scopes.pop()
     def assignment(self,target,value):
         name=target.id if isinstance(target,ast.Name) else target.attr if isinstance(target,ast.Attribute) else ''
         self.material(value,name)
@@ -145,7 +156,7 @@ def scan_repository(root):
         identity=hashlib.sha256(str(relative).encode()).hexdigest()[:12]
         if any(part=='.env' or part.startswith('.env.') for part in relative.parts):
             findings.append(dict(source_id=identity,line=0,code='ENV_FILE_NOT_ALLOWED'));continue
-        if relative.suffix not in ('.py','.json','.yml','.yaml'):continue
+        if relative.suffix not in ('.py','.json') and relative!=Path('.github/workflows/koe-p1.yml'):continue
         path=Path(root)/relative
         if path.is_symlink() or Path(root).resolve() not in path.resolve().parents:
             findings.append(dict(source_id=identity,line=0,code='UNSAFE_SOURCE_PATH'));continue

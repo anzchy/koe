@@ -15,6 +15,14 @@ from command_guard import probe_sender,GuardFailure
 
 
 class CredentialPolicyTests(unittest.TestCase):
+    def test_positional_keyword_and_async_defaults_are_inspected(self):
+        for source in ('def f(auth_key="synthetic-private-default"): pass',
+                       'def f(*, api_key="synthetic-private-default"): pass',
+                       'async def f(password="syn"+"thetic-private-default",/): pass'):
+            self.assertTrue(bool(scan_python(source)),'credential default was not rejected')
+        for source in ('def f(auth_key=None): pass','def f(*, password=None): pass',
+                       'def f(auth_key="ab"*16): pass'):
+            self.assertEqual(scan_python(source,fixture=True),[])
     def test_python_ast_literals_aliases_concat_and_logging_fail(self):
         cases=['AUTH_KEY = "a" * 32',
                'self.auth_key = bytes.fromhex("ab" * 16)',
@@ -56,6 +64,15 @@ class CredentialPolicyTests(unittest.TestCase):
             with patch.object(Path,'read_text',side_effect=AssertionError('env must not be read')):
                 result=scan_repository(root)
             self.assertEqual([r['code'] for r in result],['ENV_FILE_NOT_ALLOWED'])
+
+    def test_general_yaml_not_misparsed_as_json_but_this_workflow_requires_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);subprocess.run(['git','init','-q',str(root)],check=True,capture_output=True)
+            (root/'project.yml').write_text('name: synthetic\ntargets:\n  Kit:\n    type: framework\n')
+            self.assertEqual(scan_repository(root),[])
+            workflow=root/'.github/workflows/koe-p1.yml';workflow.parent.mkdir(parents=True)
+            workflow.write_text('name: synthetic\njobs: {}\n')
+            self.assertEqual([f['code'] for f in scan_repository(root)],['SOURCE_PARSE_FAILED'])
 
 
 class CommandPolicyTests(unittest.IsolatedAsyncioTestCase):
