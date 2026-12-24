@@ -1,5 +1,6 @@
 """Build only: private ordered three-target grant and a separately signed app."""
 import argparse
+from build_support import validate_source_root, private_build_directory
 from datetime import datetime
 import hashlib
 import json
@@ -25,15 +26,15 @@ def main():
     parser.add_argument('--baseline',required=True)
     parser.add_argument('--targets',nargs=3,required=True)
     parser.add_argument('--human-stopped-confirmed',action='store_true')
+    parser.add_argument('--build-parent',default='/private/tmp')
     args=parser.parse_args()
-    if subprocess.check_output(['git','branch','--show-current'],cwd=ROOT,text=True).strip()!='task/koe-p0-validation':
-        raise SystemExit('Wrong branch')
+    validate_source_root(ROOT)
     baseline_path=Path(args.baseline).resolve(strict=True)
     baseline,baseline_hash=read_private_json(baseline_path)
     inventory=checked_inventory(baseline)
     if len(inventory)!=8 or len(set(args.targets))!=3 or any(a not in {r['sample'] for r in inventory} for a in args.targets):
         raise SystemExit('Exactly three unique selected targets from the complete eight-record baseline required')
-    run=Path(tempfile.mkdtemp(prefix='koe-p0-batch3-',dir='/private/tmp'))
+    run=private_build_directory(args.build_parent,'koe-batch-build-')
     os.chmod(run,0o700);(run/'claims').mkdir(mode=0o700)
     app=run/'GetSeedP0Batch.app';macos=app/'Contents/MacOS';macos.mkdir(parents=True)
     config_path=run/'batch-targets.json';result=run/'result.json'
@@ -63,16 +64,9 @@ def main():
         f'sys.path.insert(0,{str(ROOT/"getseed-cli")!r})\n'
         'import p0_batch_download\n'
         f'_koe_exit_code=p0_batch_download.app_main({str(config_path)!r},{str(result)!r},{digest!r})\n')
-    constants=dict(PY_BASE=python['base'],PY_PROGRAM=str(macos/'GetSeedP0Batch'),RESULT_PATH=str(result),BUNDLE_ID=BUNDLE_ID,PY_BOOTSTRAP=bootstrap)
+    constants=dict(PY_BASE=python['base'],PY_PROGRAM=str(macos/'GetSeedP0Batch'),RESULT_PATH=str(result),RESULT_SCHEMA='koe-p0-batch-result-v1',BUNDLE_ID=BUNDLE_ID,PY_BOOTSTRAP=bootstrap)
     (run/'LaunchConfig.h').write_text('\n'.join('#define '+k+' '+json.dumps(v) for k,v in constants.items())+'\n')
     launcher=(ROOT/'tools/p0/ReadOnlyLauncher.m').read_text()
-    launcher=launcher.replace('@"koe-p0-list-v1"','@"koe-p0-batch-result-v1"')
-    launcher=launcher.replace('    NSDictionary *payload =','    if ([[NSFileManager defaultManager] fileExistsAtPath:@RESULT_PATH]) return;\n    NSDictionary *payload =')
-    launcher=launcher.replace('        startupResult(@"LAUNCHER_STARTED", @"");','')
-    launcher=launcher.replace('        return code == 0 ? 0 : 3;',
-        '        PyObject *mainModule=PyImport_AddModule("__main__");\n'
-        '        PyObject *value=mainModule ? PyDict_GetItemString(PyModule_GetDict(mainModule),"_koe_exit_code") : NULL;\n'
-        '        return code==0 && value && PyLong_Check(value) && PyLong_AsLong(value)==0 ? 0 : 3;')
     source=run/'BatchLauncher.m';source.write_text(launcher)
     binary=macos/'GetSeedP0Batch'
     subprocess.run(['xcrun','clang','-fobjc-arc','-framework','Foundation','-I'+python['include'],'-I'+str(run),str(source),

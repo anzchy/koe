@@ -13,11 +13,12 @@ import json
 import os
 from pathlib import Path
 import uuid
+from result_history import archive_copy
 
 from p0_readonly import ReadOnlyCard,ProbeStop,discover_unique,owner_credential
 from p0_pages import collect_pages
 from p0_single_download import (SingleTargetCard,checked_inventory,read_private_json,bind_live_target,
-                                retention_summary,prepare_output,save_validated,safe_reason)
+                                retention_summary,prepare_output,save_validated,safe_reason,assert_transfer_clean)
 
 
 def digest_grant(config):
@@ -207,6 +208,7 @@ async def execute_batch(grant,sessions,destination,journal):
                     raise ProbeStop('LATE_TRANSFER_ERROR_STOP')
                 target_journal.stage('B_FIRST_WINDOW_SAME_DOWNLOAD_SESSION')
                 first_after=await card.snapshot()
+                assert_transfer_clean(card)
             after=await complete_list(sessions,journal,first=first_after)
             summary=checked_retention(after,bindings)
             item['retention']['B']=summary
@@ -257,7 +259,7 @@ class LiveBatchSessions:
     @asynccontextmanager
     async def connected(self,card):
         try:
-            key=owner_credential(use_owner_client=True)
+            key=owner_credential()
             await asyncio.wait_for(card.connect_device(self.device,key,
                 manufacturer_data=self.candidate.manufacturer_data),timeout=30)
             key=None
@@ -277,6 +279,7 @@ class LiveBatchSessions:
 
 
 async def live_run(grant,run_dir,journal):
+    owner_credential()  # Fail before scanning; no source-file credential fallback.
     selected=[r for r in grant.inventory if r['sample'] in grant.order]
     journal.stage('PRIVATE_BATCH_OUTPUT_PREFLIGHT')
     destination=prepare_output(grant.config['output_root'],sum(r['bytes'] for r in selected),grant.grant_id)
@@ -302,7 +305,7 @@ def app_main(config_path,result_path,expected_digest):
                 entries=old['items']
                 if len(entries)!=3 or any(r.get('download_request_attempted') is not False or r.get('download_request_sent') is not False for r in entries.values()):return 3
             except Exception:return 3
-            os.link(result,run_dir/('pre-download-history-'+uuid.uuid4().hex+'.json'))
+            archive_copy(result,run_dir,'pre-download-history-')
         journal=None
         try:
             grant=load_batch_grant(config_path,expected_digest)

@@ -40,6 +40,7 @@ import sys
 import time
 import zlib
 from datetime import datetime
+from credentials import explicit_auth_key
 
 # Optional dependencies are loaded only when hardware/authentication is used.
 BleakClient = BleakScanner = None
@@ -146,15 +147,7 @@ class Card:
     async def connect(self, timeout=15.0, retries=3):
         global BleakClient, BleakScanner
         if self.do_auth:
-            key = self.auth_key or os.environ.get("GETSEED_AUTH_KEY")
-            if not key or len(key.strip()) != 32:
-                raise ValidationError("Set GETSEED_AUTH_KEY explicitly (32 hex characters)")
-            try:
-                self.auth_key = bytes.fromhex(key.strip())
-            except ValueError:
-                raise ValidationError("Invalid local credential format") from None
-            if len(self.auth_key) != 16:
-                raise ValidationError("Invalid local credential format")
+            self.auth_key = bytes.fromhex(explicit_auth_key(self.auth_key))
         from bleak import BleakClient, BleakScanner
         if self.addr:
             dev = await BleakScanner.find_device_by_address(self.addr, timeout=timeout)
@@ -180,23 +173,28 @@ class Card:
         else:
             raise RuntimeError(f"连接失败：{last}")
         self.log(f"[连接] 成功，MTU={self.client.mtu_size}")
-        # 控制通道是否存在？（0.2.x 若改了服务结构，这里能第一时间暴露）
-        svcs = self.client.services
-        if svcs.get_characteristic(CH_NOTIFY) is None:
-            names = [s.uuid for s in svcs]
-            raise RuntimeError(
-                "连上了，但找不到控制通道 notify 特征 9102。\n"
-                "  这通常意味着固件改了 GATT 结构（0.2.x 可能如此）。\n"
-                f"  实际服务列表：{names}")
-        await self.client.start_notify(CH_NOTIFY, self._on_notify)
-        # 订阅数据通道（认证响应走这里）；旧固件可能没有，忽略失败
         try:
-            await self.client.start_notify(CH_DAT_N, self._on_data)
-        except Exception as e:  # noqa
-            self.log(f"[提示] 数据通道 9002 订阅失败（旧固件可能无需）：{e}")
-        await asyncio.sleep(0.4)
-        if self.do_auth:
-            await self.authenticate()
+            # 控制通道是否存在？（0.2.x 若改了服务结构，这里能第一时间暴露）
+            svcs = self.client.services
+            if svcs.get_characteristic(CH_NOTIFY) is None:
+                names = [s.uuid for s in svcs]
+                raise RuntimeError(
+                    "连上了，但找不到控制通道 notify 特征 9102。\n"
+                    "  这通常意味着固件改了 GATT 结构（0.2.x 可能如此）。\n"
+                    f"  实际服务列表：{names}")
+            await self.client.start_notify(CH_NOTIFY, self._on_notify)
+            # 订阅数据通道（认证响应走这里）；旧固件可能没有，忽略失败
+            try:
+                await self.client.start_notify(CH_DAT_N, self._on_data)
+            except Exception as e:  # noqa
+                self.log(f"[提示] 数据通道 9002 订阅失败（旧固件可能无需）：{e}")
+            await asyncio.sleep(0.4)
+            if self.do_auth:
+                if not await self.authenticate() or not self.authed:
+                    raise ValidationError('Normal authentication failed')
+        except BaseException:
+            await self.close()
+            raise
         return self
 
     async def _send_logical(self, frame16: bytes):
@@ -216,37 +214,33 @@ class Card:
         return None
 
     async def authenticate(self):
-        """固件 0.2.5+ 动态挑战-应答：取 nonce → 用 auth_key 算应答 → 解锁控制通道。"""
+        """Validate existing protocol replies; authentication algorithm unchanged."""
         self.data_resp = []
         self.data_plain = []
+        self.authed = False
         try:
-            # 01/02：读设备信息 / SN（可选，主要用于确认链路；也让设备进入会话）
-            await self._send_logical(bytes([0x01]) + b"\x00" * 15); await asyncio.sleep(0.2)
-            await self._send_logical(bytes([0x02]) + b"\x00" * 15); await asyncio.sleep(0.2)
-            # 42 txn：请求挑战 nonce
-            await self._send_logical(bytes([0x42, AUTH_TXN]) + b"\x00" * 14)
-            reply = await self._await_plain(0xC2)  # c2 01 00 <nonce12> 00
-            if not reply:
-                self.log("[认证] 未收到 nonce（c2）——可能旧固件免认证，或 auth_key 无关。")
-                self.authed = False
-                return False
-            nonce = reply[3:15]
-            self.log("[认证] 收到挑战")
-            # 43 txn <resp12> 00 00：提交应答
+            await self._send_logical(bytes([0x01]) + bytes(15))
+            await asyncio.sleep(0.2)
+            await self._send_logical(bytes([0x02]) + bytes(15))
+            await asyncio.sleep(0.2)
+            await self._send_logical(bytes([0x42, AUTH_TXN]) + bytes(14))
+            reply = await self._await_plain(0xC2)
+            if (not isinstance(reply, bytes) or len(reply) != 16
+                    or reply[:3] != bytes([0xC2, AUTH_TXN, 0]) or reply[15] != 0):
+                raise ValidationError('Invalid authentication challenge reply')
             from getseed_auth import respond as auth_respond
-            resp = auth_respond(nonce, self.auth_key, AUTH_TXN)
-            await self._send_logical(bytes([0x43, AUTH_TXN]) + resp + b"\x00" * 2)
-            ok = await self._await_plain(0xC3)  # c3 01 00 01 成功 / c3 01 07 失败
-            if ok and len(ok) >= 4 and ok[2] == 0x00:
-                self.authed = True
-                self.log("[认证] 成功 ✓（c3 01 00 01）")
-            else:
-                self.authed = False
-                self.log("[认证] 失败（检查本机配置）")
-        except Exception as e:  # noqa
-            self.log(f"[认证] 异常：{e}")
+            resp = auth_respond(reply[3:15], self.auth_key, AUTH_TXN)
+            await self._send_logical(bytes([0x43, AUTH_TXN]) + resp + bytes(2))
+            ok = await self._await_plain(0xC3)
+            if not isinstance(ok, bytes) or ok != bytes([0xC3, AUTH_TXN, 0, 1]) + bytes(12):
+                raise ValidationError('Invalid authentication completion reply')
+            self.authed = True
+            self.log('[认证] 成功')
+            return True
+        except BaseException:
             self.authed = False
-        return self.authed
+            await self.close()
+            raise
 
     def _on_data(self, _c, data):
         v = bytes(data)
@@ -270,6 +264,7 @@ class Card:
             return None
 
     async def close(self):
+        self.authed = False
         if self.client:
             for ch in (CH_NOTIFY, CH_DAT_N):
                 try:
@@ -315,6 +310,8 @@ class Card:
                 self.dl.feed(cmd, body)
 
     async def send(self, cmd, body=b""):
+        if self.do_auth and not self.authed:
+            raise ValidationError("Normal authentication required")
         if cmd in (C_PURGE, C_DELETE):
             raise ValidationError("Destructive commands disabled in P0 reference tool")
         await self.client.write_gatt_char(CH_WRITE, build_frame(cmd, body), response=False)

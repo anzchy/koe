@@ -1,5 +1,6 @@
 """Build a separate private one-shot app; never launch or access BLE."""
 import argparse
+from build_support import validate_source_root, private_build_directory
 from datetime import datetime
 import hashlib
 import json
@@ -21,18 +22,18 @@ BUNDLE_ID='local.koe.p0.single-download.gptimple1'
 
 def main():
     parser=argparse.ArgumentParser(description='Build only; one local selected target, no BLE')
-    parser.add_argument('--baseline',default='/private/tmp/koe-p0-list-v1/result.json')
+    parser.add_argument('--baseline',required=True)
     parser.add_argument('--target-alias',required=True)
     parser.add_argument('--human-stopped-confirmed',action='store_true')
+    parser.add_argument('--build-parent',default='/private/tmp')
     args=parser.parse_args()
-    if subprocess.check_output(['git','branch','--show-current'],cwd=ROOT,text=True).strip()!='task/koe-p0-validation':
-        raise SystemExit('Wrong worktree branch')
+    validate_source_root(ROOT)
     baseline_path=Path(args.baseline).resolve(strict=True)
     baseline,baseline_sha=read_private_json(baseline_path)
     inventory=checked_inventory(baseline)
     if len([r for r in inventory if r['sample']==args.target_alias])!=1:
         raise SystemExit('Target alias is not unique in verified baseline')
-    run_dir=Path(tempfile.mkdtemp(prefix='koe-p0-single-',dir='/private/tmp'))
+    run_dir=private_build_directory(args.build_parent,'koe-single-build-')
     os.chmod(run_dir,0o700)
     app=run_dir/'GetSeedP0Single.app'
     macos=app/'Contents/MacOS'
@@ -66,18 +67,10 @@ def main():
                'import p0_single_download\n'
                f'_koe_exit_code=p0_single_download.app_main({str(config_path)!r},{str(result)!r},{digest!r})\n')
     constants=dict(PY_BASE=python['base'],PY_PROGRAM=str(macos/'GetSeedP0Single'),
-                   RESULT_PATH=str(result),BUNDLE_ID=BUNDLE_ID,PY_BOOTSTRAP=bootstrap)
+                   RESULT_PATH=str(result),RESULT_SCHEMA='koe-p0-single-result-v1',BUNDLE_ID=BUNDLE_ID,PY_BOOTSTRAP=bootstrap)
     (run_dir/'LaunchConfig.h').write_text('\n'.join('#define '+k+' '+json.dumps(v) for k,v in constants.items())+'\n')
     # Derive a separate launcher without touching the authorized read-only app.
     launcher=(ROOT/'tools/p0/ReadOnlyLauncher.m').read_text()
-    launcher=launcher.replace('@"koe-p0-list-v1"','@"koe-p0-single-result-v1"')
-    launcher=launcher.replace('    NSDictionary *payload =',
-        '    if ([[NSFileManager defaultManager] fileExistsAtPath:@RESULT_PATH]) return;\n    NSDictionary *payload =')
-    launcher=launcher.replace('        startupResult(@"LAUNCHER_STARTED", @"");','')
-    launcher=launcher.replace('        return code == 0 ? 0 : 3;',
-        '        PyObject *mainModule = PyImport_AddModule("__main__");\n'
-        '        PyObject *value = mainModule ? PyDict_GetItemString(PyModule_GetDict(mainModule), "_koe_exit_code") : NULL;\n'
-        '        return code == 0 && value && PyLong_Check(value) && PyLong_AsLong(value) == 0 ? 0 : 3;')
     source=run_dir/'SingleDownloadLauncher.m'
     source.write_text(launcher)
     binary=macos/'GetSeedP0Single'

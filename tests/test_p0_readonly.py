@@ -104,14 +104,14 @@ class ReadOnlyTests(unittest.IsolatedAsyncioTestCase):
                                   credential_provider=lambda:'ab'*16,
                                   card_factory=SyntheticReadOnlyCard)
 
-    async def test_zero_or_multiple_never_loads_credential_or_connects(self):
+    async def test_zero_or_multiple_never_connects(self):
         for devices in ((),('Other',),('Get-fake-a','Get-fake-b')):
             Scanner.devices = devices
             calls=[]
             with self.assertRaises(ProbeStop):
                 await inspect_live(scanner=Scanner,client_factory=SyntheticClient,
-                                   credential_provider=lambda:calls.append('credential'))
-            self.assertEqual(calls,[])
+                                   credential_provider=lambda:calls.append('credential') or 'ab'*16)
+            self.assertEqual(calls,['credential'])
             self.assertEqual(SyntheticClient.instances,[])
 
     async def test_verified_independent_count_and_no_mutating_commands(self):
@@ -284,71 +284,28 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PrivacyTests(unittest.TestCase):
-    def test_utf8_source_and_chinese_path_under_ascii_isolated_python(self):
-        import subprocess
-        with tempfile.TemporaryDirectory() as temp:
-            source=Path(temp)/'\u5408\u6210\u6e90\u7801.py'
-            source.write_text('# \u4e2d\u6587\u5408\u6210\u5bf9\u7167\nDEFAULT_AUTH_KEY_HEX="'+'ab'*16+'"\n',encoding='utf-8')
-            code=(
-                'import locale,sys\nfrom pathlib import Path\n'
-                'locale.setlocale(locale.LC_CTYPE,"C")\n'
-                f'sys.path.insert(0,{json.dumps(str(ROOT/"getseed-cli"))})\n'
-                'from p0_readonly import owner_credential\n'
-                f'p=Path({json.dumps(str(source))})\n'
-                'try: p.read_text()\n'
-                'except UnicodeDecodeError: pass\n'
-                'else: raise RuntimeError("ASCII negative control did not reject UTF-8")\n'
-                'assert len(owner_credential(use_owner_client=True,environ={},owner_path=p))==32\n'
-                'print("ASCII_ISOLATED_UTF8_SOURCE_AND_PATH_PASS")\n'
-            )
-            result=subprocess.run([sys.executable,'-I','-X','utf8=0','-c',code],capture_output=True,text=True,timeout=10)
-            self.assertEqual(result.returncode,0,'Isolated UTF-8 synthetic check failed')
-            self.assertEqual(result.stdout.strip(),'ASCII_ISOLATED_UTF8_SOURCE_AND_PATH_PASS')
+    def test_explicit_environment_only_never_reads_client_source(self):
+        with patch.object(Path,'read_text',side_effect=AssertionError('No credential file access')) as read:
+            self.assertEqual(owner_credential(environ={'GETSEED_AUTH_KEY':'ab'*16}),'ab'*16)
+            with self.assertRaises(ProbeStop):
+                owner_credential(environ={})
+            read.assert_not_called()
 
-    def test_owner_source_uses_utf8_independent_of_locale(self):
-        from unittest.mock import Mock
-        source = Mock()
-        source.read_text.return_value = '# \u4e2d\u6587\nDEFAULT_AUTH_KEY_HEX="'+'ab'*16+'"\n'
-        self.assertEqual(owner_credential(use_owner_client=True, environ={}, owner_path=source), 'ab'*16)
-        source.read_text.assert_called_once_with(encoding='utf-8')
-
-    def test_owner_read_errors_are_typed_without_sensitive_payloads(self):
-        from unittest.mock import Mock
-        cases = [(FileNotFoundError('private-path'), 'OWNER_CONFIG_NOT_FOUND'),
-                 (PermissionError('private-path'), 'OWNER_CONFIG_PERMISSION_DENIED'),
-                 (IsADirectoryError('private-path'), 'OWNER_CONFIG_IS_DIRECTORY'),
-                 (OSError('private-path'), 'OWNER_CONFIG_IO_ERROR'),
-                 (UnicodeError('private-source'), 'OWNER_CONFIG_UNICODE_ERROR'),
-                 (SyntaxError('private-source'), 'OWNER_CONFIG_SYNTAX_ERROR')]
-        for error, expected in cases:
-            with self.subTest(expected=expected):
-                source = Mock()
-                source.read_text.side_effect = error
-                with self.assertRaises(ProbeStop) as caught:
-                    owner_credential(use_owner_client=True, environ={}, owner_path=source)
-                self.assertEqual(caught.exception.code, expected)
+    def test_bad_explicit_values_are_rejected_without_echo(self):
+        for value in (None,'','invalid','z'*32,bytes(16),1):
+            with self.assertRaises(ProbeStop) as caught:
+                owner_credential(environ={'GETSEED_AUTH_KEY':value})
+            self.assertEqual(str(caught.exception),'EXPLICIT_OWNER_CREDENTIAL_REQUIRED')
 
     def test_blocked_result_keeps_last_stage_without_exception_payload(self):
         async def simulated(*, progress):
             progress('LOADING_OWNER_CONFIG')
-            raise ProbeStop('OWNER_CONFIG_PERMISSION_DENIED')
+            raise ProbeStop('EXPLICIT_OWNER_CREDENTIAL_REQUIRED')
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'result.json'
             with patch('p0_readonly.inspect_live',simulated):
                 self.assertEqual(app_main(path),3)
             self.assertEqual(json.loads(path.read_text())['failed_stage'],'LOADING_OWNER_CONFIG')
-
-    def test_owner_bridge_AST_only_and_no_output(self):
-        with tempfile.TemporaryDirectory() as temp:
-            source=Path(temp)/'owner.py'
-            source.write_text('raise RuntimeError("must not execute")\nDEFAULT_AUTH_KEY_HEX="'+'ab'*16+'"\n')
-            output=io.StringIO()
-            with patch('sys.stdout',output),patch('sys.stderr',output):
-                key=owner_credential(use_owner_client=True,environ={},owner_path=source)
-            self.assertEqual(key,'ab'*16)
-            self.assertEqual(output.getvalue(),'')
-            with self.assertRaises(ProbeStop):
-                owner_credential(use_owner_client=False,environ={},owner_path=source)
 
     def test_missing_or_bad_credentials_no_payload(self):
         for value in ('', 'private-invalid-value'):

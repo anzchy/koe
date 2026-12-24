@@ -17,6 +17,7 @@ import shutil
 import stat
 import time
 import uuid
+from result_history import archive_copy
 
 from getseed import Card, C_DOWNLOAD, C_FILE_SIZE, C_DATA, C_DONE, C_ERR
 from p0_readonly import ReadOnlyCard, ProbeStop, discover_unique, owner_credential
@@ -164,6 +165,14 @@ def consume_once(path):
         stream.flush();os.fsync(stream.fileno())
 
 
+def assert_transfer_clean(card):
+    """A saved copy remains valid, but a poisoned session cannot pass retention."""
+    if (getattr(card,'protocol_error',None) or getattr(card,'err',None) is not None
+            or getattr(card,'device_error_seen',False) or getattr(card,'unexpected_transfer',False)
+            or (getattr(card,'dl',None) is not None and card.dl.error)):
+        raise ProbeStop('TRANSFER_SESSION_ERROR_STOP')
+
+
 class SingleTargetCard(ReadOnlyCard):
     def __init__(self,*,progress=None,claim_path,journal):
         super().__init__(progress=progress)
@@ -207,17 +216,33 @@ class SingleTargetCard(ReadOnlyCard):
     def _dispatch(self,cmd,body):
         if cmd==C_ERR:
             self.device_error_seen=True
-        if cmd in (C_FILE_SIZE,C_DATA,C_DONE) and self.dl is None:
+        if cmd in (C_FILE_SIZE,C_DATA,C_DONE) and (self.dl is None or self.dl.done):
             self.unexpected_transfer=True
         super()._dispatch(cmd,body)
 
     async def snapshot(self,**kwargs):
-        if self.device_error_seen or self.unexpected_transfer:
-            raise ProbeStop('DEVICE_ERROR_OR_UNEXPECTED_TRANSFER_STOP')
+        assert_transfer_clean(self)
         result=await super().snapshot(**kwargs)
-        if self.device_error_seen or self.unexpected_transfer:
-            raise ProbeStop('DEVICE_ERROR_OR_UNEXPECTED_TRANSFER_STOP')
+        assert_transfer_clean(self)
         return result
+
+    async def close(self):
+        error=None
+        await asyncio.sleep(0)  # Observe already queued callbacks before disconnect.
+        try:
+            assert_transfer_clean(self)
+        except ProbeStop as exc:
+            error=exc
+        try:
+            await super().close()
+        finally:
+            await asyncio.sleep(0)
+            try:
+                assert_transfer_clean(self)
+            except ProbeStop as exc:
+                error=exc
+        if error is not None:
+            raise error
 
 
 def prepare_output(root,size,grant_id,*,expected_root=None):
@@ -303,6 +328,7 @@ async def execute(grant,session_factory,destination,journal):
                 raise ProbeStop('LATE_TRANSFER_ERROR_BEFORE_B_LIST')
             journal.stage('B_READ_AFTER')
             after=await card.snapshot()
+            assert_transfer_clean(card)
             summary=retention_summary(after,bindings,len(grant.inventory))
             journal.data['retention']['B']=summary
             journal.update(stage='B_OBSERVED')
@@ -340,7 +366,7 @@ class LiveSessions:
     async def __call__(self):
         card=SingleTargetCard(progress=self.journal.stage,claim_path=self.claim,journal=self.journal)
         try:
-            key=owner_credential(use_owner_client=True)
+            key=owner_credential()
             await asyncio.wait_for(card.connect_device(self.candidate.device,key,
                 manufacturer_data=self.candidate.manufacturer_data),timeout=25)
             key=None
@@ -351,6 +377,7 @@ class LiveSessions:
 
 
 async def live_run(grant,run_dir,journal):
+    owner_credential()  # Fail before scanning; no source-file credential fallback.
     journal.stage('LOCAL_OUTPUT_PREFLIGHT')
     destination=prepare_output(grant.config['output_root'],grant.target['bytes'],grant.grant_id)
     journal.stage('SCANNING_UNIQUE_OWNER_CANDIDATE')
@@ -376,7 +403,7 @@ def app_main(config_path,result_path,expected_digest):
                 return 3
             if old.get('download_request_attempted') is not False or old.get('download_request_sent') is not False:
                 return 3
-            os.link(previous,run_dir/('pre-download-history-'+uuid.uuid4().hex+'.json'))
+            archive_copy(previous,run_dir,'pre-download-history-')
         journal=Journal(result_path)
         try:
             journal.stage('VERIFYING_LOCAL_SINGLE_TARGET_GRANT')

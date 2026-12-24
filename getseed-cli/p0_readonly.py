@@ -3,7 +3,6 @@
 The live entry has no download capability. Retention orchestration is exercised
 with synthetic transports; an explicit authorization gate precedes its B phase.
 """
-import ast
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -22,7 +21,8 @@ from getseed import (Card, CH_NOTIFY, CH_DAT_N, COMPANY_ID, C_STORAGE, C_LIST, C
                      C_DEV_TIME, iter_frames)
 from validation import ValidationError, validate_name, validate_ogg, parse_list, normalize_recording_time
 
-OWNER_CLIENT = Path(__file__).resolve().with_name('getseed.py')
+from credentials import explicit_auth_key
+from result_history import archive_copy
 FIRMWARE_CHAR = '00002a26-0000-1000-8000-00805f9b34fb'
 READ_ONLY_COMMANDS = frozenset((C_STORAGE, C_LIST, C_STATUS, C_DEV_TIME))
 LIST_PAGE_SIZE = 5
@@ -39,41 +39,12 @@ class ProbeStop(Exception):
         super().__init__(code)
 
 
-def owner_credential(*, use_owner_client=False, environ=None, owner_path=OWNER_CLIENT):
-    """Read explicit config, or the one authorized constant, inside this process.
-
-    Never import/execute the old client, load .env, or return a key in a result.
-    """
-    environment = os.environ if environ is None else environ
-    key = environment.get('GETSEED_AUTH_KEY')
-    if not key and use_owner_client:
-        try:
-            # Isolated embedded Python may default to ASCII under the C locale.
-            # The existing owner source is UTF-8; never let locale choose its codec.
-            tree = ast.parse(owner_path.read_text(encoding='utf-8'))
-            for node in tree.body:
-                if (isinstance(node, ast.Assign)
-                    and any(isinstance(t, ast.Name) and t.id == 'DEFAULT_AUTH_KEY_HEX'
-                            for t in node.targets)
-                    and isinstance(node.value, ast.Constant)
-                    and isinstance(node.value.value, str)):
-                    key = node.value.value
-                    break
-        except FileNotFoundError:
-            raise ProbeStop('OWNER_CONFIG_NOT_FOUND') from None
-        except PermissionError:
-            raise ProbeStop('OWNER_CONFIG_PERMISSION_DENIED') from None
-        except IsADirectoryError:
-            raise ProbeStop('OWNER_CONFIG_IS_DIRECTORY') from None
-        except OSError:
-            raise ProbeStop('OWNER_CONFIG_IO_ERROR') from None
-        except UnicodeError:
-            raise ProbeStop('OWNER_CONFIG_UNICODE_ERROR') from None
-        except SyntaxError:
-            raise ProbeStop('OWNER_CONFIG_SYNTAX_ERROR') from None
-    if not isinstance(key, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', key.strip()):
-        raise ProbeStop('EXPLICIT_OWNER_CREDENTIAL_REQUIRED')
-    return key.strip()
+def owner_credential(*, environ=None):
+    """Require GETSEED_AUTH_KEY; never inspect client source or local files."""
+    try:
+        return explicit_auth_key(environ=environ)
+    except ValidationError:
+        raise ProbeStop('EXPLICIT_OWNER_CREDENTIAL_REQUIRED') from None
 
 
 async def discover_unique(*, scanner=None, timeout=8.0):
@@ -551,12 +522,12 @@ class ReadOnlyCard(Card):
 async def inspect_live(*, progress=None, scanner=None, client_factory=None,
                        credential_provider=None, card_factory=ReadOnlyCard):
     progress = progress or (lambda stage: None)
+    progress('LOADING_OWNER_CONFIG')
+    provider = credential_provider or owner_credential
+    key = provider()
     progress('SCANNING')
     candidate = await discover_unique(scanner=scanner)
     progress('UNIQUE_CANDIDATE_DISCOVERED')
-    provider = credential_provider or (lambda: owner_credential(use_owner_client=True))
-    progress('LOADING_OWNER_CONFIG')
-    key = provider()
     @asynccontextmanager
     async def session():
         card = card_factory(progress=progress)
@@ -640,18 +611,13 @@ def archive_public_result(path):
     path = Path(path)
     if not path.exists():
         return
-    data = json.loads(path.read_text(encoding='utf-8'))
-    terminal = ('LIST_OBSERVED', 'LIST_PARTIAL_COUNT_MISMATCH', 'LIST_PAGING_PARTIAL', 'LIST_READY_AWAIT_TARGET', 'BLOCKED')
-    if data.get('schema') != 'koe-p0-list-v1' or data.get('status') not in terminal:
-        return
     history = path.parent / 'history'
     if history.is_symlink():
         raise ProbeStop('RESULT_HISTORY_UNSAFE')
     history.mkdir(mode=0o700, exist_ok=True)
     if history.stat().st_uid != os.getuid() or history.stat().st_mode & 0o077:
         raise ProbeStop('RESULT_HISTORY_NOT_PRIVATE')
-    # Future native atomic writes replace result.json, never this archived inode.
-    os.link(path, history / ('list-result-' + uuid.uuid4().hex + '.json'))
+    archive_copy(path, history, 'list-result-')
 
 
 def app_main(result_path):
@@ -665,8 +631,12 @@ def app_main(result_path):
         write_public_result(result_path, dict(status='LIST_PAGING_PARTIAL', **public))
         archive_public_result(result_path)
     progress.observation = preserve_partial
+    # Do not let an archival failure enter the handler that writes a new result.
     try:
         archive_public_result(result_path)
+    except (OSError, ProbeStop):
+        return 3
+    try:
         progress('STARTED')
         snapshot = asyncio.run(inspect_live(progress=progress))
         public = snapshot.public()
