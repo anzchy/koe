@@ -1,116 +1,95 @@
 # GetSeed 录音卡直连工具
 
-自写的 Python 客户端，直连「得到大脑 / GetSeed（GSC10）」AI 录音卡，经 **BLE** 扫描、连接、
-（固件 0.2.5 的）认证、列出并下载你自己的录音 —— 不依赖官方 App、不碰云端。
+通过 Mac 蓝牙连接本人已绑定的 GetSeed（GSC10），查看录音清单并下载到本机。当前仓库包含 Python 命令行工具、P0 验证程序和 [koe macOS 交互原型](docs/design/prototypes/user-journey.html)。
 
-- 机制/协议/0.2.5 认证原理：见 **`原理说明.md`**
-- 认证算法实现与自检：见 **`getseed_auth.py`**（`python getseed_auth.py` 跑 self-test）
-- 适用固件：**0.1.8（免认证）** 与 **0.2.5**；0.2.7+ 未验证。
+| 目的 | 入口 | 适用范围 |
+| --- | --- | --- |
+| 不连卡检查接收逻辑 | [离线测试](#offline) | 合成样本，无需设备或密钥 |
+| 扫描、查看信息、列出或下载录音 | [普通 CLI](getseed-cli/getseed.py) | 连接前需备好密钥。清单只请求第 1–5 条，需独立知道总数 |
+| 总数未知、超过 5 条，或需避免对时 | [P0 只读清单程序](getseed-cli/p0_readonly.py) | 固件 0.2.5 的专用验证入口，独立读取计数，分段核对清单，禁止下载和对时 |
 
-> ⚠️ 只操作**你自己拥有、已绑定**的设备和你自己的录音。删除/清空命令不可恢复，本工具默认只读。
-
----
+> **连接前先确认影响。** 普通 CLI 的 `info`、`list`、`pull` 和 `probe` 会向卡写入本机时间。删除和清空命令已在发送层阻断。旧帮助中仍可看到 `delete`，传入 `--yes` 也不能删除录音。请勿用它测试设备。
+>
+> 据使用者观察，录音同步到「得到大脑」App 后卡内就会清空，App 随后再上传云端。测试前先核实重要录音已有独立备份，并断开手机与录音卡的连接，防止自动同步。
 
 ## 1. 环境准备
 
 ```bash
-cd ~/Downloads/getseed
-python3 -m venv .venv
-.venv/bin/pip install bleak pycryptodome
+# 在本仓库内执行，先切换到仓库根目录
+cd "$(git rev-parse --show-toplevel)"
+
+# 已有 .venv 时直接复用
+if [ ! -d .venv ]; then
+  python3 -m venv .venv
+fi
+
+if .venv/bin/python -m pip --version >/dev/null 2>&1; then
+  .venv/bin/python -m pip install bleak pycryptodome
+else
+  # uv 创建的环境可能未安装 pip
+  uv pip install --python .venv/bin/python bleak pycryptodome
+fi
 ```
 
-- macOS 首次运行会弹蓝牙权限，允许即可。
-- 依赖：`bleak`（BLE）、`pycryptodome`（AES 认证）。
+在 Mac 上运行。保持录音卡已停止录音、白灯闪烁，打开 Mac 蓝牙。首次使用时允许相应应用访问蓝牙。若终端宿主因缺少蓝牙用途声明而退出，请先看 [Mac 蓝牙权限与只读验证记录](docs/validation/2026-12-24-koe-p0-list.md)。
 
-## 2. 让卡进入可连状态
+## 2. 扫描与凭证
 
-卡**连着手机 App 时不广播**，电脑扫不到。先在得到大脑里断开/关掉，或让卡进入待连状态
-（**白灯闪烁**），再跑下面的命令。
-
-## 3. 命令一览
-
-| 命令       | 作用                                                |
-| -------- | ------------------------------------------------- |
-| `scan`   | 扫描附近的 GetSeed 卡（按名字前缀 `Get-` / 厂商 ID `0x544A` 过滤） |
-| `info`   | 连接并读设备信息：MTU、设备时间、可用空间、**录音数**                    |
-| `list`   | 列出卡上录音（文件名 / 录音时间 / 字节数）                          |
-| `pull`   | 下载录音到本地（默认 `~/GetSeed/`）                          |
-| `probe`  | 诊断模式：dump 所有原始帧（排障取证用）                            |
-| `delete` | 删除单个录音（**需 `--yes`**，不可恢复，谨慎）                     |
-
-### 常用示例
+从仓库根目录执行。扫描无需密钥，输出可能包含设备标识，勿公开粘贴。
 
 ```bash
-cd ~/Downloads/getseed
-
-# 扫描
-.venv/bin/python getseed.py scan
-
-# 读设备信息（会先自动完成 0.2.5 认证）
-.venv/bin/python getseed.py info
-
-# 列出录音
-.venv/bin/python getseed.py list
-.venv/bin/python getseed.py list --json      # 机器可读
-
-# 下载
-.venv/bin/python getseed.py pull --all                 # 全部 → ~/GetSeed/
-.venv/bin/python getseed.py pull 2026-12-23-17-30-59.ogg  # 指定文件
-.venv/bin/python getseed.py pull --all --out ~/录音备份    # 自定义输出目录
-
-# 诊断（设备无回应时取证）
-.venv/bin/python getseed.py probe --json > probe.json
-
-# 删除（危险，需确认）
-.venv/bin/python getseed.py delete <文件名> --yes
+cd "$(git rev-parse --show-toplevel)"
+.venv/bin/python getseed-cli/getseed.py scan
 ```
 
-### 通用参数
+连接前通过本机安全配置提供环境变量 `GETSEED_AUTH_KEY`，值为这张卡对应的 32 个十六进制字符。CLI 已移除内置设备密钥及 `--auth-key` 参数，不自动加载 `.env`。不要把真实密钥写入源码、命令历史、日志或工单。认证模块见 [getseed_auth.py](getseed-cli/getseed_auth.py)，协议背景见 [原理说明](docs/research/getseed-2.5.1原理说明.md)。本轮只验证了 0.2.5 的实卡行为。
 
-| 参数                            | 说明                           |
-| ----------------------------- | ---------------------------- |
-| `--addr <UUID/名字/Get-XXXXXX>` | 指定设备（多卡时）                    |
-| `--out <目录>`                  | `pull` 的输出目录（默认 `~/GetSeed`） |
-| `--all`                       | `pull` 全部录音                  |
-| `--yes`                       | `delete` 的确认标志               |
-| `--timeout <秒>`               | 扫描/连接超时（默认 15）               |
-| `--json`                      | 结构化输出                        |
-| `--auth-key <32hex>`          | 0.2.5 认证密钥（见下）               |
+## 3. 普通 CLI 用法
 
-## 4. 固件 0.2.5：认证密钥 auth\_key
+**仅在独立确认卡上录音总数不超过 5 条时使用以下示例。** `info`、`list`、`pull` 都需要 `--expected-count`，即使只下载一个指定文件也会先核对整份清单。这个参数不能用来指定页大小。若已知有 8 条，填写 8 会因首批只有 5 条而失败。填写 5 会把不完整的清单误当成完整结果。
 
-0.2.5 的卡在读录音前要过一道 **AES-ECB 挑战-应答认证**（原理见 `原理说明.md` §8）。每台设备一个
-**auth\_key（一机一码，云端下发、绑定账号）**。本仓库已内置本机设备 `Get-ACEEAB` 的 key，默认直接可用。
-
-**换别的卡**时，用自己设备的 key（三选一，优先级从高到低）：
+以下示例假设卡上恰有 3 条。将 `count` 改为独立核对的实际总数，将 `addr` 改为本机扫描结果中本人录音卡的地址。批量下载会逐条重连，应显式传入同一个地址。
 
 ```bash
-.venv/bin/python getseed.py info --auth-key <你的32位hex>
-# 或
-export GETSEED_AUTH_KEY=<你的32位hex>
+cd "$(git rev-parse --show-toplevel)"
+count=3
+addr='替换为扫描得到的本机设备地址'
+.venv/bin/python getseed-cli/getseed.py info --addr "$addr" --expected-count "$count"
+.venv/bin/python getseed-cli/getseed.py list --addr "$addr" --expected-count "$count"
+.venv/bin/python getseed-cli/getseed.py list --addr "$addr" --expected-count "$count" --json
 ```
 
-怎么拿自己设备的 auth\_key：抓一次 App↔云的请求
-`POST /voicenotes/mind/app/v1/devices/auth-key` 的响应 `{"c":{"auth_key":"…"}}`
-（抓包方法见 `原理说明.md` §9.1，Flutter 要用 WireGuard 模式）。
+按需选择单条或全部下载。单条下载时，把 `name` 换成已核实清单中的原文件名。
 
-## 5. 输出与格式
+```bash
+name='替换为清单中的录音文件名.ogg'
+.venv/bin/python getseed-cli/getseed.py pull "$name" --addr "$addr" --expected-count "$count" --json
 
-- 录音保存为 **Ogg/Opus（48kHz 单声道）**，任意播放器可直接播放。
-- 默认下到 `~/GetSeed/`，文件名就是卡上的原名（如 `2026-12-23-17-30-59.ogg`）。
+# 下载全部，指定本机目录
+.venv/bin/python getseed-cli/getseed.py pull --all --addr "$addr" --expected-count "$count" --out "$HOME/录音备份" --json
+```
 
-## 6. 排障
+- 默认目录为 `~/GetSeed/`。校验通过后以 UUID 命名，写入临时文件后原子改名为 `.ogg`。正常完成时，`--json` 输出原名、本机路径、字节数和时长。
+- 批量任务中途失败时，已有副本可能已保存，但不会输出完整的 JSON 汇总。先检查输出目录和本机日志，避免重复下载。
+- `--timeout` 设置扫描超时秒数，默认 15 秒。列表超时或计数不符不能判定空卡。
+- `probe` 会连接设备、对时并输出诊断信息。原始帧和设备信息可能含敏感数据，请勿提交到仓库。
 
-- **扫不到卡**：卡还连着手机 App（会停止广播）→ 断开 App，让卡白灯闪烁。
-- **`abort` / 进程崩溃**：macOS 蓝牙栈（CoreBluetooth/bleak）偶发 SIGABRT，**直接重跑一次**通常就好。
-- **`[认证] 失败 ✗`（c3 01 07）**：auth\_key 不是这张卡的 → 用 `--auth-key` 指定正确的。
-- **`list` 为空但卡没满**：官方 App 一连上会发 `0x0041` 把**已同步的录音从卡上清掉**，这是
-  "同步完卡变空"的正常现象，不是故障；可用空间单位是 **GiB**（空卡 ≈58 GiB 属正常）。
-- **找不到 9102 特征**：固件可能改了 GATT 结构（0.2.7+ 未验证）。
+## 4. P0 验证范围
 
-## 7. 安全边界
+[P0 分段读取](getseed-cli/p0_pages.py) 在本次 8 条录音实测中，用两个独立连接分别请求第 1–5 条、第 6–8 条，合并后与设备计数一致。普通 CLI 尚未接入这套分页流程。专用程序的构建脚本目前限定在 `task/koe-p0-validation` 分支，依赖当前 Python 虚拟环境或仓库根目录的 `.venv`。构建与运行分开，读取清单不代表已授权下载。
 
-- 本工具**刻意不实现** `0x0041`（清空已传输文件）这个破坏性命令。
-- `delete` 必须显式 `--yes`，且不可恢复、无回收站。
-- 明文协议下录音零鉴权：物理邻近任何设备都能连上读走 —— 别拿它读别人的卡。
+- [清单窗口验证](docs/validation/2026-12-24-koe-p0-range-list.md)
+- [单条下载与留存](docs/validation/2026-12-24-koe-p0-single-recording.md)
+- [三条批量下载与留存](docs/validation/2026-12-24-koe-p0-three-recordings.md)
 
+本次 Mac 直连下载后及重连后，卡上原件仍在清单中。最长实测样本为 7 分 15.78 秒，尚未覆盖 30 分钟以上录音、真机中断恢复、长期留存或其他固件。
+
+<a id="offline"></a>
+## 5. 离线测试
+
+在仓库根目录运行。下列检查使用[合成样本](contracts/p0/v1/README.md)，不启动蓝牙或打开个人录音。
+
+```bash
+.venv/bin/python -B -m unittest discover -s tests
+.venv/bin/python -B tools/p0/build_vectors.py --check
+```
