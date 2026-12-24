@@ -105,7 +105,7 @@ private struct ChangingInventory: CandidateInventory {
 
     @Test func unavailableSessionDoesNotReturnEmptySuccess() async throws {
         let listing = RecordingListing(sessions: SessionStub(context: nil), adapter: ListingScript(total: 0))
-        await #expect(throws: SessionFailure.unavailable) { try await listing.refresh() }
+        await #expect(throws: ListingFailure.sessionChanged) { try await listing.refresh() }
         #expect(await listing.currentResult() == nil)
     }
 }

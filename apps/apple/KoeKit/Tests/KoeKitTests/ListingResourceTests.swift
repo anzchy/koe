@@ -100,3 +100,24 @@ private func checkPayloads(_ frames: [Data]) async throws -> ListingReadResult {
         await #expect(throws: ListingFailure.incomplete) { try await listing.prepareSelection(entry) }
     }
 }
+
+@Suite struct ListingRepeatedBodyBoundaryTests {
+    @Test(arguments: [32767, 32768, 32769])
+    func identicalFramesStillConsumeTheRawWindowBodyBudget(size: Int) async throws {
+        var duplicateBody = Data(resourceRow.utf8)
+        duplicateBody += Data(repeating: 32, count: 8192 - duplicateBody.count)
+        let duplicate = try Frame(command: 0x43, body: duplicateBody).encoded()
+        var frames = [duplicate, duplicate]
+        var remaining = size - 16384
+        while remaining > 0 {
+            let count = min(8192, remaining)
+            frames.append(try Frame(command: 0x43, body: Data(repeating: 32, count: count)).encoded())
+            remaining -= count
+        }
+        #expect(frames.count <= 5)
+        let result = try await checkPayloads(frames)
+        #expect(result.isDownloadReady == (size <= 32768))
+        if size <= 32768 { #expect(result.snapshot.entries.count == 1) }
+        else { #expect(result.failure == .protocolFailure(.invalidList)) }
+    }
+}

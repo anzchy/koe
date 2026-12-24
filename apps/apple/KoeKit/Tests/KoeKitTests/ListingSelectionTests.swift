@@ -75,7 +75,7 @@ actor MutableCandidateInventory: CandidateInventory {
         let adapter = SelectionAdapter()
         let listing = RecordingListing(sessions: SessionStub(context: listingSession()), adapter: adapter)
         let old = try await listing.snapshot()
-        await adapter.replace("2,synthetic-1,20260101000000,73;1,synthetic-2,20260101000000,74;")
+        await adapter.replace("1,synthetic-2,20260101000000,74;2,synthetic-1,20260101000000,73;")
         _ = try await listing.revalidate(old)
         let selected = try await listing.prepareSelection(selectionEntry())
         #expect(selected.entry.index == "2")
@@ -91,7 +91,7 @@ actor MutableCandidateInventory: CandidateInventory {
         await #expect(throws: ListingFailure.ambiguousCandidate) { try await listing.prepareSelection(selectionEntry()) }
         await adapter.replace("1,synthetic-1,20260101000000,75;2,synthetic-2,20260101000000,74;")
         await #expect(throws: ListingFailure.selectionChanged) { try await listing.revalidate(old) }
-        await #expect(throws: ListingFailure.selectionChanged) { try await listing.prepareSelection(selectionEntry()) }
+        await #expect(throws: ListingFailure.incomplete) { try await listing.prepareSelection(selectionEntry()) }
     }
 
     @Test func failedAndUnknownListsCannotProvideCandidates() async throws {

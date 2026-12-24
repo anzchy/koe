@@ -30,40 +30,40 @@ public enum ListResponse {
         return records
     }
 
-    // Count here means requested coverage, not the device's total. Exact repeats
-    // from completed earlier windows may be observed again but never fill a hole.
+    // P0 p0_pages.py / test_p0_pages.py: response/page-local indices are
+    // observations, never global IDs. Prove each window by NEW unique metadata
+    // count and the independently bound total, not by numeric index coverage.
     public static func decodeWindow(notifications: [Data], range: ClosedRange<Int>,
                                     previous: [RecordingEntry] = []) throws -> [RecordingEntry] {
         guard range.lowerBound >= 1, range.upperBound <= ReceiveLimits.maximumListCount,
               range.count <= ReceiveLimits.maximumWindowCount else { throw ProtocolFailure.invalidList }
-        var oldByIndex: [String: RecordingEntry] = [:]
         var oldByName: [String: RecordingEntry] = [:]
         for old in previous {
-            if let prior = oldByIndex[old.index], prior != old { throw ProtocolFailure.invalidList }
-            if let prior = oldByName[old.originalName], prior != old { throw ProtocolFailure.invalidList }
-            oldByIndex[old.index] = old; oldByName[old.originalName] = old
+            if let prior = oldByName[old.originalName], try !sameMetadata(prior, old) { throw ProtocolFailure.invalidList }
+            _ = try normalizedRecordingTime(old.recordedTime)
+            oldByName[old.originalName] = old
         }
         let records = try decodeRecords(notifications: notifications, maximumRecords: ReceiveLimits.maximumListCount)
-        var current: [RecordingEntry] = []
+        guard records.count <= range.count else { throw ProtocolFailure.invalidList }
+        var newRecords: [RecordingEntry] = []
         for entry in records {
-            guard let index = Int(entry.index), String(index) == entry.index else { throw ProtocolFailure.invalidList }
-            if let old = oldByName[entry.originalName], old != entry { throw ProtocolFailure.invalidList }
-            if range.contains(index) { current.append(entry) }
-            else {
-                guard index < range.lowerBound, oldByIndex[entry.index] == entry else { throw ProtocolFailure.invalidList }
-            }
+            if let old = oldByName[entry.originalName] {
+                guard try sameMetadata(old, entry) else { throw ProtocolFailure.invalidList }
+            } else { newRecords.append(entry) }
         }
-        guard Set(current.map(\.index)) == Set(range.map(String.init)) else { throw ProtocolFailure.incompleteList }
-        var byIndex: [String: RecordingEntry] = [:]
-        for entry in current { byIndex[entry.index] = entry }
-        return range.compactMap { byIndex[String($0)] }
+        guard newRecords.count == range.count else { throw ProtocolFailure.incompleteList }
+        return newRecords
+    }
+
+    private static func sameMetadata(_ a: RecordingEntry, _ b: RecordingEntry) throws -> Bool {
+        try a.originalName == b.originalName && a.byteCount == b.byteCount &&
+            normalizedRecordingTime(a.recordedTime) == normalizedRecordingTime(b.recordedTime)
     }
 
     private static func decodeRecords(notifications: [Data], maximumRecords: Int) throws -> [RecordingEntry] {
         var decoder = FrameDecoder()
         var records: [RecordingEntry] = []
         var names: [String: RecordingEntry] = [:]
-        var indexes: [String: String] = [:]
         var frameCount = 0
         var bodyCount = 0
         for notification in notifications {
@@ -77,6 +77,7 @@ public enum ListResponse {
                           frameCount <= ReceiveLimits.maximumWindowFrames,
                           bodyCount <= ReceiveLimits.maximumWindowBodyBytes,
                           let text = String(data: frame.body, encoding: .utf8) else { throw ProtocolFailure.invalidList }
+                    var indexes: [String: String] = [:] // conflict checks are per frame
                     for row in text.split(separator: ";", omittingEmptySubsequences: false) {
                         let trimmed = row.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.isEmpty { continue }
@@ -85,12 +86,14 @@ public enum ListResponse {
                               isDecimal(fields[3]), let size = UInt64(fields[3]),
                               size > 0, size <= ReceiveLimits.maximumFileBytes else { throw ProtocolFailure.invalidList }
                         let entry = RecordingEntry(index: fields[0], originalName: fields[1],
-                                                   recordedTime: try normalizedTime(fields[2]), byteCount: size)
-                        if let old = names[entry.originalName], old != entry { throw ProtocolFailure.invalidList }
-                        if let old = indexes[entry.index], old != entry.originalName { throw ProtocolFailure.invalidList }
+                                                   recordedTime: try normalizedRecordingTime(fields[2]), byteCount: size)
+                        if let old = names[entry.originalName], try !sameMetadata(old, entry) { throw ProtocolFailure.invalidList }
+                        let numericIndex = String(entry.index.drop(while: { $0 == "0" }))
+                        let indexKey = numericIndex.isEmpty ? "0" : numericIndex
+                        if let old = indexes[indexKey], old != entry.originalName { throw ProtocolFailure.invalidList }
                         if names[entry.originalName] == nil { records.append(entry) }
                         names[entry.originalName] = entry
-                        indexes[entry.index] = entry.originalName
+                        indexes[indexKey] = entry.originalName
                         guard records.count <= maximumRecords else { throw ProtocolFailure.incompleteList }
                     }
                 }
@@ -112,7 +115,7 @@ public enum ListResponse {
             !name.contains("..") && bytes.allSatisfy { alphanumeric($0) || [45, 46, 95].contains($0) }
     }
 
-    private static func normalizedTime(_ text: String) throws -> String {
+    public static func normalizedRecordingTime(_ text: String) throws -> String {
         let b = Array(text.utf8)
         let compact: String
         if b.count == 14 { compact = text }

@@ -79,16 +79,17 @@ func repositoryContractURL() -> URL {
         let frame = try listingFrame(6...8)
         #expect(try ListResponse.decodeWindow(notifications: [frame], range: 6...8).count == 3)
         #expect(throws: ProtocolFailure.incompleteList) { try ListResponse.decode(notifications: [frame], independentCount: 8) }
-        #expect(throws: ProtocolFailure.invalidList) { try ListResponse.decodeWindow(notifications: [listingFrame(1...3)], range: 6...8) }
+        // Numeric indices are page-local: names, not index values, distinguish new rows.
+        #expect(try ListResponse.decodeWindow(notifications: [listingFrame(1...3)], range: 6...8).count == 3)
     }
 
-    @Test func rangeAndCanonicalIndicesAreCheckedWithoutOverflow() throws {
+    @Test func requestBoundsAndResponseLocalIndicesAreIndependent() throws {
         for range in [0...0, 1...6, 997...1001, 1...Int.max] {
             #expect(throws: ProtocolFailure.invalidList) { try ListResponse.decodeWindow(notifications: [], range: range) }
         }
         for index in ["0", "01", "99999999999999999999999999999999"] {
             let frame = try Frame(command: 0x43, body: Data("\(index),synthetic,20260101000000,73;".utf8)).encoded()
-            #expect(throws: ProtocolFailure.invalidList) { try ListResponse.decodeWindow(notifications: [frame], range: 1...1) }
+            #expect(try ListResponse.decodeWindow(notifications: [frame], range: 1...1).count == 1)
         }
     }
 }

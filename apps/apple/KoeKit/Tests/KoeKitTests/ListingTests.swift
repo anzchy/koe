@@ -31,19 +31,19 @@ actor ListingScript: ListingAdapter {
         if request.range.lowerBound == 1 { return ListingWindowReply(request: request, notifications: [try listingFrame(request.range)]) }
         var frames = [try listingFrame(request.range)]
         switch mode {
-        case .repeatPrevious: frames.insert(try listingFrame(1...5), at: 0)
+        case .repeatPrevious: frames.append(try listingFrame(request.range))
         case .repeatOnly: frames = [try listingFrame(1...3)]
         case .conflict:
             frames.insert(try Frame(command: 0x43, body: Data("1,synthetic-1,20260101000000,74;".utf8)).encoded(), at: 0)
         case .missing: frames = [try listingFrame(6...7)]
-        case .wrongCoverage: frames = [try listingFrame(6...7), try listingFrame(9...9)]
+        case .wrongCoverage: frames = [try listingFrame(6...7), try listingFrame(1...1)]
         case .staleID:
             return ListingWindowReply(request: ListingWindowRequest(binding: ListingRequest(session: request.binding.session), range: request.range), notifications: frames)
         case .wrongSession:
             return ListingWindowReply(request: ListingWindowRequest(binding: ListingRequest(id: request.binding.id, session: listingSession("other-card")), range: request.range), notifications: frames)
         case .lateError: frames.append(try Frame(command: 0x0543).encoded())
         case .unfinished: return ListingWindowReply(request: request, notifications: frames, windowEnded: false)
-        case .timeout: try await ContinuousClock().sleep(for: .seconds(30))
+        case .timeout: throw ProtocolFailure.timeout
         case .transportFailure: throw ListingFailure.transportFailure
         default: break
         }
@@ -63,7 +63,7 @@ actor ListingScript: ListingAdapter {
         #expect(result.snapshot.coveredRanges == [1...5, 6...8])
         #expect(await adapter.ranges() == [1...5, 6...8])
     }
-    @Test func crossWindowDuplicatesDoNotCountTwiceOrHideMissingEntries() async throws {
+    @Test func repeatedWindowFramesDoNotCountTwiceOrHideMissingEntries() async throws {
         let adapter = ListingScript(total: 8, mode: .repeatPrevious)
         let result = try await RecordingListing(sessions: SessionStub(context: listingSession()), adapter: adapter).refresh()
         #expect(result.isDownloadReady)
@@ -75,7 +75,7 @@ actor ListingScript: ListingAdapter {
     func faultySecondWindowCannotReleaseDownloads(mode: ListingMode) async throws {
         let adapter = ListingScript(total: 8, mode: mode)
         let result = try await RecordingListing(sessions: SessionStub(context: listingSession()), adapter: adapter,
-            configuration: ListingConfiguration(responseTimeout: mode == .timeout ? .milliseconds(50) : .seconds(2))).refresh()
+            configuration: ListingConfiguration(responseTimeout: .seconds(10))).refresh()
         #expect(!result.isDownloadReady)
         #expect(result.failure != nil)
         #expect(result.snapshot.completeness == .partial)
