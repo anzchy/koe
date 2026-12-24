@@ -1,0 +1,43 @@
+import Foundation
+import KoeProtocol
+
+public struct ListVector: Decodable, Sendable {
+    public let id: String
+    public let count: Int?
+    public let accept: Bool
+    public let notifications: [String]
+}
+
+public struct ReceiveContract: Decodable, Sendable {
+    public let schema: String
+    public let lists: [ListVector]
+    public static func load(from url: URL) throws -> Self {
+        let contract = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        guard contract.schema == "koe-p0-v1", contract.lists.count == 9,
+              Set(contract.lists.map(\.id)).count == 9,
+              contract.lists.allSatisfy({ !$0.id.isEmpty && $0.id.utf8.allSatisfy {
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
+              } }) else { throw ProtocolFailure.invalidList }
+        return contract
+    }
+}
+
+public enum SyntheticHex {
+    public static func decode(_ text: String) throws -> Data {
+        let bytes = Array(text.utf8)
+        guard bytes.count.isMultiple(of: 2) else { throw ProtocolFailure.malformedFrame }
+        func nibble(_ byte: UInt8) throws -> UInt8 {
+            switch byte {
+            case 48...57: return byte - 48
+            case 65...70: return byte - 55
+            case 97...102: return byte - 87
+            default: throw ProtocolFailure.malformedFrame
+            }
+        }
+        var result = Data()
+        for index in stride(from: 0, to: bytes.count, by: 2) {
+            result.append(try nibble(bytes[index]) << 4 | nibble(bytes[index + 1]))
+        }
+        return result
+    }
+}
