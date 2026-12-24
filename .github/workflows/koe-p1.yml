@@ -1,0 +1,187 @@
+{
+  "name": "Koe P1 offline core gates",
+  "on": {
+    "push": {},
+    "pull_request": {},
+    "workflow_dispatch": {
+      "inputs": {
+        "macos_runner": {
+          "description": "macOS 26 hosted runner or approved self-hosted label",
+          "type": "choice",
+          "options": [
+            "macos-26",
+            "koe-macos-26"
+          ],
+          "default": "macos-26"
+        },
+        "developer_dir": {
+          "description": "Optional compatible Xcode Developer directory (iOS 26 SDK required)",
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "koe-p1-${{ github.workflow }}-${{ github.ref }}",
+    "cancel-in-progress": true
+  },
+  "jobs": {
+    "python-contracts": {
+      "name": "Python byte contracts and P0 regressions",
+      "runs-on": "ubuntu-latest",
+      "timeout-minutes": 20,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "python tools/ci/credential_guard.py"
+        },
+        {
+          "run": "python tools/ci/check_contracts.py"
+        },
+        {
+          "run": "python -m unittest discover -s tests -v"
+        }
+      ]
+    },
+    "swift-macos": {
+      "name": "macOS 26 Swift 6 build, tests and KoeCLI",
+      "runs-on": "${{ inputs.macos_runner || 'macos-26' }}",
+      "timeout-minutes": 30,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "KOE_DEVELOPER_DIR": "${{ inputs.developer_dir || '' }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh macos"
+        }
+      ],
+      "needs": [
+        "credential-safety"
+      ]
+    },
+    "swift-ios": {
+      "name": "Independent iOS 26 Simulator shared-package compile",
+      "runs-on": "${{ inputs.macos_runner || 'macos-26' }}",
+      "timeout-minutes": 30,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "KOE_DEVELOPER_DIR": "${{ inputs.developer_dir || '' }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh ios"
+        }
+      ],
+      "needs": [
+        "credential-safety"
+      ]
+    },
+    "command-safety": {
+      "name": "Independent destructive-command runtime gates",
+      "runs-on": "${{ inputs.macos_runner || 'macos-26' }}",
+      "timeout-minutes": 30,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "KOE_DEVELOPER_DIR": "${{ inputs.developer_dir || '' }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh check-macos"
+        },
+        {
+          "run": "python tools/ci/command_guard.py"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_ci_security.py -v"
+        },
+        {
+          "run": "python tools/ci/run_command_safety.py --package apps/apple/KoeKit"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_ci_reports.py -v"
+        }
+      ]
+    },
+    "credential-safety": {
+      "name": "Independent structured credential-leak gates",
+      "runs-on": "${{ inputs.macos_runner || 'macos-26' }}",
+      "timeout-minutes": 30,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "KOE_DEVELOPER_DIR": "${{ inputs.developer_dir || '' }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh check-macos"
+        },
+        {
+          "run": "python tools/ci/credential_guard.py"
+        },
+        {
+          "run": "python tools/ci/swift_credential_guard.py"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_ci_security.py -v"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_ci_swift_security.py -v"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,54 @@
+"""Host fixture validates Swift Testing reporting, not product/platform acceptance."""
+from pathlib import Path
+import shutil
+import subprocess
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'tools/ci'))
+from run_command_safety import run_safety
+from verify_safety_report import ReportFailure
+
+
+@unittest.skipUnless(sys.platform=='darwin' and shutil.which('swift'),'host Swift reporting fixture requires Swift')
+class SwiftReportingIntegrationTests(unittest.TestCase):
+    def run_fixture(self,root):
+        compiler=Path(subprocess.check_output(['xcrun','--find','swiftc'],text=True).strip()).resolve()
+        developer=next(p for p in compiler.parents if p.name=='Developer' and (p/'Toolchains').is_dir())
+        with patch.dict(os.environ,{'DEVELOPER_DIR':str(developer)}):
+            return run_safety(root,disable_manifest_sandbox=True)
+    def fixture(self,root,name,body):
+        (root/'Tests/ProbeTests').mkdir(parents=True)
+        (root/'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package=Package(name:"CIReportProbe",targets:[.testTarget(name:"ProbeTests")])\n')
+        (root/'Tests/ProbeTests/Probe.swift').write_text('import Testing\n@Suite struct '+name+' { @Test func check() { '+body+' } }\n')
+
+    def test_real_filtered_swift_testing_count_and_no_match_failure(self):
+        with tempfile.TemporaryDirectory(prefix='koe-ci-report-') as temp:
+            root=Path(temp);self.fixture(root,'CommandSafety','#expect(true)')
+            self.assertEqual(self.run_fixture(root),1)
+        with tempfile.TemporaryDirectory(prefix='koe-ci-report-') as temp:
+            root=Path(temp);self.fixture(root,'DifferentSuite','#expect(true)')
+            with self.assertRaises(ReportFailure):self.run_fixture(root)
+
+    def test_real_failed_test_has_redacted_failure(self):
+        with tempfile.TemporaryDirectory(prefix='koe-ci-report-') as temp:
+            root=Path(temp);self.fixture(root,'CommandSafety','#expect(false)')
+            with self.assertRaises(ReportFailure) as caught:self.run_fixture(root)
+            self.assertEqual(str(caught.exception),'COMMAND_SAFETY_TEST_PROCESS_FAILED')
+
+    def test_local_filesystem_dependency_needs_no_remote_resolution(self):
+        with tempfile.TemporaryDirectory(prefix='koe-ci-local-dependency-') as temp:
+            root=Path(temp)/'Probe';self.fixture(root,'CommandSafety','#expect(true)')
+            dependency=Path(temp)/'FixtureDependency'
+            (dependency/'Sources/FixtureDependency').mkdir(parents=True)
+            (dependency/'Sources/FixtureDependency/Value.swift').write_text('public let syntheticValue = 1\n')
+            (dependency/'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package=Package(name:"FixtureDependency",products:[.library(name:"FixtureDependency",targets:["FixtureDependency"])],targets:[.target(name:"FixtureDependency")])\n')
+            (root/'Package.swift').write_text('// swift-tools-version: 6.0\nimport PackageDescription\nlet package=Package(name:"CIReportProbe",dependencies:[.package(path:"../FixtureDependency")],targets:[.testTarget(name:"ProbeTests",dependencies:["FixtureDependency"])])\n')
+            self.assertEqual(self.run_fixture(root),1)
+
+
+if __name__=='__main__':unittest.main()
