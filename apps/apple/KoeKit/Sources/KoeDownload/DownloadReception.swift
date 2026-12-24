@@ -34,14 +34,18 @@ public final class DownloadReception {
         self.request = request; self.directory = directory; self.target = request.entry.byteCount
         self.timing = timing; lastNewByte = at
     }
-    public var deadline: Duration { allBytesAt.map { $0 + timing.completionAfter } ?? lastNewByte + timing.stalledAfter }
+    public var deadline: Duration? {
+        guard !completeSignal else { return nil }
+        return allBytesAt.map { $0 + timing.completionAfter } ?? lastNewByte + timing.stalledAfter
+    }
     public var awaitingCompletion: Bool { allBytesAt != nil && !completeSignal }
 
     public func checkTime(at time: Duration) throws {
         if let failure { throw failure }
         guard saved == nil else { return }
-        // A completed frame still needs a bounded, clean response-window ending.
-        if time >= deadline { try reject(allBytesAt == nil ? .stalled : .completionTimeout) }
+        // The five seconds wait for the signal, not the later transport window end.
+        // Keep validating trailing bytes until that explicit end; never publish early.
+        if let deadline, time >= deadline { try reject(allBytesAt == nil ? .stalled : .completionTimeout) }
     }
     public func cancel() { if saved == nil { failure = .cancelled; file?.discard(); file = nil } }
 
@@ -99,7 +103,7 @@ public final class DownloadReception {
                     guard offset < old.count, old[offset] == byte else { throw DownloadIssue.invalidTransfer }
                 } else { gained += 1 }
             }
-            try file.write(offset: start, data: Data(chunk))
+            if gained > 0 { try file.write(offset: start, data: Data(chunk)) }
             for offset in chunk.indices { let position = Int(start) + offset; coverage[position / 8] |= 1 << (position % 8) }
             if gained > 0 {
                 received += gained; lastNewByte = time

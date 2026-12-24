@@ -2,8 +2,9 @@ import Foundation
 import CryptoKit
 import Darwin
 import KoeSession
+import KoeProtocol
 
-public enum DownloadDiskFault: Equatable, Sendable { case none, noSpace, writeFailure, syncFailure, publishFailure }
+public enum DownloadDiskFault: Equatable, Sendable { case none, noSpace, writeFailure, syncFailure, publishFailure; case writeAfter(Int) }
 public struct DownloadDirectory: Sendable {
     public let root: URL
     public let fault: DownloadDiskFault
@@ -21,6 +22,7 @@ final class DownloadStagingFile {
     let destination: URL
     private let handle: FileHandle
     private var published = false
+    private var written = 0
     init(directory: DownloadDirectory) throws {
         self.directory = directory
         let token = UUID().uuidString
@@ -42,7 +44,8 @@ final class DownloadStagingFile {
     }
     func write(offset: UInt64, data: Data) throws {
         guard directory.fault != .noSpace, directory.fault != .writeFailure else { throw DownloadIssue.storageFailure }
-        do { try handle.seek(toOffset: offset); try handle.write(contentsOf: data) }
+        if case .writeAfter(let limit) = directory.fault, written + data.count > limit { throw DownloadIssue.storageFailure }
+        do { try handle.seek(toOffset: offset); try handle.write(contentsOf: data); written += data.count }
         catch { throw DownloadIssue.storageFailure }
     }
     func discard() { try? handle.close(); try? FileManager.default.removeItem(at: partial) }
@@ -52,20 +55,27 @@ final class DownloadStagingFile {
         do { try handle.synchronize() } catch { throw DownloadIssue.storageFailure }
         let fresh = try inspect(partial)
         guard fresh.byteCount == request.entry.byteCount else { throw DownloadIssue.invalidTransfer }
-        if request.forceDownload, case .candidate(let candidate) = request.candidate,
-           candidate.state == .verified, candidate.sourceIdentity == request.session.identity,
-           candidate.entry.originalName == request.entry.originalName,
-           candidate.entry.recordedTime == request.entry.recordedTime,
-           candidate.entry.byteCount == request.entry.byteCount,
-           candidate.location.standardizedFileURL.deletingLastPathComponent() == directory.root {
-            // Inspect the actual original again; the candidate's cached digest/state
-            // is not proof it still exists or is valid. Any doubt keeps the new copy.
-            if let old = try? inspect(candidate.location), old.byteCount == fresh.byteCount,
-               old.contentDigest == fresh.contentDigest,
-               (try? sameBytes(partial, candidate.location)) == true,
-               let stillValid = try? inspect(candidate.location), stillValid == old {
-                discard()
-                return old
+        if request.forceDownload {
+            let candidates: [CandidateCopy]
+            switch request.candidate {
+            case .none: candidates = []
+            case .candidate(let copy): candidates = [copy]
+            case .ambiguous(let copies): candidates = copies
+            }
+            var matchingOriginals: [LocalCopy] = []
+            var uncertainOriginal = false
+            for candidate in candidates where candidate.sourceIdentity == request.session.identity && downloadSameMetadata(candidate.entry, request.entry) {
+                guard candidate.state == .verified,
+                      candidate.location.standardizedFileURL.deletingLastPathComponent() == directory.root,
+                      let old = try? inspect(candidate.location) else { uncertainOriginal = true; continue }
+                if old.byteCount == fresh.byteCount, old.contentDigest == fresh.contentDigest,
+                   (try? sameBytes(partial, candidate.location)) == true { matchingOriginals.append(old) }
+            }
+            // Preserve all originals. Missing/damaged/unknown candidates require
+            // keeping the new complete copy, even if another candidate matches.
+            if !uncertainOriginal, let original = matchingOriginals.first {
+                let rechecked = matchingOriginals.allSatisfy { (try? inspect($0.location)) == $0 }
+                if rechecked { discard(); return original }
             }
         }
         guard directory.fault != .publishFailure else { throw DownloadIssue.storageFailure }
@@ -100,7 +110,12 @@ final class DownloadStagingFile {
             contentDigest: hash.finalize().map { String(format: "%02x", $0) }.joined())
     }
     private func sameBytes(_ first: URL, _ second: URL) throws -> Bool {
-        let a = try FileHandle(forReadingFrom: first), b = try FileHandle(forReadingFrom: second)
+        let firstFD = open(first.path, O_RDONLY | O_NOFOLLOW)
+        guard firstFD >= 0 else { throw DownloadIssue.storageFailure }
+        let a = FileHandle(fileDescriptor: firstFD, closeOnDealloc: true)
+        let secondFD = open(second.path, O_RDONLY | O_NOFOLLOW)
+        guard secondFD >= 0 else { try? a.close(); throw DownloadIssue.storageFailure }
+        let b = FileHandle(fileDescriptor: secondFD, closeOnDealloc: true)
         defer { try? a.close(); try? b.close() }
         while true {
             let x = try a.read(upToCount: 65536) ?? Data(), y = try b.read(upToCount: 65536) ?? Data()
@@ -108,4 +123,18 @@ final class DownloadStagingFile {
             if x.isEmpty { return true }
         }
     }
+}
+
+
+// Reuse the shared strict list/date parser without depending on #13's implementation.
+// These are in-memory synthetic frames, not requests sent to a device.
+func downloadMetadata(_ entry: KoeProtocol.RecordingEntry) throws -> KoeProtocol.RecordingEntry {
+    let body = Data("1,\(entry.originalName),\(entry.recordedTime),\(entry.byteCount);".utf8)
+    let wire = try KoeProtocol.Frame(command: 0x43, body: body).encoded()
+    guard let normalized = try KoeProtocol.ListResponse.decode(notifications: [wire], independentCount: 1).first else { throw DownloadIssue.invalidTransfer }
+    return normalized
+}
+func downloadSameMetadata(_ first: KoeProtocol.RecordingEntry, _ second: KoeProtocol.RecordingEntry) -> Bool {
+    guard let a = try? downloadMetadata(first), let b = try? downloadMetadata(second) else { return false }
+    return a.originalName == b.originalName && a.recordedTime == b.recordedTime && a.byteCount == b.byteCount
 }

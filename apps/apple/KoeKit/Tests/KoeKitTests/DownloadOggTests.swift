@@ -12,10 +12,10 @@ import KoeTestSupport
                 try DownloadOgg.validate(SyntheticHex.decode(vector.hex))
                 #expect(vector.accept, "unexpected Ogg acceptance: \(vector.id)")
                 print("OGG \(vector.id) observed=accept expected=\(vector.accept)")
-            } catch {
+            } catch DownloadIssue.invalidOgg {
                 #expect(!vector.accept, "unexpected Ogg rejection: \(vector.id)")
                 print("OGG \(vector.id) observed=reject expected=\(vector.accept)")
-            }
+            } catch { Issue.record("unexpected Ogg execution failure: \(vector.id)") }
         }
     }
 }

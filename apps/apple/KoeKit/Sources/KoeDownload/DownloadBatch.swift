@@ -20,7 +20,7 @@ public struct DownloadBatchSnapshot: Sendable {
     public let unresolvedFailures: Int
     public let skippedCount: Int
     public let cancelledCount: Int
-    public let state: DownloadBatchState
+    public internal(set) var state: DownloadBatchState
     public var fraction: Double? { targetBytes == 0 ? nil : Double(receivedBytes) / Double(targetBytes) }
 }
 public struct DownloadBatchLedger: Sendable {
@@ -28,8 +28,12 @@ public struct DownloadBatchLedger: Sendable {
     public init() {}
     @discardableResult public mutating func append(_ request: DownloadRequest) throws -> UUID {
         guard request.entry.byteCount > 0, request.entry.byteCount <= 128 * 1024 * 1024 else { throw DownloadIssue.invalidSize }
-        let sum = items.reduce(UInt64(0)) { $0 + $1.request.entry.byteCount }
-        guard !sum.addingReportingOverflow(request.entry.byteCount).overflow else { throw DownloadIssue.invalidSize }
+        var sum = request.entry.byteCount
+        for item in items {
+            let next = sum.addingReportingOverflow(item.request.entry.byteCount)
+            guard !next.overflow else { throw DownloadIssue.invalidSize }
+            sum = next.partialValue
+        }
         let id = UUID(); items.append(DownloadItemRecord(id: id, request: request)); return id
     }
     public mutating func update(_ id: UUID, state: DownloadItemState? = nil, received: UInt64? = nil) throws {
@@ -57,7 +61,14 @@ public struct DownloadBatchLedger: Sendable {
         guard ids.count == waiting.count, Set(ids) == Set(waiting.map(\.id)) else { throw DownloadIssue.invalidOrder }
         let ordered = ids.compactMap { id in waiting.first { $0.id == id } }
         var iterator = ordered.makeIterator()
-        items = items.map { $0.state == .waiting ? iterator.next()! : $0 }
+        var replaced: [DownloadItemRecord] = []
+        for item in items {
+            if item.state == .waiting {
+                guard let next = iterator.next() else { throw DownloadIssue.invalidOrder }
+                replaced.append(next)
+            } else { replaced.append(item) }
+        }
+        items = replaced
     }
     public var snapshot: DownloadBatchSnapshot {
         let included = items.filter { $0.state != .cancelled && $0.state != .skipped }
