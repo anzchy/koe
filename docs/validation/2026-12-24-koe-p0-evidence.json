@@ -1,0 +1,64 @@
+{
+  "schema": "koe-p0-offline-evidence-v1",
+  "date": "2026-12-24",
+  "branch": "task/koe-p0-validation",
+  "baseline": "db87087fb5877c7cd72f47ec80fff86264ee2958",
+  "synthetic_only": true,
+  "device_access": false,
+  "apple_audio_access": false,
+  "results": [
+    {
+      "command": [
+        "python3",
+        "tools/p0/check_baseline.py"
+      ],
+      "exit_code": 0,
+      "stdout": "db87087 receive-only reproduction: 7 unsafe outcomes confirmed\nmissing-crc\nbad-crc\nhole-at-start\nerror-then-done\nmissing-completion\nlist-timeout-reported-empty\nmulti-response-lost-first\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-v"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "test_frame_vector_splits (test_p0.ContainerTests) ... ok\ntest_no_hardware_dependency_loaded (test_p0.ContainerTests) ... ok\ntest_ogg_vectors (test_p0.ContainerTests) ... ok\ntest_vector_regeneration (test_p0.ContainerTests) ... ok\ntest_cancel_poison_session (test_p0.ReceiveTests) ... ok\ntest_cli_failure_creates_no_audio (test_p0.ReceiveTests) ... ok\ntest_cli_success_and_disk_failure (test_p0.ReceiveTests) ... ok\ntest_delayed_list_responses (test_p0.ReceiveTests) ... ok\ntest_destructive_send_blocked (test_p0.ReceiveTests) ... ok\ntest_download_vectors (test_p0.ReceiveTests) ... ok\ntest_duplicate_data_does_not_extend_stall_timeout (test_p0.ReceiveTests) ... ok\ntest_list_requires_fresh_session (test_p0.ReceiveTests) ... ok\ntest_list_size_mismatch (test_p0.ReceiveTests) ... ok\ntest_lists (test_p0.ReceiveTests) ... ok\ntest_missing_and_invalid_explicit_credentials (test_p0.ReceiveTests) ... ok\ntest_progress_extends_inactivity_deadline (test_p0.ReceiveTests) ... ok\ntest_stale_error_does_not_reset (test_p0.ReceiveTests) ... ok\n\n----------------------------------------------------------------------\nRan 17 tests in 1.002s\n\nOK\n"
+    },
+    {
+      "command": [
+        "python3",
+        "tools/p0/build_vectors.py",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "Vector regeneration identical: PASS\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "/tmp/koe-p0-build/apple-speech-probe",
+        "--inventory"
+      ],
+      "exit_code": 3,
+      "stdout": "SpeechTranscriber available=true; installed_zh_CN=false\nBLOCKED: no installed zh-CN model; no download attempted\n",
+      "stderr": ""
+    }
+  ],
+  "vector_sha256": "b98b118ab2fe0c448df9497b21588940fce7ce1138f750aa568ccdd292325651"
+}

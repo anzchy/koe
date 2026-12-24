@@ -1,0 +1,55 @@
+{
+  "schema": "koe-p0-list-offline-evidence-v1",
+  "baseline": "db87087fb5877c7cd72f47ec80fff86264ee2958",
+  "scan_initialization_gap_known_unfixed": true,
+  "live_list_obtained": false,
+  "app_launched_by_agent": false,
+  "running_instance_untouched": true,
+  "observed_live_status": {
+    "status": "SCANNING",
+    "time": "2026-12-24T12:39:53.165408+08:00",
+    "audio_downloaded": false
+  },
+  "build": {
+    "schema": "koe-p0-list-app-build-v1",
+    "bundle_id": "local.koe.p0.readonly.gptimple1",
+    "app": "/private/tmp/koe-p0-list-v1/GetSeedP0List.app",
+    "result": "/private/tmp/koe-p0-list-v1/result.json",
+    "native_embedded_python": true,
+    "uses_owner_venv": true,
+    "code_signature": "local ad hoc; strict verification passed",
+    "launched": false,
+    "bundled_files": [
+      "Contents/Info.plist",
+      "Contents/MacOS/GetSeedP0List",
+      "Contents/_CodeSignature/CodeResources"
+    ],
+    "executable_sha256": "2d13d69e7266cd7e2e864eb0e445b4790ec02b6eff25d5a4baa4819261e2f765"
+  },
+  "results": [
+    {
+      "command": [
+        "python3",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-v"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "test_frame_vector_splits (test_p0.ContainerTests) ... ok\ntest_no_hardware_dependency_loaded (test_p0.ContainerTests) ... ok\ntest_ogg_vectors (test_p0.ContainerTests) ... ok\ntest_vector_regeneration (test_p0.ContainerTests) ... ok\ntest_cancel_poison_session (test_p0.ReceiveTests) ... ok\ntest_cli_failure_creates_no_audio (test_p0.ReceiveTests) ... ok\ntest_cli_success_and_disk_failure (test_p0.ReceiveTests) ... ok\ntest_delayed_list_responses (test_p0.ReceiveTests) ... ok\ntest_destructive_send_blocked (test_p0.ReceiveTests) ... ok\ntest_download_vectors (test_p0.ReceiveTests) ... ok\ntest_duplicate_data_does_not_extend_stall_timeout (test_p0.ReceiveTests) ... ok\ntest_list_requires_fresh_session (test_p0.ReceiveTests) ... ok\ntest_list_size_mismatch (test_p0.ReceiveTests) ... ok\ntest_lists (test_p0.ReceiveTests) ... ok\ntest_missing_and_invalid_explicit_credentials (test_p0.ReceiveTests) ... ok\ntest_progress_extends_inactivity_deadline (test_p0.ReceiveTests) ... ok\ntest_stale_error_does_not_reset (test_p0.ReceiveTests) ... ok\ntest_missing_or_bad_credentials_no_payload (test_p0_readonly.PrivacyTests) ... ok\ntest_owner_bridge_AST_only_and_no_output (test_p0_readonly.PrivacyTests) ... ok\ntest_result_contains_no_filename_key_or_identity (test_p0_readonly.PrivacyTests) ... ok\ntest_snapshot_defensively_copies_source (test_p0_readonly.PrivacyTests) ... ok\ntest_unknown_firmware_and_invalid_time_are_not_inferred (test_p0_readonly.PrivacyTests) ... ok\ntest_authentication_confirmation_not_loosened (test_p0_readonly.ReadOnlyTests) ... ok\ntest_authentication_failure_closes_without_control_requests (test_p0_readonly.ReadOnlyTests) ... ok\ntest_count_not_taken_from_list (test_p0_readonly.ReadOnlyTests) ... ok\ntest_live_download_and_sync_forbidden (test_p0_readonly.ReadOnlyTests) ... ok\ntest_multiple_list_responses (test_p0_readonly.ReadOnlyTests) ... ok\ntest_scan_initialization_gap_is_reproduced_without_ble (test_p0_readonly.ReadOnlyTests) ... ok\ntest_storage_change_stops (test_p0_readonly.ReadOnlyTests) ... ok\ntest_storage_malformed_or_unknown_state_stops_before_list (test_p0_readonly.ReadOnlyTests) ... ok\ntest_verified_independent_count_and_no_mutating_commands (test_p0_readonly.ReadOnlyTests) ... ok\ntest_zero_or_multiple_never_loads_credential_or_connects (test_p0_readonly.ReadOnlyTests) ... ok\ntest_A_B_C_order_and_local_integrity (test_p0_readonly.RetentionTests) ... ok\ntest_before_state_unknown_no_B (test_p0_readonly.RetentionTests) ... ok\ntest_disappearance_or_unknown_list_stops_before_C (test_p0_readonly.RetentionTests) ... ok\ntest_firmware_change_stops_before_download (test_p0_readonly.RetentionTests) ... ok\ntest_no_target_authorization_no_B (test_p0_readonly.RetentionTests) ... ok\ntest_reconnect_changes_not_reported_retained (test_p0_readonly.RetentionTests) ... ok\n\n----------------------------------------------------------------------\nRan 38 tests in 1.135s\n\nOK\n"
+    },
+    {
+      "command": [
+        "git",
+        "diff",
+        "--check"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  ]
+}

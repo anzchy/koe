@@ -12,7 +12,7 @@ getseed.py — 得到 AI 录音卡（GetSeed / GSC10）电脑端直连工具 & �
    用于分析 0.2.5 的新握手（下一步需要配合抓包）。
 
 安全设计（刻意）：
-  * 默认只读。不会删除、不会清空、不会改卡上任何状态。
+  * 默认只读。不会主动删除或清空；本机读取是否影响卡上留存尚未实测。
   * 刻意【不实现】0x0041（清空已传输文件）—— 官方 App 一连上就发它，会永久删录音。
   * 0x0044（删除单个文件）仅在 `delete --yes` 时发送。
 
@@ -41,18 +41,11 @@ import time
 import zlib
 from datetime import datetime
 
-try:
-    from bleak import BleakClient, BleakScanner
-except ImportError:
-    sys.exit("缺少 bleak，请先安装：uv pip install bleak")
+# Optional dependencies are loaded only when hardware/authentication is used.
+BleakClient = BleakScanner = None
 
-try:
-    from Crypto.Cipher import AES
-except ImportError:
-    sys.exit("缺少 pycryptodome，请先安装：uv pip install pycryptodome")
-
-# 0.2.5 认证算法（见 getseed_auth.py / 原理说明.md §8.4）
-from getseed_auth import respond as auth_respond, WALKIZ_TRANSPORT_KEY
+from validation import (ValidationError, iter_frames, Download, validate_ogg,
+                        parse_list, validate_name)
 
 # ---- GATT（UUID 后缀 57616c6b697a = ASCII "Walkiz"，BES 方案标识）----
 SVC_CTL = "00009100-0000-1000-8000-57616c6b697a"   # 控制/文件通道（明文）
@@ -69,17 +62,19 @@ COMPANY_ID = 0x544A   # 广播厂商 ID（小端 4A 54）
 #   传输层 = 固定 Walkiz 密钥，整体包住每个 16B 逻辑帧（写 9001 / 读 9002）；
 #   应答层 = 本设备 auth_key（一机一码），对 A1 01 txn‖nonce‖00 加密取前 12B。
 # 流程：→01 →02 →(42 01 取 nonce) →(43 01 <resp12> 00 00) ←c3 01 00 01 成功。
-# 本设备（Get-ACEEAB）的 auth_key；别的卡请用 --auth-key / GETSEED_AUTH_KEY 覆盖，
-# 来源：抓 App POST /voicenotes/mind/app/v1/devices/auth-key 的响应。
-DEFAULT_AUTH_KEY_HEX = "5745c6485dad907497f65d36b5c1f0e0"
+# Device credentials must be supplied explicitly in the local environment.
 AUTH_TXN = 0x01
 
 
 def _wlk_enc(block16: bytes) -> bytes:
+    from Crypto.Cipher import AES
+    from getseed_auth import WALKIZ_TRANSPORT_KEY
     return AES.new(WALKIZ_TRANSPORT_KEY, AES.MODE_ECB).encrypt(block16)
 
 
 def _wlk_dec(block16: bytes) -> bytes:
+    from Crypto.Cipher import AES
+    from getseed_auth import WALKIZ_TRANSPORT_KEY
     return AES.new(WALKIZ_TRANSPORT_KEY, AES.MODE_ECB).decrypt(block16)
 
 # ---- 控制通道命令码（cmd, u16 LE）----
@@ -117,32 +112,6 @@ def build_frame(cmd: int, body: bytes = b"") -> bytes:
     return head + struct.pack("<I", zlib.crc32(head) & 0xFFFFFFFF)
 
 
-def iter_frames(buf: bytearray):
-    """从累积缓冲里按帧头切出 (cmd, body)，返回剩余未切完的字节数（供调用方保留）。"""
-    out = []
-    i = 0
-    n = len(buf)
-    while True:
-        j = buf.find(MAGIC, i)
-        if j < 0:
-            # 没有更多帧头；保留末尾最多 3 字节（可能是下个帧头的前半）
-            del buf[:max(0, n - 3)]
-            return out
-        if n - j < 8:
-            del buf[:j]
-            return out
-        cmd, ln = struct.unpack_from("<HH", buf, j + 4)
-        if n - j < 8 + ln:
-            del buf[:j]
-            return out
-        body = bytes(buf[j + 8:j + 8 + ln])
-        out.append((cmd, body))
-        i = j + 8 + ln
-        # 跳过 4 字节 CRC（除非它正好又是帧头）
-        if n - i >= 4 and buf[i:i + 4] != MAGIC:
-            i += 4
-
-
 # ---------- 会话 ----------
 class Card:
     def __init__(self, addr=None, verbose=True, dump=False, do_auth=True, auth_key=None):
@@ -150,7 +119,7 @@ class Card:
         self.verbose = verbose
         self.dump = dump
         self.do_auth = do_auth
-        self.auth_key = auth_key or bytes.fromhex(DEFAULT_AUTH_KEY_HEX)
+        self.auth_key = auth_key
         self.data_resp = []       # 9002 上收到的原始密文响应
         self.data_plain = []      # 9002 解密后的明文帧
         self.authed = False
@@ -160,7 +129,9 @@ class Card:
         self.frames = []          # (cmd, body) 全量，probe 用
         self.raw_notifications = []  # bytes 原始通知，probe 用
         # 解析出来的状态
-        self.list_text = None
+        self.list_responses = []
+        self.protocol_error = None
+        self._list_started = False
         self.dev_time = None
         self.mtu = None
         self.storage_free_kb = None
@@ -173,6 +144,18 @@ class Card:
             print(*a, file=sys.stderr, flush=True)
 
     async def connect(self, timeout=15.0, retries=3):
+        global BleakClient, BleakScanner
+        if self.do_auth:
+            key = self.auth_key or os.environ.get("GETSEED_AUTH_KEY")
+            if not key or len(key.strip()) != 32:
+                raise ValidationError("Set GETSEED_AUTH_KEY explicitly (32 hex characters)")
+            try:
+                self.auth_key = bytes.fromhex(key.strip())
+            except ValueError:
+                raise ValidationError("Invalid local credential format") from None
+            if len(self.auth_key) != 16:
+                raise ValidationError("Invalid local credential format")
+        from bleak import BleakClient, BleakScanner
         if self.addr:
             dev = await BleakScanner.find_device_by_address(self.addr, timeout=timeout)
             if not dev:
@@ -248,8 +231,9 @@ class Card:
                 self.authed = False
                 return False
             nonce = reply[3:15]
-            self.log(f"[认证] 收到挑战 nonce = {nonce.hex()}")
+            self.log("[认证] 收到挑战")
             # 43 txn <resp12> 00 00：提交应答
+            from getseed_auth import respond as auth_respond
             resp = auth_respond(nonce, self.auth_key, AUTH_TXN)
             await self._send_logical(bytes([0x43, AUTH_TXN]) + resp + b"\x00" * 2)
             ok = await self._await_plain(0xC3)  # c3 01 00 01 成功 / c3 01 07 失败
@@ -258,7 +242,7 @@ class Card:
                 self.log("[认证] 成功 ✓（c3 01 00 01）")
             else:
                 self.authed = False
-                self.log(f"[认证] 失败 ✗ 设备回 {ok.hex() if ok else '无'}（检查 auth_key 是否为本卡的）")
+                self.log("[认证] 失败（检查本机配置）")
         except Exception as e:  # noqa
             self.log(f"[认证] 异常：{e}")
             self.authed = False
@@ -272,12 +256,12 @@ class Card:
                 p = _wlk_dec(v)
                 self.data_plain.append(p)
                 if self.dump:
-                    self.log(f"  « data 9002 {v.hex()}  →明文 {p.hex()}")
+                    self.log("  « authentication response (redacted)")
                 return
             except Exception:
                 pass
         if self.dump:
-            self.log(f"  « data 9002 {len(v)}B {v.hex()}")
+            self.log("  « authentication response (redacted)")
 
     async def _find(self, flt, timeout):
         try:
@@ -303,16 +287,19 @@ class Card:
         if self.dump:
             self.log(f"  « notify {len(v):3d}B  {v.hex()}")
         self._rx.extend(v)
-        for cmd, body in iter_frames(self._rx):
-            self.frames.append((cmd, body))
-            self._dispatch(cmd, body)
+        try:
+            for cmd, body in iter_frames(self._rx):
+                self.frames.append((cmd, body))
+                self._dispatch(cmd, body)
+        except (ValidationError, UnicodeError) as exc:
+            self.protocol_error = str(exc)
 
     def _dispatch(self, cmd, body):
         if self.dump:
             nm = CMD_NAMES.get(cmd, f"0x{cmd:04x}")
             self.log(f"    ↳ 帧 {nm:10s} len={len(body)} body={body[:48].hex()}")
         if cmd == C_LIST:
-            self.list_text = body.decode("utf-8", "replace")
+            self.list_responses.append(body.decode("utf-8", "strict"))
         elif cmd == C_DEV_TIME:
             self.dev_time = body.decode("utf-8", "replace")
         elif cmd in (C_MTU_RPT,) and len(body) >= 5:
@@ -321,18 +308,15 @@ class Card:
             self.storage_free_kb = struct.unpack_from("<I", body, 4)[0]
         elif cmd == C_DELETE:
             self.del_ack = body[:1]
-        elif cmd == C_FILE_SIZE and self.dl is not None and len(body) >= 4:
-            self.dl["size"] = struct.unpack_from("<I", body, 0)[0]
-        elif cmd == C_DATA and self.dl is not None and len(body) >= 4:
-            off = struct.unpack_from("<I", body, 0)[0]
-            self.dl["chunks"].append((off, body[4:]))
-            self.dl["got"] = max(self.dl["got"], off)
-        elif cmd == C_DONE and self.dl is not None:
-            self.dl["done"] = True
-        elif cmd == C_ERR:
-            self.err = body[:1]
+        elif cmd in (C_FILE_SIZE, C_DATA, C_DONE, C_ERR):
+            if cmd == C_ERR:
+                self.err = body[:1] or b"unknown"
+            if self.dl is not None:
+                self.dl.feed(cmd, body)
 
     async def send(self, cmd, body=b""):
+        if cmd in (C_PURGE, C_DELETE):
+            raise ValidationError("Destructive commands disabled in P0 reference tool")
         await self.client.write_gatt_char(CH_WRITE, build_frame(cmd, body), response=False)
 
     # --- 操作 ---
@@ -346,39 +330,68 @@ class Card:
             await self.send(cmd)
             await asyncio.sleep(0.5)
 
-    async def get_list(self, timeout=5.0):
-        self.list_text = None
-        await self.send(C_STATUS)
-        await asyncio.sleep(0.3)
-        await self.send(C_LIST, bytes.fromhex("0100000005000000"))
-        t0 = time.time()
-        while self.list_text is None and time.time() - t0 < timeout:
-            await asyncio.sleep(0.1)
-        return parse_list(self.list_text or "")
+    def _check_protocol(self):
+        if self.protocol_error:
+            raise ValidationError(self.protocol_error)
 
-    async def download(self, name, timeout_s=120):
-        self.dl = {"chunks": [], "got": 0, "size": 0, "done": False}
+    async def get_list(self, timeout=5.0, expected_count=None):
+        # No known list terminator: collect the entire response window, then
+        # require an independent count. Never label an unproven subset complete.
+        self._check_protocol()
+        if self._list_started:
+            raise ValidationError("Reconnect before another list request (late response isolation)")
+        self._list_started = True
+        self.list_responses = []
         self.err = None
-        await self.send(C_DOWNLOAD, b"\x00\x00\x00\x00" + name.encode())
-        t0 = time.time()
-        while time.time() - t0 < timeout_s:
-            await asyncio.sleep(0.15)
-            d = self.dl
-            if self.err is not None and not d["chunks"]:
-                break
-            if d["done"] or (d["size"] and d["got"] >= d["size"]):
-                break
-        await asyncio.sleep(0.4)
-        d = self.dl
-        if self.err == bytes([ERR_NOT_FOUND]) or (not d["chunks"] and not d["size"]):
-            raise RuntimeError(f"文件不存在或被拒绝（设备回 0x0545/0x5A）：{name}")
-        total = d["size"] or d["got"]
-        buf = bytearray(total)
-        for off, seg in d["chunks"]:
-            st = max(0, off - len(seg))
-            e = min(total, st + len(seg))
-            buf[st:e] = seg[:e - st]
-        return bytes(buf)
+        await self.send(C_STATUS)
+        await self.send(C_LIST, bytes.fromhex("0100000005000000"))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._check_protocol()
+            if self.err is not None:
+                raise ValidationError("Device reported list error")
+            await asyncio.sleep(min(0.01, max(0, deadline - time.monotonic())))
+        self._check_protocol()
+        if self.err is not None:
+            raise ValidationError("Device reported list error")
+        if self._rx:
+            raise ValidationError("Truncated list frame")
+        if not self.list_responses:
+            raise TimeoutError("No list response; card emptiness is unknown")
+        files = parse_list(";".join(self.list_responses))
+        if expected_count is None or len(files) != expected_count:
+            raise ValidationError("List completeness unverified; supply independent expected count")
+        return files
+
+    async def download(self, name, timeout_s=10.0, expected_size=None):
+        validate_name(name)
+        self._check_protocol()
+        if self.dl is not None:
+            raise ValidationError("Reconnect before another download (late data isolation)")
+        self.dl = Download(expected_size=expected_size)
+        self.err = None
+        try:
+            await self.send(C_DOWNLOAD, b"\x00\x00\x00\x00" + name.encode())
+            last_progress = time.monotonic()
+            received = 0
+            while True:
+                self._check_protocol()
+                if self.dl.error:
+                    raise ValidationError(self.dl.error)
+                if self.dl.done:
+                    if self._rx:
+                        raise ValidationError("Truncated trailing frame")
+                    return self.dl.finish()
+                if self.dl.got > received:
+                    received = self.dl.got
+                    last_progress = time.monotonic()
+                if time.monotonic() - last_progress >= timeout_s:
+                    raise TimeoutError("Download stalled without new data")
+                await asyncio.sleep(0.01)
+        except BaseException:
+            # Reuse after a failed/cancelled request could accept late old data.
+            self.protocol_error = "Download ended unsuccessfully; reconnect required"
+            raise
 
     async def delete(self, name, wait=3.0):
         self.del_ack = None
@@ -392,19 +405,6 @@ class Card:
 def _match(key, d, ad):
     k = key.lower()
     return k in (d.address or "").lower() or k in (d.name or ad.local_name or "").lower()
-
-
-def parse_list(txt):
-    files = []
-    for seg in (txt or "").split(";"):
-        seg = seg.strip()
-        if not seg:
-            continue
-        p = seg.split(",")
-        if len(p) >= 4:
-            files.append({"index": p[0], "name": p[1], "time": p[2],
-                          "size": int(p[3]) if p[3].isdigit() else 0})
-    return files
 
 
 def ogg_duration(raw: bytes) -> float:
@@ -422,6 +422,7 @@ def ogg_duration(raw: bytes) -> float:
 
 # ---------- 子命令 ----------
 async def cmd_scan(args):
+    from bleak import BleakScanner
     print("扫描中…（%ds）" % args.timeout, file=sys.stderr)
     devs = await BleakScanner.discover(timeout=args.timeout, return_adv=True)
     rows = []
@@ -447,7 +448,7 @@ async def cmd_info(args):
     try:
         await c.sync_time()
         await c.read_status()
-        files = await c.get_list()
+        files = await c.get_list(expected_count=args.expected_count)
         out = {
             "addr": c.device.address, "name": c.device.name,
             "client_mtu": c.client.mtu_size, "device_mtu": c.mtu,
@@ -478,7 +479,7 @@ async def cmd_list(args):
     c = await Card(args.addr).connect(timeout=args.timeout)
     try:
         await c.sync_time()
-        files = await c.get_list()
+        files = await c.get_list(expected_count=args.expected_count)
         if args.json:
             print(json.dumps(files, ensure_ascii=False, indent=1))
         elif not files:
@@ -533,7 +534,7 @@ async def cmd_pull(args):
     c = await Card(args.addr).connect(timeout=args.timeout)
     try:
         await c.sync_time()
-        files = await c.get_list()
+        files = await c.get_list(expected_count=args.expected_count)
         if args.all:
             targets = files
         elif args.name:
@@ -545,14 +546,26 @@ async def cmd_pull(args):
         if not targets:
             print("没有可下载的文件。", file=sys.stderr)
             return 0
-        print("[只读] 仅下载，不删除卡上任何文件。", file=sys.stderr)
+        print("[下载] 不主动删除；读取是否影响卡上留存尚待验证。", file=sys.stderr)
         results = []
-        for f in targets:
+        for target_index, f in enumerate(targets):
+            if target_index:
+                await c.close()
+                c = await Card(args.addr).connect(timeout=args.timeout)
             print(f"[下载] {f['name']} ({f['size']} B)", file=sys.stderr)
-            raw = await c.download(f["name"])
-            fp = os.path.join(out, f["name"] if f["name"].endswith(".ogg") else f["name"] + ".ogg")
-            with open(fp, "wb") as fh:
-                fh.write(raw)
+            raw = await c.download(f["name"], expected_size=f["size"] or None)
+            import uuid
+            fp = os.path.join(out, str(uuid.uuid4()) + ".ogg")
+            part = fp + ".part"
+            try:
+                with open(part, "xb") as fh:
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(part, fp)
+            finally:
+                if os.path.exists(part):
+                    os.unlink(part)
             ok = raw[:4] == b"OggS"
             dur = ogg_duration(raw)
             print(f"  → {fp}  {len(raw)}B  {dur:.1f}s  Ogg={ok}", file=sys.stderr)
@@ -593,13 +606,8 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--timeout", type=float, default=15.0)
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--auth-key", default=None,
-                    help="本卡 0.2.5 认证密钥(32 hex)；默认用内置的 Get-ACEEAB 密钥，"
-                         "或设环境变量 GETSEED_AUTH_KEY。来源见 原理说明.md §8.2")
+    ap.add_argument("--expected-count", type=int, help="独立核对的卡上录音数（列表完整性门禁）")
     args = ap.parse_args()
-    global DEFAULT_AUTH_KEY_HEX
-    DEFAULT_AUTH_KEY_HEX = (args.auth_key or os.environ.get("GETSEED_AUTH_KEY")
-                            or DEFAULT_AUTH_KEY_HEX).strip()
     fn = {"scan": cmd_scan, "info": cmd_info, "list": cmd_list,
           "pull": cmd_pull, "probe": cmd_probe, "delete": cmd_delete}[args.command]
     try:
