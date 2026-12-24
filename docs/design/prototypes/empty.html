@@ -1,52 +1,106 @@
-<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>koe · 空态与首次引导</title>
-<link rel=stylesheet href=proto.css>
+<!doctype html>
+<html data-mode="light" data-font-size="md" lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>koe · 空态与首次使用引导</title>
+  <link rel="stylesheet" href="proto.css">
+</head>
 <body>
-<div class=proto-head>
-  <h1>koe · 空态与首次使用引导</h1>
-  <div class=meta>原型。首次打开：无录音、未连接卡（design-style §9 空态文案）。按 <b>d</b> 切深/浅色。</div>
-</div>
+  <header class="proto-head">
+    <div class="proto-head-top">
+      <h1>koe · 空态与首次使用引导</h1>
+      <a class="back-link" href="index.html">返回索引</a>
+    </div>
+    <p class="meta">首次打开：空录音库、未连接录音卡（§9）。遵循每页最多一个主按钮（§7.5）：中栏「下载」在未连卡时降级为禁用次按钮，仅保留「连接录音卡」为主按钮。</p>
+  </header>
 
-<div class="mac">
-  <div class=titlebar>
-    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
-    <div class=tb-title>koe</div><div class=tb-sp></div>
-  </div>
-  <div class=split>
-    <div class=col-side>
-      <div class=side-h>录音库</div>
-      <div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>0</span></div>
-      <div class=side-item style="opacity:.5"><span class=sym>◌</span>未转录<span class=n>0</span></div>
-      <div class=side-h style="margin-top:12px">录音卡</div>
-      <div class=side-item style="color:var(--t2)"><span class=sym>📡</span>未连接</div>
-      <div class=side-card><div class=device><span class="dot off"></span>
-        <div style=flex:1><div style="font:500 12px var(--ff);color:var(--t2)">未连接录音卡</div></div></div></div>
-    </div>
-    <div class=col-list>
-      <div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
-      <div class=empty>
-        <div class=ic>≋</div>
-        <h3>还没有录音</h3>
-        <p>连接录音卡，把录音下载到本机。</p>
+  <div class="stage">
+    <div class="mac" role="application" aria-label="koe 首次使用窗口">
+      <div class="split">
+        <!-- 栏 1：侧栏 -->
+        <aside class="col-side" aria-label="导航侧栏">
+          <div class="col-bar">
+            <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+            <span class="tb-brand">koe</span>
+            <span class="tb-sp"></span>
+            <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+              <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+            </a>
+          </div>
+
+          <nav class="side-nav" aria-label="录音库与录音卡">
+            <div class="side-h">录音库</div>
+            <button type="button" class="side-item on" aria-current="page">
+              <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+              <span>全部录音</span>
+              <span class="n tnum">0</span>
+            </button>
+            <button type="button" class="side-item" disabled>
+              <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/></svg></span>
+              <span>未转录</span>
+              <span class="n tnum">0</span>
+            </button>
+
+            <div class="side-h">录音卡</div>
+            <button type="button" class="side-item muted" data-toast="开始扫描附近的录音卡">
+              <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+              <span>未连接</span>
+            </button>
+          </nav>
+
+          <div class="side-foot">
+            <div class="device-card">
+              <span class="dot off" aria-hidden="true"></span>
+              <div class="device-meta">
+                <div class="device-status is-muted">未连接录音卡</div>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- 栏 2：空列表 -->
+        <section class="col-list" aria-label="录音列表">
+          <div class="col-bar">
+            <button type="button" class="btn" disabled title="连接录音卡后可下载">
+              <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg>
+              <span>下载</span>
+            </button>
+            <label class="search-box">
+              <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+              <input type="search" placeholder="搜索录音" aria-label="搜索录音" disabled>
+            </label>
+          </div>
+          <div class="empty">
+            <svg class="ico-empty" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg>
+            <h3>还没有录音</h3>
+            <p>连接录音卡，把录音下载到本机。</p>
+          </div>
+        </section>
+
+        <!-- 栏 3：首次引导 -->
+        <main class="col-detail" aria-label="首次使用引导">
+          <div class="col-bar">
+            <span class="tb-title">开始使用</span>
+          </div>
+          <div class="empty">
+            <svg class="ico-empty" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
+            <h3>还没有录音</h3>
+            <p>连接录音卡，把录音下载到本机。</p>
+            <div class="step-list">
+              <div class="kv"><span class="kv-k"><span class="step-num tnum">1</span>连接录音卡</span><span class="kv-v">等卡上白灯闪烁</span></div>
+              <div class="kv"><span class="kv-k"><span class="step-num tnum">2</span>下载到本机</span><span class="kv-v">完整校验，不留残缺</span></div>
+              <div class="kv"><span class="kv-k"><span class="step-num tnum">3</span>本机转录</span><span class="kv-v">默认 Apple 转写</span></div>
+            </div>
+            <a class="btn pri" href="card.html">连接录音卡</a>
+            <p class="empty-note">请先关闭「得到」App，避免占用录音卡连接。</p>
+          </div>
+        </main>
       </div>
     </div>
-    <div class=col-detail>
-      <div class=empty>
-        <div class=ic>📡</div>
-        <h3>先连接你的录音卡</h3>
-        <p>三步就能用起来：</p>
-        <div style="text-align:left;max-width:320px">
-          <div class=kv style="border-color:var(--hair)"><span><b style="color:var(--acc)">1</b>　连接录音卡</span><span class=v>打开后等白灯闪烁</span></div>
-          <div class=kv style="border-color:var(--hair)"><span><b style="color:var(--acc)">2</b>　下载录音</span><span class=v>到本机，严格校验</span></div>
-          <div class=kv style="border:0"><span><b style="color:var(--acc)">3</b>　转成文字</span><span class=v>本机 Apple，不出设备</span></div>
-        </div>
-        <div style="margin-top:16px"><button class="btn pri press">连接录音卡</button></div>
-        <p style="margin-top:12px;font-size:11.5px">提示：请先关闭「得到」App，否则卡会被它占用。</p>
-      </div>
-    </div>
   </div>
-</div>
-<div class=cap>首次使用 — 空库 + 未连卡；详情区给出「连接→下载→转录」三步引导与主按钮。</div>
-<script src=proto.js></script>
-</body></html>
+
+  <p class="cap">首次使用 — 严格采用 §9 空录音库文案；整页仅「连接录音卡」一个蓝色主按钮（§7.5）。</p>
+  <script src="proto.js"></script>
+</body>
+</html>
