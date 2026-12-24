@@ -24,11 +24,21 @@ public actor DownloadQueue: DownloadProviding {
     private var pendingCopy: LocalCopy?
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
     private var observers: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
-    private var itemObservers: [UUID: AsyncThrowingStream<DownloadEvent, Error>.Continuation] = [:]
+    private var itemObservers: [UUID: [UUID: AsyncThrowingStream<DownloadEvent, Error>.Continuation]] = [:]
     private var reports: [UUID: DownloadReport] = [:]
     private var history: [UUID: [DownloadIssue]] = [:]
     private var lastProgress: Duration?
     private var progressDirty = false
+    private struct ControlLease {
+        let id: UUID
+        let epoch: UUID
+        let target: UUID
+        let request: DownloadRequest
+        let active: UUID?
+        let attempt: UUID?
+    }
+    private var control: ControlLease?
+    private var controlEpoch = UUID()
 
     public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming()) {
         self.source = source; self.directory = directory; self.clock = clock; self.timing = timing
@@ -63,34 +73,101 @@ public actor DownloadQueue: DownloadProviding {
         try? ledger.update(id, state: value); emit(.state(id, value))
     }
     public func events(for request: DownloadRequest) async -> AsyncThrowingStream<DownloadEvent, Error> {
-        let pair = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
         do {
             let id = try enqueue(request)
-            itemObservers[id] = pair.continuation
-            pair.continuation.onTermination = { [weak self] reason in
-                if case .cancelled = reason { Task { await self?.cancelItem(id) } }
-            }
+            let stream = observe(id, owning: true)
             Task { try? await self.start() }
-        } catch { pair.continuation.finish(throwing: error) }
+            return stream
+        } catch {
+            let pair = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
+            pair.continuation.finish(throwing: error)
+            return pair.stream
+        }
+    }
+    // Additional observers do not own/cancel the item when one observer leaves.
+    public func events(for id: UUID) -> AsyncThrowingStream<DownloadEvent, Error> { observe(id, owning: false) }
+    private func observe(_ id: UUID, owning: Bool) -> AsyncThrowingStream<DownloadEvent, Error> {
+        let pair = AsyncThrowingStream<DownloadEvent, Error>.makeStream()
+        guard ledger.items.contains(where: { $0.id == id }) else { pair.continuation.finish(throwing: DownloadIssue.stateUnknown); return pair.stream }
+        if let report = reports[id] { pair.continuation.yield(.finished(report)); pair.continuation.finish(); return pair.stream }
+        let observer = UUID()
+        itemObservers[id, default: [:]][observer] = pair.continuation
+        pair.continuation.onTermination = { [weak self] reason in
+            Task {
+                await self?.removeItemObserver(observer, from: id)
+                if owning, case .cancelled = reason { await self?.cancelItem(id) }
+            }
+        }
         return pair.stream
     }
+    private func removeItemObserver(_ observer: UUID, from id: UUID) { itemObservers[id]?.removeValue(forKey: observer) }
+    private func emitItem(_ id: UUID, _ event: DownloadEvent) {
+        for observer in itemObservers[id]?.values ?? [:].values { observer.yield(event) }
+    }
+    private func publishReport(_ id: UUID, _ report: DownloadReport) {
+        let changed = reports[id] != report
+        reports[id] = report
+        if changed { emit(.report(id, report)) }
+        if let observers = itemObservers.removeValue(forKey: id) {
+            for observer in observers.values { observer.yield(.finished(report)); observer.finish() }
+        }
+    }
+    private func cancelledReport(_ id: UUID) {
+        publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown)))
+    }
     public func start() async throws {
+        guard control == nil else { throw DownloadIssue.busy }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         guard active == nil, !starting, !ending, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
         paused = false
         await advance()
     }
-    private func verify(_ request: DownloadRequest) async throws {
-        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+    private func verificationResult(_ request: DownloadRequest) async throws -> DownloadVerification {
         let result: DownloadVerification
-        do { result = try await source.verify(request) } catch { throw DownloadIssue.stateUnknown }
+        do { result = try await source.verify(request) }
+        catch is CancellationError { throw DownloadIssue.cancelled }
+        catch { throw DownloadIssue.stateUnknown }
+        guard !Task.isCancelled else { throw DownloadIssue.cancelled }
+        return result
+    }
+    private func acceptVerification(_ result: DownloadVerification) throws {
+        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         switch result {
         case .unchanged: return
         case .changed: selectionsInvalid = true; throw DownloadIssue.reselectRequired
         case .unknown: throw DownloadIssue.stateUnknown
         }
     }
-    private func advance() async {
+    private func verify(_ request: DownloadRequest) async throws {
+        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+        try acceptVerification(await verificationResult(request))
+    }
+    // Ownership is acquired before the first await and retained through dispatch.
+    // Cancellation invalidates the generation but does not let a competing control
+    // operation steal a suspended verifier's lease.
+    private func reserveControl(_ id: UUID, state expected: DownloadItemState, idle: Bool) throws -> ControlLease {
+        guard control == nil, !starting, !ending, !terminalStarted, !idle || active == nil else { throw DownloadIssue.busy }
+        guard let item = ledger.items.first(where: { $0.id == id }), item.state == expected else { throw DownloadIssue.stateUnknown }
+        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+        let lease = ControlLease(id: UUID(), epoch: controlEpoch, target: id, request: item.request, active: active, attempt: attempt)
+        control = lease
+        return lease
+    }
+    private func validateControl(_ lease: ControlLease, state expected: DownloadItemState, afterClosing: Bool = false) throws {
+        guard !Task.isCancelled else { throw DownloadIssue.cancelled }
+        guard control?.id == lease.id, controlEpoch == lease.epoch,
+              let item = ledger.items.first(where: { $0.id == lease.target }), item.state == expected, item.request == lease.request,
+              !starting, !ending, !terminalStarted,
+              active == (afterClosing ? nil : lease.active), attempt == (afterClosing ? nil : lease.attempt) else { throw DownloadIssue.stateUnknown }
+        guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+    }
+    private func releaseControl(_ lease: ControlLease) {
+        guard control?.id == lease.id else { return }
+        control = nil
+        if !paused, !selectionsInvalid, active == nil, !starting, !ending { Task { await self.advance() } }
+    }
+    private func advance(owning lease: UUID? = nil) async {
+        guard control?.id == lease else { return }
         guard !paused, !selectionsInvalid, active == nil, !ending,
               let item = ledger.items.first(where: { $0.state == .waiting }) else { return }
         let token = UUID()
@@ -134,7 +211,7 @@ public actor DownloadQueue: DownloadProviding {
                 try ledger.update(id, received: reception.received)
                 if reception.received > old {
                     emit(.bytesAccounted(id, reception.received))
-                    itemObservers[id]?.yield(.effectiveBytes(received: reception.received, target: reception.target))
+                    emitItem(id, .effectiveBytes(received: reception.received, target: reception.target))
                     await publishProgress()
                 }
                 guard owner == attempt, !ending, !terminalStarted else { return }
@@ -143,7 +220,7 @@ public actor DownloadQueue: DownloadProviding {
                 armTimer(owner)
             case .windowEnded(let binding):
                 guard binding == owner else { return }
-                state(id, .validating); itemObservers[id]?.yield(.validating)
+                state(id, .validating); emitItem(id, .validating)
                 let copy = try reception.finishWindow(at: now)
                 pendingCopy = copy
                 await close(owner, report: DownloadReport(download: .saved(copy), retention: RetentionResult(status: .unknown)))
@@ -207,9 +284,7 @@ public actor DownloadQueue: DownloadProviding {
         } else if ledger.items.first(where: { $0.id == id })?.state == .cancelled {
             report = DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown))
         } else { report = planned }
-        reports[id] = report
-        emit(.report(id, report))
-        if let observer = itemObservers.removeValue(forKey: id) { observer.yield(.finished(report)); observer.finish() }
+        publishReport(id, report)
         reception = nil; pendingCopy = nil; active = nil; attempt = nil; ending = false; cancellationRequested = false; terminalStarted = false
         let waiters = closeWaiters; closeWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
@@ -217,49 +292,77 @@ public actor DownloadQueue: DownloadProviding {
         if !paused, !selectionsInvalid { Task { await self.advance() } }
     }
     public func retry(_ id: UUID) async throws {
-        guard active == nil, !ending, let item = ledger.items.first(where: { $0.id == id }), item.state == .failed else { throw DownloadIssue.busy }
-        try await verify(item.request)
+        let lease = try reserveControl(id, state: .failed, idle: true)
+        defer { releaseControl(lease) }
+        let result = try await verificationResult(lease.request)
+        try validateControl(lease, state: .failed)
+        try acceptVerification(result)
         try ledger.retry(id); reports.removeValue(forKey: id)
         let waiting = ledger.items.filter { $0.state == .waiting }.map(\.id)
         try ledger.reorderWaiting([id] + waiting.filter { $0 != id })
-        paused = false; state(id, .waiting); await publishProgress(); await advance()
+        paused = false; state(id, .waiting)
+        await publishProgress()
+        try validateControl(lease, state: .waiting)
+        await advance(owning: lease.id)
     }
     public func skip(_ id: UUID) async throws {
-        guard active == nil, !ending, let item = ledger.items.first(where: { $0.id == id }), item.state == .failed else { throw DownloadIssue.busy }
-        try await verify(item.request)
+        let lease = try reserveControl(id, state: .failed, idle: true)
+        defer { releaseControl(lease) }
+        let result = try await verificationResult(lease.request)
+        try validateControl(lease, state: .failed)
+        try acceptVerification(result)
         try ledger.skip(id); emit(.state(id, .skipped)); paused = false
-        await publishProgress(); await advance()
+        if let previous = reports[id] { publishReport(id, previous) }
+        await publishProgress()
+        try validateControl(lease, state: .skipped)
+        await advance(owning: lease.id)
     }
-    public func reorderWaiting(_ ids: [UUID]) throws { try ledger.reorderWaiting(ids) }
-    public func cancelItem(_ id: UUID) async {
+    public func reorderWaiting(_ ids: [UUID]) throws {
+        guard control == nil else { throw DownloadIssue.busy }
+        try ledger.reorderWaiting(ids)
+    }
+    public func cancelItem(_ id: UUID) async { await cancelItem(id, owning: nil) }
+    private func cancelItem(_ id: UUID, owning lease: UUID?) async {
         guard let item = ledger.items.first(where: { $0.id == id }), item.state != .saved else { return }
         if active == id {
+            if lease == nil || control?.id != lease { controlEpoch = UUID() }
             paused = true
             if pendingCopy == nil { cancellationRequested = true; reception?.cancel(); try? ledger.cancel(id); emit(.state(id, .cancelled)) }
             if starting || ending || terminalStarted { await withCheckedContinuation { closeWaiters.append($0) }; return }
             if let token = attempt { await fail(token, issue: .cancelled) }
         } else {
             guard item.state == .waiting || item.state == .failed else { return }
-            try? ledger.cancel(id); emit(.state(id, .cancelled)); await publishProgress()
+            if lease == nil || control?.id != lease { controlEpoch = UUID() }
+            try? ledger.cancel(id); emit(.state(id, .cancelled)); cancelledReport(id); await publishProgress()
         }
     }
     public func cancel() async { await cancelRemaining() }
     public func cancelRemaining() async {
+        controlEpoch = UUID()
         paused = true
         for item in ledger.items where item.id != active && (item.state == .waiting || item.state == .failed) {
-            try? ledger.cancel(item.id); emit(.state(item.id, .cancelled))
+            try? ledger.cancel(item.id); emit(.state(item.id, .cancelled)); cancelledReport(item.id)
         }
         if let id = active { await cancelItem(id) }
         await publishProgress()
     }
     public func switchImmediately(to id: UUID, confirmed: Bool) async throws -> Bool {
-        guard confirmed else { return false } // caller must disclose cancellation/from-zero cost first
-        guard ledger.items.first(where: { $0.id == id })?.state == .waiting else { throw DownloadIssue.stateUnknown }
+        guard confirmed else { return false } // disclose cancellation/from-zero cost first
+        guard ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
+        let lease = try reserveControl(id, state: .waiting, idle: false)
+        defer { releaseControl(lease) }
+        let result = try await verificationResult(lease.request)
+        try validateControl(lease, state: .waiting)
+        try acceptVerification(result)
+        // A valid target and confirmed context precede every destructive interruption.
         paused = true
-        if let current = active { await cancelItem(current) }
+        if let current = active { await cancelItem(current, owning: lease.id) }
+        try validateControl(lease, state: .waiting, afterClosing: true)
         let waiting = ledger.items.filter { $0.state == .waiting }.map(\.id)
         try ledger.reorderWaiting([id] + waiting.filter { $0 != id })
-        try await start(); return true
+        paused = false
+        await advance(owning: lease.id)
+        return true
     }
     public func updateRetention(for id: UUID, result: RetentionResult) throws {
         guard let old = reports[id], case .saved = old.download else { throw DownloadIssue.stateUnknown }
@@ -267,7 +370,7 @@ public actor DownloadQueue: DownloadProviding {
         for observation in result.observations where !observations.contains(observation) { observations.append(observation) }
         let updated = DownloadReport(download: old.download, retention: RetentionResult(status: result.status, observations: observations))
         reports[id] = updated; emit(.report(id, updated))
-        if result.status != .present { paused = true }
+        if result.status != .present { controlEpoch = UUID(); paused = true }
     }
     private func publishProgress() async {
         progressDirty = true
@@ -289,6 +392,10 @@ public actor DownloadQueue: DownloadProviding {
         await cancelRemaining()
         reader?.cancel(); timer?.cancel(); flush?.cancel(); flush = nil
         for observer in observers.values { observer.finish() }; observers.removeAll()
-        for observer in itemObservers.values { observer.finish() }; itemObservers.removeAll()
+        for (id, observers) in itemObservers {
+            if let report = reports[id] { for observer in observers.values { observer.yield(.finished(report)); observer.finish() } }
+            else { for observer in observers.values { observer.finish(throwing: DownloadIssue.stateUnknown) } }
+        }
+        itemObservers.removeAll()
     }
 }

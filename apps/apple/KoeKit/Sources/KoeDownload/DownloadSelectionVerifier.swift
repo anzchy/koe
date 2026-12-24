@@ -26,6 +26,11 @@ public struct DownloadSelectionVerifier: Sendable {
             guard fresh.session == request.session, fresh.independentCount == baseline.independentCount, records == originals else { return .changed }
             try await sessions.verify(request.session)
             return .unchanged
+        } catch let failure as ListingFailure {
+            switch failure {
+            case .sessionChanged, .selectionChanged, .unverifiedIdentity, .ambiguousCandidate, .countChanged: return .changed
+            default: return .unknown // busy/incomplete/cancelled/stale/timeout is not proof of unchanged selection
+            }
         } catch let failure as SessionFailure {
             switch failure {
             case .identityChanged, .staleSession, .listChanged: return .changed
