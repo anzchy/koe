@@ -99,10 +99,14 @@ public actor SessionCoordinator: SessionProviding {
                 try check(operation)
                 publish(.scanning(attempt: attempt))
                 let tag = UUID(), adapter = adapter, duration = timing.scan
-                let result: (generation: UUID, cards: [AdvertisedCard])
+                let window = SessionScanWindow(generation: tag)
+                defer { window.seal() }
+                let result: [AdvertisedCard]
                 do {
-                    result = try await SessionDeadline.run(clock: clock, timeout: duration, issue: .scanTimeout, token: operation.token) {
-                        try await adapter.scan(window: duration, generation: tag)
+                    result = try await SessionDeadline.run(clock: clock, timeout: duration, issue: .scanTimeout,
+                        token: operation.token, expiration: { try window.finish() }) {
+                        try await adapter.scan(window: duration, generation: tag, report: { window.receive($0) })
+                        return try window.finish()
                     }
                 } catch ConnectionIssue.scanTimeout {
                     try check(operation)
@@ -110,8 +114,7 @@ public actor SessionCoordinator: SessionProviding {
                     throw ConnectionIssue.scanTimeout
                 }
                 try check(operation)
-                guard result.generation == tag else { throw ConnectionIssue.staleReply }
-                let filtered = result.cards.filter { ($0.name ?? "").hasPrefix("Get-") || $0.companyID == 0x544a }
+                let filtered = result.filter { ($0.name ?? "").hasPrefix("Get-") || $0.companyID == 0x544a }
                 var unique: [UUID: AdvertisedCard] = [:]
                 for candidate in filtered {
                     if let old = unique[candidate.id], old != candidate { throw ConnectionIssue.identityConflict }

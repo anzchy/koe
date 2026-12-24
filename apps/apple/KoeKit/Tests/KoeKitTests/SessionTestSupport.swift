@@ -17,8 +17,9 @@ actor SessionManualClock: SessionTimeSource {
         } onCancel: { Task { await self.cancel(id) } }
     }
     private func cancel(_ id: UUID) { waiters.removeValue(forKey: id)?.1.resume(throwing: CancellationError()) }
-    func advance(_ delta: Duration) {
+    func advance(_ delta: Duration, beforeWaking: @Sendable () -> Void = {}) {
         value += delta
+        beforeWaking()
         let ready = waiters.filter { $0.value.0 <= value }.map(\.key)
         for id in ready { waiters.removeValue(forKey: id)?.1.resume() }
     }
@@ -136,13 +137,18 @@ actor SessionSyntheticAdapter: ConnectionAdapter {
     }
     func authorize(_ state: RadioAvailability) { radio = state; let c = permission; permission = nil; c?.resume(returning: state) }
     func permissionPending() -> Bool { permission != nil }
-    func scan(window: Duration, generation: UUID) async throws -> (generation: UUID, cards: [AdvertisedCard]) {
+    func scan(window: Duration, generation: UUID, report: @escaping @Sendable (ConnectionScanEvent) -> Void) async throws {
         scanDurations.append(window); scannedGenerations.append(generation)
         let plan = scans.isEmpty ? .cards([SessionEvidenceTests.card()]) : scans.removeFirst()
         switch plan {
-        case .cards(let cards): return (generation,cards)
+        case .cards(let cards):
+            report(.started(generation: generation))
+            for card in cards { report(.discovered(generation: generation, card: card)) }
         case .failure(let issue): throw issue
-        case .held: return try await withCheckedThrowingContinuation { heldScans[generation] = $0 }
+        case .held:
+            let reply = try await withCheckedThrowingContinuation { heldScans[generation] = $0 }
+            report(.started(generation: reply.generation))
+            for card in reply.cards { report(.discovered(generation: reply.generation, card: card)) }
         }
     }
     func finishScan(_ generation: UUID, cards: [AdvertisedCard]) { heldScans.removeValue(forKey: generation)?.resume(returning: (generation,cards)) }

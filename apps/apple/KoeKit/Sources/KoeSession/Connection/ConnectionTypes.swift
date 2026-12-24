@@ -19,6 +19,11 @@ public enum ConnectionStatus: Equatable, Sendable {
 public enum RadioAvailability: Sendable { case available, authorizationPending, denied, poweredOff }
 public enum ConnectionAdapterKind: Sendable { case device, synthetic }
 
+public enum ConnectionScanEvent: Sendable {
+    case started(generation: UUID)
+    case discovered(generation: UUID, card: AdvertisedCard)
+}
+
 public struct AdvertisedCard: Equatable, Sendable {
     // This opaque discovery token is not a verified serial or long-term identity.
     public let id: UUID
@@ -72,8 +77,14 @@ public protocol ConnectionAdapter: Sendable {
     var kind: ConnectionAdapterKind { get }
     func availability() async -> RadioAvailability
     func waitForAuthorization() async throws -> RadioAvailability
-    // Complete the requested discovery window; manager imposes its own deadline.
-    func scan(window: Duration, generation: UUID) async throws -> (generation: UUID, cards: [AdvertisedCard])
+    // The coordinator owns the ONLY window deadline. Report started after the
+    // radio scan is active, then discoveries immediately, before buffering or
+    // scheduling asynchronous work. Cancellation must stop this generation's
+    // scan. Do not run a second window timer or delay discoveries until return.
+    // An early normal return explicitly completes this window; a scan that
+    // never starts is a timeout, not evidence that no devices were present.
+    func scan(window: Duration, generation: UUID,
+              report: @escaping @Sendable (ConnectionScanEvent) -> Void) async throws
     // Link acquisition only: do not perform application-protocol writes here.
     // On failure/cancellation the adapter owns attempt cleanup; a late returned
     // link is also closed by the coordinator's deadline/discard path.
