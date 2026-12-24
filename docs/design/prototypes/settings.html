@@ -1,70 +1,169 @@
-<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>koe · 设置（⌘,）</title>
-<link rel=stylesheet href=proto.css>
+<!doctype html>
+<html data-mode="light" data-font-size="md" lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>koe · 设置（⌘,）</title>
+  <link rel="stylesheet" href="proto.css">
+</head>
 <body>
-<div class=proto-head>
-  <h1>koe · 设置</h1>
-  <div class=meta>原型。系统「设置」窗口（⌘,）。auth_key 与转录密钥由用户填写、只存钥匙串。按 <b>d</b> 切深/浅色。</div>
-</div>
+  <header class="proto-head settings-head">
+    <div class="proto-head-top">
+      <h1>koe · 设置（⌘,）</h1>
+      <a class="back-link" href="index.html">返回索引</a>
+    </div>
+    <p class="meta">单窗口可交互 macOS 系统设置（§8.1）。完整覆盖「通用 / 转录 / 录音卡 / 关于」四页，统一使用「密钥」用词（§9），不含 v2 云端账号入口。</p>
+  </header>
 
-<div class="mac sm" style="width:620px">
-  <div class=titlebar>
-    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
-    <div class=tb-title>设置</div><div class=tb-sp></div>
+  <div class="stage">
+    <div class="mac mac-settings" role="dialog" aria-label="koe 设置窗口">
+      <div class="set-bar">
+        <div class="set-top">
+          <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+          <span class="tb-title">设置</span>
+        </div>
+        <div class="set-tabs" role="tablist" aria-label="设置分类">
+          <button type="button" class="set-tab" role="tab" data-tab="general" aria-selected="false">
+            <svg class="ico ico-lg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+            <span>通用</span>
+          </button>
+          <button type="button" class="set-tab on" role="tab" data-tab="transcribe" aria-selected="true">
+            <svg class="ico ico-lg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h7M3 11.5h5"/></svg>
+            <span>转录</span>
+          </button>
+          <button type="button" class="set-tab" role="tab" data-tab="card" aria-selected="false">
+            <svg class="ico ico-lg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
+            <span>录音卡</span>
+          </button>
+          <button type="button" class="set-tab" role="tab" data-tab="about" aria-selected="false">
+            <svg class="ico ico-lg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5M8 5.2h.01"/></svg>
+            <span>关于</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="set-body">
+        <!-- 通用 -->
+        <section class="set-pane" data-pane="general" role="tabpanel" aria-label="通用设置">
+          <div class="set-group-title">阅读与外观</div>
+          <div class="set-grp">
+            <div class="set-row">
+              <div class="set-lbl">转录正文字号<small>调整详情页阅读字号（小 13 / 中 15 / 大 18）</small></div>
+              <div class="seg-ctl" role="group" aria-label="转录正文字号">
+                <button type="button" data-set-font="sm" aria-pressed="false">小</button>
+                <button type="button" data-set-font="md" class="on" aria-pressed="true">中</button>
+                <button type="button" data-set-font="lg" aria-pressed="false">大</button>
+              </div>
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">本机存储位置<small>~/Library/Application Support/koe/Recordings</small></div>
+              <button type="button" class="btn btn-sm" data-toast="已在访达中打开存储目录">在访达中打开</button>
+            </div>
+          </div>
+
+          <div class="set-group-title">常用快捷键</div>
+          <div class="set-grp">
+            <div class="set-row"><div class="set-lbl">播放 / 暂停</div><span class="kbd">空格</span></div>
+            <div class="set-row"><div class="set-lbl">搜索录音</div><span class="kbd">⌘F</span></div>
+            <div class="set-row"><div class="set-lbl">刷新录音卡</div><span class="kbd">⌘R</span></div>
+            <div class="set-row"><div class="set-lbl">导出转录</div><span class="kbd">⌘E</span></div>
+            <div class="set-row"><div class="set-lbl">删除本机副本</div><span class="kbd">⌘⌫</span></div>
+          </div>
+        </section>
+
+        <!-- 转录 -->
+        <section class="set-pane on" data-pane="transcribe" role="tabpanel" aria-label="转录设置">
+          <div class="set-group-title">默认引擎</div>
+          <div class="set-grp">
+            <div class="set-row">
+              <label class="set-lbl" for="engine-sel">默认转录方式<small>本机 Apple 转写不会把录音上传到任何服务器</small></label>
+              <select id="engine-sel" class="input" data-role="engine-select">
+                <option value="apple" selected>本机 · Apple 转写</option>
+                <option value="gemini">云端 · Gemini</option>
+                <option value="openai">云端 · OpenAI 兼容</option>
+              </select>
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">自动转录<small>从录音卡下载完成后自动开始转录</small></div>
+              <button type="button" class="switch" role="switch" aria-checked="true" aria-label="自动转录"></button>
+            </div>
+          </div>
+
+          <div class="banner info" data-role="cloud-notice" hidden>
+            <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 12h7.2a2.8 2.8 0 0 0 .3-5.58A4 4 0 0 0 4.3 5.7 2.7 2.7 0 0 0 4.5 12Z"/></svg>
+            <span class="banner-text">录音将上传到 generativelanguage.googleapis.com 进行转录，首次执行前仍会再次确认。</span>
+          </div>
+
+          <div class="set-group-title">云端引擎配置（按需填写）</div>
+          <div class="set-grp">
+            <div class="set-row">
+              <label class="set-lbl" for="gemini-key">Gemini 密钥<small>仅存本机钥匙串，不写入日志</small></label>
+              <input id="gemini-key" type="password" class="input mono" value="••••••••••••" placeholder="粘贴密钥">
+            </div>
+            <div class="set-row">
+              <label class="set-lbl" for="base-url">接口地址<small>留空使用官方地址</small></label>
+              <input id="base-url" type="url" class="input" value="https://generativelanguage.googleapis.com">
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">仅 Wi-Fi 下自动云端转录</div>
+              <button type="button" class="switch" role="switch" aria-checked="true" aria-label="仅 Wi-Fi 下自动云端转录"></button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 录音卡 -->
+        <section class="set-pane" data-pane="card" role="tabpanel" aria-label="录音卡设置">
+          <div class="set-group-title">已配对录音卡</div>
+          <div class="set-grp">
+            <div class="set-row">
+              <label class="set-lbl" for="card-key">Get-3A7F2C 密钥<small>一机一码，仅存本机钥匙串</small></label>
+              <input id="card-key" type="password" class="input mono" value="••••••••••••••••" placeholder="填入 32 位密钥">
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">密钥状态</div>
+              <span class="set-val is-ok">
+                <svg class="ico ico-sm" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm2.85 4.65a.65.65 0 0 1 .05.92l-3.4 3.7a.65.65 0 0 1-.95.02L5.1 9.35a.65.65 0 1 1 .92-.92l.97.97 2.94-3.2a.65.65 0 0 1 .92-.05Z"/></svg>
+                <span>与这张卡匹配</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="set-group-title">下载策略</div>
+          <div class="set-grp">
+            <div class="set-row">
+              <div class="set-lbl">固件未验证时仍尝试下载<small>遇到未验证的新固件版本时不直接阻止</small></div>
+              <button type="button" class="switch" role="switch" aria-checked="false" aria-label="固件未验证时仍尝试下载"></button>
+            </div>
+          </div>
+
+          <div class="banner warn">
+            <svg class="ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.14 2.5a1 1 0 0 1 1.72 0l5.4 9.25A1 1 0 0 1 13.4 13.25H2.6a1 1 0 0 1-.86-1.5l5.4-9.25ZM8 5.75a.7.7 0 0 0-.7.7v2.6a.7.7 0 1 0 1.4 0v-2.6a.7.7 0 0 0-.7-.7Zm0 5.65a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>
+            <span class="banner-text">建议把这张卡的密钥与设备编号另存进密码管理器，重装系统后需要重新填写。</span>
+          </div>
+        </section>
+
+        <!-- 关于 -->
+        <section class="set-pane" data-pane="about" role="tabpanel" aria-label="关于 koe">
+          <div class="set-grp">
+            <div class="set-row">
+              <div class="set-lbl">koe<small>把录音卡里的录音取到本机，清楚地看到文字去向</small></div>
+              <span class="set-val tnum">1.0.0</span>
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">应用标识</div>
+              <span class="set-val mono">com.anzchy.koe</span>
+            </div>
+            <div class="set-row">
+              <div class="set-lbl">数据处理原则</div>
+              <span class="set-val">本机优先</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
-  <div class=set>
-    <div class=tabs>
-      <div class=tab><i>⚙</i>通用</div>
-      <div class="tab on"><i>✎</i>转录</div>
-      <div class=tab><i>📡</i>录音卡</div>
-      <div class=tab><i>ⓘ</i>关于</div>
-    </div>
 
-    <!-- 转录 -->
-    <div class=grp>
-      <div class=r><div class=lbl>默认转录方式<small>本机 Apple 转写，录音不离开这台 Mac</small></div>
-        <select class=input><option>本机 · Apple 转写</option><option>云端 · Gemini</option><option>云端 · OpenAI 兼容</option></select></div>
-      <div class=r><div class=lbl>自动转录<small>下载完成后自动转录</small></div><div class="toggle on"><b></b></div></div>
-    </div>
-    <div class=grp>
-      <div class=r><div class=lbl>Gemini API Key<small>仅用于你选云端转录时；存入钥匙串，不写入日志</small></div><input class="input mono" value="••••••••••••" placeholder="粘贴 API Key"></div>
-      <div class=r><div class=lbl>Base URL<small>留空用官方端点</small></div><input class=input value="https://generativelanguage.googleapis.com"></div>
-      <div class=r><div class=lbl>仅 Wi-Fi 下自动云端转录</div><div class="toggle on"><b></b></div></div>
-    </div>
-    <div class=grp>
-      <div class=r><div class=lbl>云端历史账号<small>登录得到账号、下载云端历史录音 — 第二版</small></div><button class=btn disabled style="opacity:.5">第二版</button></div>
-    </div>
-    <div style="font:11px var(--ff);color:var(--t2);text-align:center;margin-top:-4px">启用云端转录时会先说明数据将上传到哪个域名，自动转录默认关闭以外的改动都需你确认。</div>
-  </div>
-</div>
-
-<!-- 录音卡 tab 的内容另示 -->
-<div class=cap>设置 · 转录 tab。切到「录音卡」tab 则是下方：</div>
-
-<div class="mac sm" style="width:620px">
-  <div class=titlebar>
-    <div class=lights><i class=r></i><i class=y></i><i class=g></i></div>
-    <div class=tb-title>设置</div><div class=tb-sp></div>
-  </div>
-  <div class=set>
-    <div class=tabs>
-      <div class=tab><i>⚙</i>通用</div>
-      <div class=tab><i>✎</i>转录</div>
-      <div class="tab on"><i>📡</i>录音卡</div>
-      <div class=tab><i>ⓘ</i>关于</div>
-    </div>
-    <div class=grp>
-      <div class=r><div class=lbl>Get-3A7F2C<small>这张卡的密钥；一机一码，存钥匙串</small></div><input class="input mono" value="••••••••••••••••" placeholder="填入 auth_key（32 位）"></div>
-      <div class=r><div class=lbl>密钥状态</div><div class=lbl style="flex:none;color:var(--ok-t)">✓ 与这张卡匹配</div></div>
-    </div>
-    <div class=grp>
-      <div class=r><div class=lbl>固件未验证时仍尝试下载<small>未在验证列表中的固件版本</small></div><div class=toggle><b></b></div></div>
-    </div>
-    <div class="banner warn" style="margin:0">⚠ 建议把 auth_key 与卡号 SN 另存进密码管理器。重装或签名过期后需要它，丢失只能重新抓取。</div>
-  </div>
-</div>
-
-<div class=cap>设置 · 录音卡 tab。auth_key 用户填写，不写死在代码里（plan §2.4 / §8）。</div>
-<script src=proto.js></script>
-</body></html>
+  <p class="cap">设置（⌘,）— 顶部 4 个标签页均可点击切换；切换「默认转录方式」至云端时会即时展示上传域名提示（§1.5）。</p>
+  <script src="proto.js"></script>
+</body>
+</html>

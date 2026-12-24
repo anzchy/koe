@@ -1,86 +1,651 @@
-<!doctype html><html data-mode=light lang=zh><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>koe · Journey A 首次使用</title>
-<link rel=stylesheet href=proto.css>
-<style>.mac{height:560px}.col-side{width:200px}.col-list{width:300px}</style>
+<!doctype html>
+<html data-mode="light" data-font-size="md" lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>koe · Journey A 首次使用</title>
+  <link rel="stylesheet" href="proto.css">
+</head>
 <body>
-<div class=proto-head>
-  <h1>koe · Journey A — 首次使用</h1>
-  <div class=meta>连卡 → 下载 → 转录 → 阅读。<b>← →</b> 翻步，<b>d</b> 切深/浅色。</div>
-</div>
-<div class=journey>
-  <div class=jbar><div class=jstep-cap></div></div>
+  <header class="proto-head">
+    <div class="proto-head-top">
+      <h1>koe · Journey A — 首次使用</h1>
+      <a class="back-link" href="index.html">返回索引</a>
+    </div>
+    <p class="meta">连卡 → 下载 → 转录 → 阅读，5 步端到端走查。按 <b>←</b> / <b>→</b> 方向键或点击步骤栏切换，<b>d</b> 切深浅色。</p>
+  </header>
 
-  <!-- 1 空库未连卡 -->
-  <div class=jstage data-cap="1/5 首次打开：空录音库、未连接卡。详情给出三步引导。">
-    <div class=jgrid><div class="mac">
-      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
-      <div class=split>
-        <div class=col-side><div class=side-h>录音库</div><div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>0</span></div>
-          <div class=side-h style="margin-top:12px">录音卡</div><div class=side-item style="color:var(--t2)"><span class=sym>📡</span>未连接</div></div>
-        <div class=col-detail><div class=empty><div class=ic>📡</div><h3>先连接你的录音卡</h3>
-          <p>打开录音卡，等白灯闪烁。请先关闭「得到」App。</p><button class="btn pri press">连接录音卡</button></div></div>
-      </div></div></div>
-  </div>
+  <div class="journey">
+    <div class="jbar"></div>
 
-  <!-- 2 已连接，发现待下载 -->
-  <div class=jstage data-cap="2/5 扫到卡并连接成功：电量、空间、待下载 3 条，可「全部下载」。">
-    <div class=jgrid><div class="mac">
-      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
-      <div class=split>
-        <div class=col-side><div class=side-h>录音卡</div><div class="side-item on"><span class=sym>📡</span>Get-3A7F2C</div>
-          <div class=side-card><div class=device><span class="dot ok"></span><div style=flex:1><div style="font:500 12px var(--ff)">已连接</div><div style="font:11px var(--ff);color:var(--t2)">电量 <span style="font-family:var(--mono)">90%</span></div></div></div></div></div>
-        <div class=col-detail><div class=detail-h><div class=top><h2>Get-3A7F2C</h2></div><div class=source><span class="dot ok" style="margin-right:4px"></span>已连接 · 待下载 <span class=num>3</span> 条</div></div>
-          <div class=detail-scroll><div class=panel style="margin-top:0">
-            <div class=card><div class=kv><span>剩余空间</span><span class=v><span class=num>1.2 / 4 GB</span></span></div><div class=kv style=border:0><span>待下载</span><span class=v><span class=num>3</span> 条 · 共 <span class=num>62 MB</span></span></div></div>
-            <div style="text-align:center"><button class="btn pri press">全部下载</button></div>
-          </div></div></div>
-      </div></div></div>
-  </div>
+    <!-- 第 1 步：空库未连卡 -->
+    <div class="jstage" data-cap="首次打开：空录音库、未连接录音卡，右侧提供三步引导与单一主按钮「连接录音卡」（§7.5 / §9）。">
+      <div class="stage">
+        <div class="mac" role="application" aria-label="Journey A 第 1 步：空库未连卡">
+          <div class="split">
+            <aside class="col-side" aria-label="导航侧栏">
+              <div class="col-bar">
+                <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+                <span class="tb-brand">koe</span>
+                <span class="tb-sp"></span>
+                <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+                </a>
+              </div>
+              <nav class="side-nav" aria-label="录音库与录音卡">
+                <div class="side-h">录音库</div>
+                <button type="button" class="side-item on" aria-current="page">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span>全部录音</span>
+                  <span class="n tnum">0</span>
+                </button>
+                <button type="button" class="side-item" disabled>
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                  <span>未转录</span>
+                  <span class="n tnum">0</span>
+                </button>
+                <div class="side-h">录音卡</div>
+                <button type="button" class="side-item muted" data-toast="开始扫描附近的录音卡">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <span>未连接</span>
+                </button>
+              </nav>
+              <div class="side-foot">
+                <div class="device-card">
+                  <span class="dot off" aria-hidden="true"></span>
+                  <div class="device-meta">
+                    <div class="device-status is-muted">未连接录音卡</div>
+                  </div>
+                </div>
+              </div>
+            </aside>
 
-  <!-- 3 下载中 -->
-  <div class=jstage data-cap="3/5 下载到本机：真实进度、文件名、剩余时间；严格校验，中断不产生残缺文件。">
-    <div class=jgrid><div class="mac">
-      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
-      <div class=split>
-        <div class=col-side><div class=side-card style="margin-top:0"><div class=device><span class="dot run"></span><div style=flex:1><div style="font:500 12px var(--ff)">下载中</div><div style="font:11px var(--ff);color:var(--t2)"><span style="font-family:var(--mono)">1 / 3</span></div></div></div></div></div>
-        <div class=col-detail><div class=detail-h><div class=top><h2>正在下载</h2></div></div>
-          <div class=detail-scroll><div class=panel style="margin-top:0"><div class=card>
-            <div style="font:12.5px var(--ff)">客户访谈.ogg</div><div class=prog><i style="width:62%"></i></div>
-            <div style="display:flex;justify-content:space-between;font:11px var(--ff);color:var(--t2)"><span><span class=num>38.4 / 62.0 MB</span></span><span>剩余约 <span class=num>0:24</span></span></div>
-          </div></div></div></div>
-      </div></div></div>
-  </div>
+            <section class="col-list" aria-label="录音列表">
+              <div class="col-bar">
+                <button type="button" class="btn" disabled title="连接录音卡后可下载">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg>
+                  <span>下载</span>
+                </button>
+                <label class="search-box">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+                  <input type="search" placeholder="搜索录音" aria-label="搜索录音" disabled>
+                </label>
+              </div>
+              <div class="empty">
+                <svg class="ico-empty" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg>
+                <h3>还没有录音</h3>
+                <p>连接录音卡，把录音下载到本机。</p>
+              </div>
+            </section>
 
-  <!-- 4 自动转录中 -->
-  <div class=jstage data-cap="4/5 下载完成自动转录：本机 Apple，不出设备；显示真实进度。">
-    <div class=jgrid><div class="mac">
-      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
-      <div class=split>
-        <div class=col-side><div class=side-h>录音库</div><div class="side-item on"><span class=sym>≋</span>全部录音<span class=n>3</span></div><div class=side-item><span class=sym>◌</span>未转录<span class=n>2</span></div></div>
-        <div class=col-detail><div class=detail-h><div class=top><h2>客户访谈</h2></div><div class=source>🛡 本机 · Apple 转写 · 转录中</div></div>
-          <div class=detail-scroll><div class=empty style="padding:30px"><div class=ic><span class=ring style="width:28px;height:28px;border-width:3px"></span></div>
-            <h3 style="margin-top:18px">正在转录 · <span class=num>45%</span></h3><div style="width:260px"><div class=prog><i style="width:45%"></i></div></div></div></div></div>
-      </div></div></div>
-  </div>
-
-  <!-- 5 阅读转录 -->
-  <div class=jstage data-cap="5/5 转录完成：点时间戳跳播，当前段高亮，顶部标明来源「本机 · Apple 转写」。">
-    <div class=jgrid><div class="mac">
-      <div class=titlebar><div class=lights><i class=r></i><i class=y></i><i class=g></i></div><div class=tb-title>koe</div></div>
-      <div class=split>
-        <div class=col-list><div class=list-tb><button class="btn pri press">↓ 下载</button><div class=search><span>🔍</span>搜索录音</div></div>
-          <div class=list-scroll><div class=group-head>今天</div>
-            <div class="row on"><div class=badge>≋</div><div class=tt><b>客户访谈</b><div class=m><span class=num>10:30</span> · <span class=num>1:02:33</span></div></div><div class="st ok">✓</div></div></div></div>
-        <div class=col-detail><div class=detail-h><div class=top><h2>客户访谈</h2></div><div class=source>🛡 本机 · Apple 转写</div></div>
-          <div class=detail-scroll><div class=transcript>
-            <div class=seg><div class=ts>00:00</div><p>今天主要想了解你们整理会议记录的流程。</p></div>
-            <div class="seg playing"><div class=ts>00:40</div><p>如果录音能自动转成文字、还能点时间跳回去听，会有帮助吗？</p></div></div></div>
-          <div class=playbar><button class=pbtn>↺</button><button class="pbtn play">⏸</button><button class=pbtn>↻</button>
-            <div class=scrub><i style="width:11%"></i><b style="left:11%"></b></div><div class=time><span>00:40</span> / <span>1:02:33</span></div><div class=rate>1.0×</div></div>
+            <main class="col-detail" aria-label="首次使用引导">
+              <div class="col-bar">
+                <span class="tb-title">开始使用</span>
+              </div>
+              <div class="empty">
+                <svg class="ico-empty" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
+                <h3>还没有录音</h3>
+                <p>连接录音卡，把录音下载到本机。</p>
+                <div class="step-list">
+                  <div class="kv"><span class="kv-k"><span class="step-num tnum">1</span>连接录音卡</span><span class="kv-v">等卡上白灯闪烁</span></div>
+                  <div class="kv"><span class="kv-k"><span class="step-num tnum">2</span>下载到本机</span><span class="kv-v">完整校验，不留残缺</span></div>
+                  <div class="kv"><span class="kv-k"><span class="step-num tnum">3</span>本机转录</span><span class="kv-v">默认 Apple 转写</span></div>
+                </div>
+                <button type="button" class="btn pri" data-toast="正在扫描附近的录音卡">连接录音卡</button>
+                <p class="empty-note">请先关闭「得到」App，避免占用录音卡连接。</p>
+              </div>
+            </main>
+          </div>
         </div>
-      </div></div></div>
+      </div>
+    </div>
+
+    <!-- 第 2 步：已连接录音卡，发现待下载 -->
+    <div class="jstage" data-cap="连接录音卡成功：识别到 Get-3A7F2C，中栏列出 3 条待下载录音，右栏展示电量、剩余空间与「全部下载」（§7.4）。">
+      <div class="stage">
+        <div class="mac" role="application" aria-label="Journey A 第 2 步：已连接录音卡">
+          <div class="split">
+            <aside class="col-side" aria-label="导航侧栏">
+              <div class="col-bar">
+                <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+                <span class="tb-brand">koe</span>
+                <span class="tb-sp"></span>
+                <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+                </a>
+              </div>
+              <nav class="side-nav" aria-label="录音库与录音卡">
+                <div class="side-h">录音库</div>
+                <button type="button" class="side-item">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span>全部录音</span>
+                  <span class="n tnum">0</span>
+                </button>
+                <button type="button" class="side-item" disabled>
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                  <span>未转录</span>
+                  <span class="n tnum">0</span>
+                </button>
+                <div class="side-h">录音卡</div>
+                <button type="button" class="side-item on" aria-current="page">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <span>Get-3A7F2C</span>
+                  <span class="n tnum">3</span>
+                </button>
+              </nav>
+              <div class="side-foot">
+                <div class="device-card" role="status">
+                  <span class="dot ok" aria-hidden="true"></span>
+                  <div class="device-meta">
+                    <div class="device-status">已连接</div>
+                    <div class="device-sub">电量 <span class="tnum">90%</span> · 待下载 <span class="tnum">3</span> 条</div>
+                  </div>
+                </div>
+              </div>
+            </aside>
+
+            <section class="col-list" aria-label="录音卡待下载列表">
+              <div class="col-bar">
+                <span class="tb-title">卡上录音</span>
+                <span class="tb-sp"></span>
+                <button type="button" class="toolico" aria-label="刷新录音卡（⌘R）" title="刷新录音卡（⌘R）" data-toast="已刷新录音卡列表">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5"/><path d="M13 2.5v3h-3"/></svg>
+                </button>
+                <button type="button" class="btn pri btn-sm" data-toast="开始下载 3 条录音">全部下载</button>
+              </div>
+              <div class="list-scroll" role="listbox" aria-label="待下载录音">
+                <div class="group-head">待下载（<span class="tnum">3</span>）</div>
+                <button type="button" class="row on" role="option" aria-selected="true"
+                  aria-label="客户访谈，今天 10:30，时长 1 小时 2 分 33 秒，62.0 MB，待下载">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">客户访谈</span>
+                    <span class="row-meta"><span class="tnum">10:30</span> · <span class="tnum">1:02:33</span> · <span class="tnum">62.0 MB</span></span>
+                  </span>
+                  <span class="st none" title="待下载" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg></span>
+                </button>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="需求评审，昨天，时长 41 分 8 秒，54.0 MB，待下载">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">需求评审</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">41:08</span> · <span class="tnum">54.0 MB</span></span>
+                  </span>
+                  <span class="st none" title="待下载" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg></span>
+                </button>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="电话沟通，昨天，时长 6 分 12 秒，8.0 MB，待下载">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">电话沟通</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">06:12</span> · <span class="tnum">8.0 MB</span></span>
+                  </span>
+                  <span class="st none" title="待下载" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <main class="col-detail" aria-label="录音卡详情">
+              <div class="col-bar">
+                <span class="tb-title">Get-3A7F2C</span>
+                <span class="tb-sp"></span>
+                <a class="btn btn-sm" href="settings.html">管理密钥</a>
+              </div>
+              <div class="detail-head">
+                <div class="detail-id">
+                  <span class="badge badge-detail" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <div class="detail-id-text">
+                    <h2>Get-3A7F2C</h2>
+                    <div class="detail-sub">
+                      <span class="dot ok" aria-hidden="true"></span>
+                      <span>已连接</span> · <span>电量 <span class="tnum">90%</span></span> · <span>待下载 <span class="tnum">3</span> 条</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="detail-scroll">
+                <div class="panel">
+                  <section class="card" aria-label="设备信息">
+                    <div class="card-head">
+                      <h3 class="card-title">设备信息</h3>
+                    </div>
+                    <div class="kv">
+                      <span class="kv-k">连接状态</span>
+                      <span class="kv-v is-ok"><span class="dot ok" aria-hidden="true"></span>已连接</span>
+                    </div>
+                    <div class="kv">
+                      <span class="kv-k">电量</span>
+                      <span class="kv-v tnum">90%</span>
+                    </div>
+                    <div class="kv">
+                      <span class="kv-k">剩余空间</span>
+                      <span class="kv-v tnum">1.2 GB / 4.0 GB</span>
+                    </div>
+                    <div class="kv">
+                      <span class="kv-k">固件版本</span>
+                      <span class="kv-v"><span class="tnum">0.2.5</span> · 已验证</span>
+                    </div>
+                    <div class="kv">
+                      <span class="kv-k">待下载</span>
+                      <span class="kv-v"><span class="tnum">3</span> 条（共 <span class="tnum">124.0 MB</span>）</span>
+                    </div>
+                  </section>
+                  <p class="panel-foot">点击中栏「全部下载」，把这 3 条录音保存到本机。</p>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第 3 步：下载到本机 -->
+    <div class="jstage" data-cap="下载到本机：中栏显示进度环与真实百分比，右栏展示当前录音、已传/总大小与预计剩余时间；严格校验，中断不留残缺录音（§5.4 / §7.4）。">
+      <div class="stage">
+        <div class="mac" role="application" aria-label="Journey A 第 3 步：下载到本机">
+          <div class="split">
+            <aside class="col-side" aria-label="导航侧栏">
+              <div class="col-bar">
+                <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+                <span class="tb-brand">koe</span>
+                <span class="tb-sp"></span>
+                <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+                </a>
+              </div>
+              <nav class="side-nav" aria-label="录音库与录音卡">
+                <div class="side-h">录音库</div>
+                <button type="button" class="side-item">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span>全部录音</span>
+                  <span class="n tnum">0</span>
+                </button>
+                <div class="side-h">录音卡</div>
+                <button type="button" class="side-item on" aria-current="page">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <span>Get-3A7F2C</span>
+                  <span class="n tnum">3</span>
+                </button>
+              </nav>
+              <div class="side-foot">
+                <div class="device-card" role="status">
+                  <span class="dot run" aria-hidden="true"></span>
+                  <div class="device-meta">
+                    <div class="device-status">下载中</div>
+                    <div class="device-sub"><span class="tnum">1 / 3</span> · 客户访谈</div>
+                  </div>
+                </div>
+              </div>
+            </aside>
+
+            <section class="col-list" aria-label="下载队列">
+              <div class="col-bar">
+                <span class="tb-title">卡上录音</span>
+                <span class="tb-sp"></span>
+                <button type="button" class="btn btn-sm" data-toast="已暂停下载">暂停</button>
+              </div>
+              <div class="list-scroll" role="listbox" aria-label="正在下载与等待队列">
+                <div class="group-head">正在下载（<span class="tnum">1</span>）</div>
+                <button type="button" class="row on" role="option" aria-selected="true"
+                  aria-label="客户访谈，下载中 62%，预计剩余 24 秒">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">客户访谈</span>
+                    <span class="row-meta is-run"><span>下载中 · <span class="tnum">62%</span></span> · <span>剩余 <span class="tnum">0:24</span></span></span>
+                    <progress class="prog row-prog" value="62" max="100" aria-label="下载进度 62%"></progress>
+                  </span>
+                  <span class="st run" title="下载中" aria-hidden="true"><span class="ring"></span></span>
+                </button>
+
+                <div class="group-head">待下载（<span class="tnum">2</span>）</div>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="需求评审，昨天，时长 41 分 8 秒，54.0 MB，待下载">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">需求评审</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">41:08</span> · <span class="tnum">54.0 MB</span></span>
+                  </span>
+                  <span class="st none" title="待下载" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg></span>
+                </button>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="电话沟通，昨天，时长 6 分 12 秒，8.0 MB，待下载">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">电话沟通</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">06:12</span> · <span class="tnum">8.0 MB</span></span>
+                  </span>
+                  <span class="st none" title="待下载" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <main class="col-detail" aria-label="下载进度详情">
+              <div class="col-bar">
+                <span class="tb-title">Get-3A7F2C</span>
+              </div>
+              <div class="detail-head">
+                <div class="detail-id">
+                  <span class="badge badge-detail" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <div class="detail-id-text">
+                    <h2>Get-3A7F2C</h2>
+                    <div class="detail-sub">
+                      <span class="dot run" aria-hidden="true"></span>
+                      <span>正在下载 <span class="tnum">1 / 3</span></span> · <span>电量 <span class="tnum">90%</span></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="detail-scroll">
+                <div class="panel">
+                  <section class="card" aria-label="当前下载任务">
+                    <div class="card-head">
+                      <h3 class="card-title">正在下载（<span class="tnum">1 / 3</span>）</h3>
+                      <button type="button" class="btn btn-sm" data-toast="已暂停下载">暂停</button>
+                    </div>
+                    <div class="dl-name">客户访谈（<span class="tnum">1:02:33</span>）</div>
+                    <progress class="prog" value="62" max="100" aria-label="下载进度 62%"></progress>
+                    <div class="dl-meta">
+                      <span class="tnum">38.4 / 62.0 MB（62%）</span>
+                      <span>预计剩余 <span class="tnum">0:24</span></span>
+                    </div>
+                  </section>
+                  <p class="panel-foot">严格校验完整性，中途断开不会在本机保留残缺录音。</p>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第 4 步：下载完成并自动在本机转录 -->
+    <div class="jstage" data-cap="下载完成自动转录：3 条录音进入录音库，默认走「本机 · Apple 转写」，录音不出设备并展示真实进度（§1.4 / §1.5）。">
+      <div class="stage">
+        <div class="mac" role="application" aria-label="Journey A 第 4 步：本机自动转录">
+          <div class="split">
+            <aside class="col-side" aria-label="导航侧栏">
+              <div class="col-bar">
+                <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+                <span class="tb-brand">koe</span>
+                <span class="tb-sp"></span>
+                <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+                </a>
+              </div>
+              <nav class="side-nav" aria-label="录音库与录音卡">
+                <div class="side-h">录音库</div>
+                <button type="button" class="side-item on" aria-current="page">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span>全部录音</span>
+                  <span class="n tnum">3</span>
+                </button>
+                <button type="button" class="side-item">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                  <span>未转录</span>
+                  <span class="n tnum">2</span>
+                </button>
+                <div class="side-h">录音卡</div>
+                <a class="side-item" href="card.html">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <span>Get-3A7F2C</span>
+                  <span class="n tnum">0</span>
+                </a>
+              </nav>
+              <div class="side-foot">
+                <a class="device-card" href="card.html">
+                  <span class="dot ok" aria-hidden="true"></span>
+                  <div class="device-meta">
+                    <div class="device-status">已连接</div>
+                    <div class="device-sub">电量 <span class="tnum">89%</span> · 无待下载</div>
+                  </div>
+                </a>
+              </div>
+            </aside>
+
+            <section class="col-list" aria-label="录音列表">
+              <div class="col-bar">
+                <a class="btn pri" href="card.html">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg>
+                  <span>下载</span>
+                </a>
+                <label class="search-box">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+                  <input type="search" placeholder="搜索录音" aria-label="搜索录音">
+                  <span class="kbd" aria-hidden="true">⌘F</span>
+                </label>
+              </div>
+              <div class="list-scroll" role="listbox" aria-label="录音列表">
+                <div class="group-head">今天</div>
+                <button type="button" class="row on" role="option" aria-selected="true"
+                  aria-label="客户访谈，转录中 45%，预计剩余 1 分 18 秒">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">客户访谈</span>
+                    <span class="row-meta is-run"><span>转录中 · <span class="tnum">45%</span></span> · <span>剩余 <span class="tnum">1:18</span></span></span>
+                  </span>
+                  <span class="st run" title="转录中" aria-hidden="true"><span class="ring"></span></span>
+                </button>
+                <div class="group-head">昨天</div>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="需求评审，昨天，时长 41 分 8 秒，未转录">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">需求评审</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">41:08</span></span>
+                  </span>
+                  <span class="st none" title="未转录" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                </button>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="电话沟通，昨天，时长 6 分 12 秒，未转录">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">电话沟通</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">06:12</span></span>
+                  </span>
+                  <span class="st none" title="未转录" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <main class="col-detail" aria-label="本机转录进度">
+              <div class="col-bar">
+                <span class="tb-title">客户访谈</span>
+              </div>
+              <div class="detail-head">
+                <div class="detail-id">
+                  <span class="badge badge-detail" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <div class="detail-id-text">
+                    <h2>客户访谈</h2>
+                    <div class="detail-sub tnum">12月23日 10:30 · 1:02:33 · 62.0 MB</div>
+                  </div>
+                </div>
+                <div class="detail-sources">
+                  <span class="source-tag is-card">
+                    <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
+                    <span>录音卡 Get-3A7F2C</span>
+                  </span>
+                  <span class="source-tag is-run">
+                    <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 3 3.8v3.9c0 3.1 2.1 5.6 5 6.5 2.9-.9 5-3.4 5-6.5V3.8L8 1.8Z"/><rect x="6.2" y="7.5" width="3.6" height="2.8" rx=".6"/><path d="M7 7.5V6.6a1 1 0 0 1 2 0v.9"/></svg>
+                    <span>本机 · Apple 转写 · 转录中</span>
+                  </span>
+                </div>
+              </div>
+              <div class="empty">
+                <span class="ring ring-lg" aria-hidden="true"></span>
+                <h3>正在转录 · <span class="tnum">45%</span></h3>
+                <p>本机 Apple 转写，录音不离开这台 Mac。预计还需 <span class="tnum">1:18</span>。</p>
+                <div class="prog-stack">
+                  <progress class="prog" value="45" max="100" aria-label="本机转录进度 45%"></progress>
+                  <div class="prog-meta">
+                    <span>已处理 <span class="tnum">28:09 / 1:02:33</span></span>
+                    <span>预计剩余 <span class="tnum">1:18</span></span>
+                  </div>
+                </div>
+                <div class="empty-acts">
+                  <button type="button" class="btn" data-toast="已取消转录">取消转录</button>
+                </div>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 第 5 步：转录完成开始阅读 -->
+    <div class="jstage" data-cap="转录完成开始阅读：顶部标明录音卡与「本机 · Apple 转写」双来源，点击时间戳跳播并高亮当前段落（§7.2 / §7.3）。">
+      <div class="stage">
+        <div class="mac" role="application" aria-label="Journey A 第 5 步：阅读转录">
+          <div class="split">
+            <aside class="col-side" aria-label="导航侧栏">
+              <div class="col-bar">
+                <div class="lights" aria-hidden="true"><i class="r"></i><i class="y"></i><i class="g"></i></div>
+                <span class="tb-brand">koe</span>
+                <span class="tb-sp"></span>
+                <a class="toolico" href="settings.html" aria-label="打开设置（⌘,）" title="设置（⌘,）">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1"/></svg>
+                </a>
+              </div>
+              <nav class="side-nav" aria-label="录音库与录音卡">
+                <div class="side-h">录音库</div>
+                <button type="button" class="side-item on" aria-current="page">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span>全部录音</span>
+                  <span class="n tnum">3</span>
+                </button>
+                <button type="button" class="side-item">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                  <span>未转录</span>
+                  <span class="n tnum">2</span>
+                </button>
+                <div class="side-h">录音卡</div>
+                <a class="side-item" href="card.html">
+                  <span class="sym"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg></span>
+                  <span>Get-3A7F2C</span>
+                  <span class="n tnum">0</span>
+                </a>
+              </nav>
+              <div class="side-foot">
+                <a class="device-card" href="card.html">
+                  <span class="dot ok" aria-hidden="true"></span>
+                  <div class="device-meta">
+                    <div class="device-status">已连接</div>
+                    <div class="device-sub">电量 <span class="tnum">89%</span> · 无待下载</div>
+                  </div>
+                </a>
+              </div>
+            </aside>
+
+            <section class="col-list" aria-label="录音列表">
+              <div class="col-bar">
+                <a class="btn pri" href="card.html">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 5v5.5M5.5 8.5 8 11l2.5-2.5"/></svg>
+                  <span>下载</span>
+                </a>
+                <label class="search-box">
+                  <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+                  <input type="search" placeholder="搜索录音" aria-label="搜索录音">
+                  <span class="kbd" aria-hidden="true">⌘F</span>
+                </label>
+              </div>
+              <div class="list-scroll" role="listbox" aria-label="录音列表">
+                <div class="group-head">今天</div>
+                <button type="button" class="row on" role="option" aria-selected="true"
+                  aria-label="客户访谈，今天 10:30，时长 1 小时 2 分 33 秒，已转录">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">客户访谈</span>
+                    <span class="row-meta"><span class="tnum">10:30</span> · <span class="tnum">1:02:33</span></span>
+                  </span>
+                  <span class="st ok" title="已转录" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm2.85 4.65a.65.65 0 0 1 .05.92l-3.4 3.7a.65.65 0 0 1-.95.02L5.1 9.35a.65.65 0 1 1 .92-.92l.97.97 2.94-3.2a.65.65 0 0 1 .92-.05Z"/></svg></span>
+                </button>
+                <div class="group-head">昨天</div>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="需求评审，昨天，时长 41 分 8 秒，未转录">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">需求评审</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">41:08</span></span>
+                  </span>
+                  <span class="st none" title="未转录" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                </button>
+                <button type="button" class="row" role="option" aria-selected="false"
+                  aria-label="电话沟通，昨天，时长 6 分 12 秒，未转录">
+                  <span class="badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <span class="row-body">
+                    <span class="row-title">电话沟通</span>
+                    <span class="row-meta"><span>昨天</span> · <span class="tnum">06:12</span></span>
+                  </span>
+                  <span class="st none" title="未转录" aria-hidden="true"><svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/></svg></span>
+                </button>
+              </div>
+            </section>
+
+            <main class="col-detail" aria-label="录音详情与转录">
+              <div class="col-bar">
+                <span class="tb-title">客户访谈</span>
+                <span class="tb-sp"></span>
+                <button type="button" class="btn btn-sm" data-toast="已复制">复制</button>
+                <button type="button" class="btn btn-sm" data-toast="已导出" title="导出转录（⌘E）">导出</button>
+              </div>
+              <div class="detail-head">
+                <div class="detail-id">
+                  <span class="badge badge-detail" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 8v0M4.5 5.5v5M7 3v10M9.5 4.5v7M12 6v4M14 8v0"/></svg></span>
+                  <div class="detail-id-text">
+                    <h2>客户访谈</h2>
+                    <div class="detail-sub tnum">12月23日 10:30 · 1:02:33 · 62.0 MB</div>
+                  </div>
+                </div>
+                <div class="detail-sources">
+                  <span class="source-tag is-card">
+                    <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="6.5" height="8" rx="1.5"/><path d="M10.8 6.2a2.6 2.6 0 0 1 0 3.6M12.8 4.4a5.2 5.2 0 0 1 0 7.2"/></svg>
+                    <span>录音卡 Get-3A7F2C</span>
+                  </span>
+                  <span class="source-tag">
+                    <svg class="ico ico-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 3 3.8v3.9c0 3.1 2.1 5.6 5 6.5 2.9-.9 5-3.4 5-6.5V3.8L8 1.8Z"/><rect x="6.2" y="7.5" width="3.6" height="2.8" rx=".6"/><path d="M7 7.5V6.6a1 1 0 0 1 2 0v.9"/></svg>
+                    <span>本机 · Apple 转写</span>
+                  </span>
+                </div>
+              </div>
+              <div class="detail-scroll">
+                <div class="transcript">
+                  <div class="seg">
+                    <button type="button" class="seg-ts" data-sec="0" title="跳转到 00:00">00:00</button>
+                    <div class="seg-body"><p class="seg-text">今天主要想了解你们整理会议记录的流程，看看哪些环节最耗时。</p></div>
+                  </div>
+                  <div class="seg playing">
+                    <button type="button" class="seg-ts" data-sec="40" title="跳转到 00:40">00:40</button>
+                    <div class="seg-body"><p class="seg-text">如果录音下载到本机后能自动转成文字，还能点时间戳跳回去听原声，会有帮助吗。</p></div>
+                  </div>
+                  <div class="seg">
+                    <button type="button" class="seg-ts" data-sec="138" title="跳转到 02:18">02:18</button>
+                    <div class="seg-body"><p class="seg-text">非常有帮助，而且不用把录音上传到云端，我们团队用起来会放心很多。</p></div>
+                  </div>
+                </div>
+              </div>
+              <div class="playbar" role="region" aria-label="播放控制">
+                <button type="button" class="pbtn" data-jump-sec="-15" aria-label="后退 15 秒" title="后退 15 秒">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5A5 5 0 1 1 4 11"/><path d="M3.5 3.5v3h3"/></svg>
+                </button>
+                <button type="button" class="pbtn play" data-act="toggle-play" aria-pressed="true" aria-label="暂停" title="暂停（空格）">
+                  <svg class="ico ico-pause" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="4" y="3" width="2.8" height="10" rx=".8"/><rect x="9.2" y="3" width="2.8" height="10" rx=".8"/></svg>
+                  <svg class="ico ico-play" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" hidden><path d="M4.5 3.2a.8.8 0 0 1 1.2-.7l7.5 4.8a.8.8 0 0 1 0 1.4l-7.5 4.8a.8.8 0 0 1-1.2-.7V3.2Z"/></svg>
+                </button>
+                <button type="button" class="pbtn" data-jump-sec="15" aria-label="前进 15 秒" title="前进 15 秒">
+                  <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 6.5A5 5 0 1 0 12 11"/><path d="M12.5 3.5v3h-3"/></svg>
+                </button>
+                <div class="scrub-wrap">
+                  <input class="scrub-range" type="range" min="0" max="3753" value="40" aria-label="播放进度">
+                </div>
+                <div class="time-readout"><span data-role="cur-time">00:40</span> / <span>1:02:33</span></div>
+                <button type="button" class="rate-btn tnum" data-act="cycle-rate" aria-label="切换播放倍速" title="点击切换倍速">1.0×</button>
+              </div>
+            </main>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
-</div>
-<script src=proto.js></script>
-</body></html>
+
+  <script src="proto.js"></script>
+</body>
+</html>
