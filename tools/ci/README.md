@@ -1,0 +1,61 @@
+# Koe P1 集成 CI 与安全门禁
+
+`.github/workflows/koe-p1.yml` 是 JSON 形式的合法 YAML，用标准库解析，无额外 YAML 包依赖。KoeKit 位于 `apps/apple/KoeKit`，独立可执行包 KoeCLI 位于 `apps/apple/KoeCLI`，通过本地依赖引用共享包。CI 只用公开合成契约，不授权设备、凭证文件或个人录音访问。
+
+| job | 必验内容 |
+|---|---|
+| python-contracts | 私有临时树重建 receive.json，逐字节比较并核对 9/36/8 共 53 例；Python 离线回归 |
+| swift-macos | macOS 26、Swift 6 严格并发；先构建 CLI 并独立回放，再构建/测试共享包；保留无 Python PATH 的 CLI 二进制回放；实际运行 Swift Testing 报告门禁夹具 |
+| swift-ios | iOS 26 Simulator SDK、arm64-apple-ios26.0-simulator，仅编译共享包 |
+| command-safety | Python 真实发送器接入内存 sink，验证可读且禁止删除/清空；独立运行 Swift CommandSafety 并核查实际执行数 |
+| credential-safety | Python AST、JSON 结构及 SwiftParser 语法树检查；合成正反例必须能真实失败且日志不含植入值 |
+
+`macos-26` 是 runner 标签，不是可用性保证。手动触发可选择已配置的 `koe-macos-26` 自托管标签和 Xcode Developer 目录。实际 OS、Xcode、Swift、SDK、提交由脚本记录；不符合版本或缺包即非零 `BLOCKED`，不用 mock/Linux 代替 Apple 验收。手动输入只通过环境变量传递；`apple_environment.py` 校验绝对且存在的目录、拒绝控制字符，将 KOE_DEVELOPER_DIR 变为子进程的 DEVELOPER_DIR，并丢弃旧 SDKROOT。两个 Python 安全工具的 xcrun、编译器及测试进程使用同一选择，命令均为参数数组，不做 shell 求值。
+
+## 回放结果与失败隐私
+
+`apple_ci.sh macos` 先构建并运行 KoeCLI 二进制（含无 Python PATH 回放），再运行共享包构建和 swift test。因此回放失败或 swift test 非零时仍能给出公开失败样本，任一步失败都使整项失败。
+
+`replay_summary.py` 只放行当前契约内唯一列表 ID 与完整匹配的现有 CLI 格式：
+
+```text
+PASS|FAIL <公开ID> expected=accept|reject observed=accept|reject entries=<受限数字>
+PASS|FAIL <公开ID> expected=accept|reject observed=accept|reject reason=<枚举白名单>
+Lists: <数字>/9 matched. Download/Ogg vectors: 44 deferred to ticket 04.
+```
+
+字段按实际格式组合，不是接受此示意文本。transportFailure、unexpectedFailure 一律为 FAIL，即使 expected/observed 都为 reject；显式 FAIL 不会被改印 PASS。重复、缺失、外国 ID、未知原因、额外字段、路径及原始载荷不输出且导致非零。编译/测试原始日志也不公开或上传。过滤器由 CI 的 Python 3.12 执行，CLI 自身仍须在没有 Python PATH 的隔离环境成功运行。
+
+## 离线命令与验收
+
+从仓库根运行：
+
+```sh
+python3 -B tools/ci/check_contracts.py
+python3 -B tools/ci/command_guard.py
+python3 -B tools/ci/credential_guard.py
+python3 -B -m unittest discover -s tests -p 'test_ci*.py' -v
+bash tools/ci/apple_ci.sh macos
+bash tools/ci/apple_ci.sh ios
+python3 -B tools/ci/run_command_safety.py --package apps/apple/KoeKit
+python3 -B tools/ci/swift_credential_guard.py
+```
+
+开发者原有回放命令不变：
+
+```sh
+swift run --package-path apps/apple/KoeCLI KoeCLI contracts/p0/v1/receive.json
+swift test --package-path apps/apple/KoeKit
+```
+
+Mac job 显式使用 Python 3.12，真实运行 `test_ci_swift_reports.py` 的通过、零匹配、失败及本地依赖夹具；这些只验证报告机制，不代替产品 CommandSafety。过滤零测试、任何跳过、无关套件或报告缺失/损坏均不放行。
+
+**发布验收必备**：在 Mac 的 Python 3.12 虚拟环境运行完整 `python -B -m unittest discover -s tests -v`，包括原 P0 的 `test_pr7_native.py` 和 `test_pr7_builders.py` 两组原生回归。若 CI 环境无法运行这两组，须由发布负责人记录同提交的本机完整回归版本、命令、通过与跳过情况；未补证据即待验收。Linux 的平台跳过（早期为 17 项，数量会随测试增长）绝不能称作全部验收通过。Swift/iOS 验收同样须匹配的实际平台。
+
+## 安全检查边界
+
+- 指令检查不是 grep：真实发送方法接内存 sink，先验只读正例，再验删除/清空在写入前被拒绝。合成 AST 变异移除 Python 发送器拦截时，CI 命令必须实际非零失败；运行时输出捕获，不打印植入值。
+- 凭证检查覆盖 Python 函数位置/关键字默认值，Swift 字节数组及 Data/Array/[UInt8] 包裹、重复构造、三段及以上常量拼接和参数默认值，以及常见环境值别名日志流。Swift 使用 Xcode 自带 SwiftParser/SwiftSyntax，不新增产品 Swift 包依赖。生产默认凭证被拒绝；测试/支持模块仅允许明确公开的合成值。
+- `.env` 若被列入检查名单则直接阻断且不读取。Python/JSON 与本工作流的 JSON 形式均结构化检查；**一般 YAML 不作为 JSON 解析，也不宣称经过凭证字段扫描**，须人工或另配专用 YAML 检查。当前工作流若不再是 JSON 兼容形式仍失败，不静默放宽。
+- 静态规则不是完整跨函数证明；反射、动态代码等仍需审核。源码、编译器及失败测试原文不进安全日志，输出只有固定原因、行号及不含文件名的源编号。无 Python PATH 不等于系统绝对路径没有 Python。
+- Apple 编排 mock 只验控制流，报告小夹具只验机制；符合平台的真实产品构建测试才是放行证据。固定合成报告夹具为嵌套沙箱禁用 SwiftPM 清单子沙箱，产品 CI 不使用该选项。
