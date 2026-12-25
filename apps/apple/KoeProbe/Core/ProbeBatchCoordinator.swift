@@ -31,6 +31,9 @@ public actor ProbeBatchCoordinator {
     private var selectionInvalid = false
     private var beganAt: Duration?
     private var endedAt: Duration?
+    private var terminalSettled = false
+    private var cancellationTask: Task<Void,Never>?
+    private var controlWaiters: [CheckedContinuation<Void,Never>] = []
     private var lastTime: Duration = .zero
     private var sampleSequence: UInt64 = 0
     private var latestSequence: UInt64 = 0
@@ -152,16 +155,22 @@ public actor ProbeBatchCoordinator {
                 setState(.paused(issue)); break
             }
         }
-        if cancelled || Task.isCancelled { setState(.cancelled) }
-        else if currentIndex == ledger.items.count {
-            setState(ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial)
-        }
-        endedAt = state == .completed ? lastSuccessfulRetentionAt : (try? await now())
-        if case .paused = state, let endedAt {
-            pausedAt = endedAt
+        if cancelled {
+            // The cancel owner waits for this worker and all control cleanup;
+            // only it can publish the final cancelled wall/denominator.
+            setState(.cancelled)
+        } else if Task.isCancelled {
+            await settleTerminal(.cancelled, at: try? await now())
+        } else if currentIndex == ledger.items.count {
+            let terminal: ProbeBatchState = ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial
+            let end = ledger.items.last?.state == .saved ? lastSuccessfulRetentionAt : (try? await now())
+            await settleTerminal(terminal, at: end)
+        } else if case .paused = state {
+            // Preserve the existing provisional snapshot endpoint, but never
+            // publish it as a terminal batch wall. Launch clears it on recovery.
+            endedAt = try? await now(); pausedAt = endedAt
             if ledger.items.indices.contains(currentIndex) { pausedItem = ledger.items[currentIndex].id; pausedItems.insert(pausedItem!) }
         }
-        if let beganAt, let endedAt { try? await record(.batchEndToEnd, item: nil, from: beganAt, to: endedAt) }
         await progress(force: true)
     }
     private func download(_ request: DownloadRequest, item: UUID, before: ProbeAuditObservation) async throws -> DownloadReport {
@@ -295,17 +304,35 @@ public actor ProbeBatchCoordinator {
         }
         if !cancelled, status != .present || issue != nil || selectionInvalid { setState(.paused(issue ?? .reselectRequired)) }
     }
+    private func settleTerminal(_ terminal: ProbeBatchState, at end: Duration?) async {
+        guard !terminalSettled, terminal == .cancelled || !cancelled else { return }
+        // Claim the authoritative endpoint before the recorder await. A late
+        // cancel cannot replace a completed batch or append a competing wall.
+        terminalSettled = true; endedAt = end; setState(terminal)
+        if let beganAt, let end {
+            try? await record(.batchEndToEnd, item: nil, from: beganAt, to: end, succeeded: terminal == .completed)
+        }
+    }
+    private func finishControl() {
+        controlling = false
+        let waiting = controlWaiters; controlWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+    private func waitForControl() async {
+        if controlling { await withCheckedContinuation { controlWaiters.append($0) } }
+    }
     private func endManualPause(at time: Duration) async throws {
         guard let began = pausedAt else { return }
-        try await record(.manualPause, item: pausedItem, from: began, to: time)
-        pausedAt = nil
+        let item = pausedItem
+        pausedAt = nil; pausedItem = nil // claim before awaiting a shared recorder
+        try await record(.manualPause, item: item, from: began, to: time)
     }
     public func recheckRetention(for id: UUID) async throws {
         guard worker == nil, !controlling, case .paused = state,
               ledger.items.indices.contains(currentIndex), ledger.items[currentIndex].id == id else { throw ProbeBatchIssue.busy }
         guard let report = itemReports[id], case .saved = report.report.download else { throw ProbeBatchIssue.invalidSelection }
         guard report.issue != .identityChanged else { throw ProbeBatchIssue.reselectRequired }
-        controlling = true; defer { controlling = false }
+        controlling = true; defer { finishControl() }
         let pauseEnded = try await now(); try await endManualPause(at: pauseEnded)
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
         await auditSaved(item: id)
@@ -313,7 +340,11 @@ public actor ProbeBatchCoordinator {
             setState(.paused(.awaitingUserResume))
         }
         let settled = try? await now()
-        endedAt = state == .paused(.awaitingUserResume) ? lastSuccessfulRetentionAt : settled
+        // Existing readers use this provisional retention endpoint when the
+        // last item awaits acknowledgement. No terminal interval is recorded.
+        if !cancelled, !terminalSettled {
+            endedAt = state == .paused(.awaitingUserResume) ? lastSuccessfulRetentionAt : settled
+        }
         if !cancelled { pausedAt = settled; pausedItem = id; pausedItems.insert(id) }
         await progress(force: true)
     }
@@ -322,11 +353,15 @@ public actor ProbeBatchCoordinator {
         guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard let current = ledger.items.indices.contains(currentIndex) ? itemReports[ledger.items[currentIndex].id] : nil,
               current.issue == nil, current.report.retention.status == .present else { throw ProbeBatchIssue.auditUnavailable }
-        controlling = true; defer { controlling = false }
+        controlling = true; defer { finishControl() }
         if currentIndex + 1 == ledger.items.count {
-            pausedAt = nil; currentIndex += 1; endedAt = lastSuccessfulRetentionAt ?? endedAt
-            setState(ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial)
-            if let beganAt, let endedAt { try await record(.batchEndToEnd, item: nil, from: beganAt, to: endedAt) }
+            let acknowledged = try await now(); try await endManualPause(at: acknowledged)
+            guard !cancelled else { throw ProbeBatchIssue.cancelled }
+            currentIndex += 1
+            let terminal: ProbeBatchState = ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial
+            // A final UI acknowledgement does not extend the last completed
+            // retention boundary; its manual pause remains a separate record.
+            await settleTerminal(terminal, at: lastSuccessfulRetentionAt)
             await progress(force: true)
         } else {
             let pauseEnded = try await now(); try await endManualPause(at: pauseEnded)
@@ -340,7 +375,7 @@ public actor ProbeBatchCoordinator {
         let id = ledger.items[currentIndex].id
         if let report = itemReports[id], case .saved = report.report.download { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
         guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
-        controlling = true; defer { controlling = false }
+        controlling = true; defer { finishControl() }
         let queued = try await now(); try await endManualPause(at: queued)
         queuedAt[id] = queued
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
@@ -352,7 +387,7 @@ public actor ProbeBatchCoordinator {
         guard ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.invalidSelection }
         let id = ledger.items[currentIndex].id
         guard ledger.items[currentIndex].state == .failed else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
-        controlling = true; defer { controlling = false }
+        controlling = true; defer { finishControl() }
         let pauseEnded = try await now(); try await endManualPause(at: pauseEnded)
         let observed = await observe(.before)
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
@@ -363,18 +398,28 @@ public actor ProbeBatchCoordinator {
         try ledger.skip(id); currentIndex += 1; launch()
     }
     public func cancel() async {
-        cancelled = true; setState(.cancelled)
+        if let cancellationTask { await cancellationTask.value; return }
+        guard !terminalSettled else { return }
+        cancelled = true; endedAt = nil; setState(.cancelled)
+        let task = worker, audit = auditTask
+        let cleanup = Task { [self] in await finishCancellation(worker: task, audit: audit) }
+        cancellationTask = cleanup
+        await cleanup.value
+    }
+    private func finishCancellation(worker task: Task<Void,Never>?, audit: Task<ListSnapshot,any Error>?) async {
         if let point = try? await now() { try? await endManualPause(at: point) }
-        let task = worker, audit = auditTask; task?.cancel(); audit?.cancel()
+        task?.cancel(); audit?.cancel()
         await queue?.cancel(); await task?.value
         _ = await audit?.result
+        await waitForControl()
         for item in ledger.items where item.state != .saved && item.state != .skipped {
             try? ledger.cancel(item.id)
             let old = itemReports[item.id]
             saveReport(item: item.id, download: DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown)),
                        observations: old?.observations ?? [], issue: .cancelled)
         }
-        setState(.cancelled); endedAt = try? await now(); await progress(force: true)
+        await settleTerminal(.cancelled, at: try? await now())
+        await progress(force: true)
     }
 }
 

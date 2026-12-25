@@ -19,21 +19,30 @@ public struct ProbeTimingPresentation: Equatable, Sendable {
             if case .batch = value.scope { return "整批" }
             return value.ordinal.flatMap { $0 > 0 ? "条目 \($0)" : nil } ?? "条目（序号未提供）"
         }
+        let provisional: Bool
+        switch report.batchState {
+        case .idle, .running, .paused: provisional = true
+        default: provisional = false
+        }
         sections = ([report.batch] + report.items).map { value in
-            ProbeTimingSection(title: title(value), rateLines: [
+            // A paused snapshot retains its last observation for compatibility;
+            // that is not a completed batch denominator. Do not recompute it.
+            let batchEndRate = value.scope == .batch && provisional ? nil : value.rates.endToEndBytesPerSecond
+            return ProbeTimingSection(title: title(value), rateLines: [
                 "接收期间：\(Self.rate(value.rates.receivingBytesPerSecond))",
                 "请求至落盘：\(Self.rate(value.rates.requestToSavedBytesPerSecond))",
-                "端到端：\(Self.rate(value.rates.endToEndBytesPerSecond))"
+                "端到端：\(Self.rate(batchEndRate))"
             ], countLine: "建连次数：\(Self.count(value.connectionCount))；建连失败次数：\(Self.count(value.failedConnectionCount))",
             phaseLines: ProbeTimingPhase.allCases.map { "\(Self.phase($0))：\(Self.observation(value.observation(for: $0)))" })
         }
         let walls = report.stages.filter { $0.scope == .batch && $0.phase == .batchEndToEnd && $0.observation == .measured }.compactMap(\.interval)
-        let wall = walls.count == 1 ? walls.first : nil
+        let wall = !provisional && walls.count == 1 ? walls.first : nil
         func period(_ stage: ProbeTimingStageReport) -> String {
             guard let wall, let interval = stage.interval else { return "时段归属未测" }
             if stage.scope == .batch && stage.phase == .batchEndToEnd { return "批内墙钟" }
             if interval.ended <= wall.began && interval.began < wall.began { return "批前准备" }
             if interval.began >= wall.began && interval.ended <= wall.ended { return "批内" }
+            if stage.phase == .manualPause && interval.began >= wall.ended { return "批后人工确认（不计入批内）" }
             return "跨墙钟边界，独立展示"
         }
         stageLines = report.stages.map { stage in
@@ -59,12 +68,17 @@ public struct ProbeTimingPresentation: Equatable, Sendable {
         }
         var guidance = [
             "单调时钟；去重有效字节；速度单位 B/s（字节/秒），时长单位 s（秒）。",
-            "接收期间：首次至末次有效字节记账；不是蓝牙空口时间。",
-            "请求至落盘：已验证命令提交至隔离屏障后的已保存确认，包含校验与落盘确认。",
-            "端到端：共享报告给出的条目或整批起止；批内包含正常重连和人工暂停，结束于最后计划留存复查完成。前置准备不加入批内速度分母。",
+            "接收期间：按共享报告的成功保存传输汇总首次至末次有效字节记账；不是蓝牙空口时间。",
+            "请求至落盘：按共享报告的成功保存传输汇总已验证命令提交至隔离屏障后的已保存确认，包含校验与落盘确认；失败尝试原记录单独保留。",
+            "端到端：共享报告给出的条目或整批起止；批内包含此前人工暂停和正常重连，完成以末条计划留存复查结束为准，全部跳过等情况以处理结束为准。前置准备不加入批内速度分母。",
+            "取消以安全收尾结束为终点。末条留存通过后的人工继续确认单列，不延长批内墙钟；暂停期间尚无权威终态区间。",
             "阶段存在嵌套，不能相加作为总耗时；共享阶段仅展示一次。",
-            "失败次数仅指建连失败；其他下载或留存失败查看逐条结果。缺测不代表未发生。"
+            "失败次数仅指建连失败；其他下载或留存失败查看逐条结果。缺测不代表未发生。",
+            "接收期间和请求至落盘两种汇总速率仅统计经校验落盘的成功尝试；失败尝试的字节与耗时仍保留在原始记录，不计入成功汇总。"
         ]
+        if provisional {
+            guidance.append("暂停或执行中的批次仅有临时观测；整批端到端速率待终态墙钟确认，不作为已完成基准。")
+        }
         if let wall {
             guidance.append("批内墙钟区间：\(Self.duration(wall.began)) → \(Self.duration(wall.ended))（单调时间轴）；准备阶段独立展示，不相加。")
         } else { guidance.append("批内墙钟边界未测；阶段时段归属未测，不推算批次分母。") }
