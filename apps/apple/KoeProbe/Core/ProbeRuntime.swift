@@ -15,6 +15,7 @@ public actor ProbeRuntime {
     private var nativePhysical: (any BluetoothConnection)?
     private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
     private var nativeBatch: ProbeBatchCoordinator?
+    private var nativeLastBatchSnapshot: ProbeBatchSnapshot?
     private var nativeBatchWorking = false
     private var nativeLogicalDrained = false
     private var nativeTimings: ProbeTimingRecorder?
@@ -113,7 +114,8 @@ public actor ProbeRuntime {
         return ProbeNativeDownloadSource(authorization: authorization, connector: ProbeNativeDownloadRuntimeConnector(runtime: self))
     }
     func validateNativeAudit(_ authorization: ProbeNativeDownloadAuthorization) throws {
-        guard nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        guard let context = nativeContext, context.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        if let issue = context.auditIdentityIssue { throw issue }
     }
     func validateNativeDownload(_ authorization: ProbeNativeDownloadAuthorization, session: SessionContext) throws {
         try validateNativeAudit(authorization)
@@ -139,7 +141,10 @@ public actor ProbeRuntime {
             nativePhysical = value.connection
             return value
         } catch {
-            if let issue = error as? ConnectionIssue, [.identityChanged, .firmwareConflict, .identityConflict, .unverifiedFirmware].contains(issue) { nativeContext?.revokedForDownload = true }
+            if nativeContext?.authorization.id == authorization.id, let issue = probeNativeAuditIdentityIssue(error) {
+                nativeContext?.revokedForDownload = true
+                nativeContext?.auditIdentityIssue = issue
+            }
             if nativeOperation == operation { nativeOperation = nil; nativeOpening = nil }
             throw error
         }
@@ -162,11 +167,20 @@ public actor ProbeRuntime {
     }
     public func snapshot() async throws -> ListSnapshot {
         guard let context = nativeContext else { return try await listing.snapshot() }
+        try validateNativeAudit(context.authorization)
         guard nativeOperation == nil else { throw ProbeNativeDownloadFailure.busy }
         let reader = RecordingListing(sessions: ProbeNativeAuditSession(runtime: self, authorization: context.authorization),
             adapter: ProbeNativeAuditListing(runtime: self, authorization: context.authorization), configuration: ListingConfiguration(responseTimeout: .seconds(60)))
-        let result = try await reader.snapshot()
-        guard nativeContext?.authorization.id == context.authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        let result: ListSnapshot
+        do { result = try await reader.snapshot() }
+        catch {
+            // RecordingListing deliberately compresses non-listing errors. Only
+            // an explicitly latched identity fact may override transportFailure.
+            if nativeContext?.authorization.id == context.authorization.id,
+               let issue = nativeContext?.auditIdentityIssue { throw issue }
+            throw error
+        }
+        try validateNativeAudit(context.authorization)
         let original = Set(try context.authorization.snapshot.entries.map(ProbeNativeDownloadKey.init))
         if Set(try result.entries.map(ProbeNativeDownloadKey.init)) != original { nativeContext?.revokedForDownload = true }
         else { nativeContext?.verifiedViews[result.session.generation] = result.session }
@@ -182,6 +196,7 @@ public actor ProbeRuntime {
                               update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
         guard !nativeBatchWorking, nativeContext == nil else { throw ProbeNativeDownloadFailure.busy }
         nativeBatchWorking = true; defer { nativeBatchWorking = false }
+        nativeLastBatchSnapshot = nil
         do {
             let clock = MonotonicDownloadClock()
             // All phase timestamps must share one origin.
@@ -223,6 +238,7 @@ public actor ProbeRuntime {
         do { try await action(); await batch.waitUntilSettled() }
         catch { observer.cancel(); throw error }
         let value = await batch.snapshot()
+        nativeLastBatchSnapshot = value
         // Final value is authoritative even if cancellation stops a buffered UI observation.
         observer.cancel(); await observer.value
         switch value.state {
@@ -233,12 +249,21 @@ public actor ProbeRuntime {
         return value
     }
     public func cancelNativeBatch() async {
-        await nativeBatch?.cancel()
+        if let batch = nativeBatch { await batch.cancel(); nativeLastBatchSnapshot = await batch.snapshot() }
         await disconnect(); nativeBatch = nil
     }
 
     public func useTimingScope(_ scope: ProbeTimingScope) { nativeTimingScope = scope }
     public func nativeTimingIntervals() async -> [ProbeTimingInterval] { await nativeTimings?.records() ?? [] }
     public func nativeTransferTimings() async -> [ProbeTransferTiming] { await nativeTimings?.transferRecords() ?? [] }
+    // Capture the recorder/batch pair before awaiting: a later batch must not
+    // mix its raw stages with a previous batch's wall snapshot.
+    public func nativeTimingReport() async -> ProbeTimingReport {
+        let recorder = nativeTimings, active = nativeBatch, last = nativeLastBatchSnapshot
+        let intervals = await recorder?.records() ?? [], transfers = await recorder?.transferRecords() ?? []
+        let associations = await recorder?.attempts() ?? [:]
+        let value = await active?.snapshot() ?? last
+        return ProbeTimingReport(intervals: intervals, transfers: transfers, snapshot: value, attemptItems: associations)
+    }
 
 }

@@ -55,6 +55,11 @@ public struct ProbeBatchSnapshot: Sendable {
     public var totalCount: Int { progress.items.count }
     // No representative native throughput / future audit-cost model yet.
     public var estimatedRemaining: Duration? { nil }
+    // The projection never exports this snapshot's private requests/copy URLs.
+    public func timingReport(intervals: [ProbeTimingInterval], transfers: [ProbeTransferTiming],
+                             attemptItems: [UUID: UUID] = [:]) -> ProbeTimingReport {
+        ProbeTimingReport(intervals: intervals, transfers: transfers, snapshot: self, attemptItems: attemptItems)
+    }
     public var endToEndBytesPerSecond: Double? {
         guard let beganAt, let endedAt else { return nil }
         let saved = progress.items.filter { $0.state == .saved }.reduce(UInt64(0)) { $0 + $1.received }

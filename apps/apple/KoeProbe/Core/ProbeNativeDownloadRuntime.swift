@@ -9,6 +9,9 @@ struct ProbeNativeDownloadContext: Sendable {
     let keys: SessionKeyMaterial
     var verifiedViews: [UUID: SessionContext]
     var revokedForDownload = false
+    // Definite identity/firmware facts must survive Listing's generic transport
+    // error vocabulary. Catalog revocation alone still permits read-only audit.
+    var auditIdentityIssue: ProbeBatchIssue?
 }
 struct ProbeNativeDownloadRuntimeConnector: ProbeNativeDownloadConnecting {
     let runtime: ProbeRuntime
@@ -106,4 +109,12 @@ struct ProbeNativeAuditListing: ListingAdapter {
         }
         return ListingWindowReply(request: request, notifications: try await runtime.nativeRead(authorization, command: 0x43, body: body))
     }
+}
+
+func probeNativeAuditIdentityIssue(_ error: any Error) -> ProbeBatchIssue? {
+    if let issue = error as? ProbeBatchIssue, issue == .identityChanged { return issue }
+    if let issue = error as? ConnectionIssue,
+       [.identityChanged, .identityConflict, .firmwareConflict, .unverifiedFirmware].contains(issue) { return .identityChanged }
+    if let issue = error as? ProbeNativeDownloadFailure, issue == .identityChanged { return .identityChanged }
+    return nil
 }

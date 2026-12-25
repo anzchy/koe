@@ -26,7 +26,7 @@ import KoeTestSupport
     @Test func effectiveReceiveSavedConfirmationAndBatchWallRatesHaveDifferentBoundaries() throws {
         let id = UUID()
         let transfer = ProbeTransferTiming(itemID: id, requestedAt: .zero, firstEffectiveByteAt: .seconds(2),
-            lastEffectiveByteAt: .seconds(4), savedAt: .seconds(5), endedAt: .seconds(7), effectiveBytes: 100)
+            lastEffectiveByteAt: .seconds(4), savedAt: .seconds(5), endedAt: .seconds(7), effectiveBytes: 100, requestBoundary: .commandSubmission)
         #expect(transfer.receivingBytesPerSecond == 50)
         #expect(transfer.requestToSavedBytesPerSecond == 20)
         var ledger = DownloadBatchLedger()
@@ -51,7 +51,7 @@ import KoeTestSupport
 }
 
 @Suite struct ProbeTimingPipelineTests {
-    @Test func validatedUniqueBytesAndThreeMeasuredRateBoundariesStayIndependent() async throws {
+    @Test func validatedUniqueBytesKeepReceiveAndWallRatesButNotAnUnverifiedCommandRate() async throws {
         let baseline = probeBatchList([probeBatchEntry(1)]), source = ProbeBatchSource(), clock = ProbeBatchClock()
         await source.driveManually()
         let auditor = ProbeBatchAuditor(reads: [.value(baseline),.value(baseline)], reconnections: [.value(baseline)])
@@ -77,7 +77,8 @@ import KoeTestSupport
         let transfer = try #require(await batch.timings.transferRecords().first)
         #expect(transfer.effectiveBytes == 73)
         #expect(transfer.receivingBytesPerSecond == 36.5)
-        #expect(transfer.requestToSavedBytesPerSecond == 14.6)
+        #expect(transfer.requestBoundary == .unverifiedSourceBegin)
+        #expect(transfer.requestToSavedBytesPerSecond == nil) // legacy capture is not a command timestamp
         #expect(await batch.snapshot().endToEndBytesPerSecond == 73.0 / 7.0)
         #expect(await batch.snapshot().state == .completed)
     }

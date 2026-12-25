@@ -234,8 +234,9 @@ public actor ProbeBatchCoordinator {
             if let issue { invalidateSelectionIfNeeded(issue) }
             return ProbeAuditObservation(point: point, at: ended, snapshot: value, issue: issue)
         } catch {
-            return ProbeAuditObservation(point: point, at: (try? await now()) ?? lastTime, snapshot: nil,
-                                         issue: cancelled ? .cancelled : .auditUnavailable)
+            let issue = error as? ProbeBatchIssue ?? (cancelled ? .cancelled : .auditUnavailable)
+            invalidateSelectionIfNeeded(issue)
+            return ProbeAuditObservation(point: point, at: (try? await now()) ?? lastTime, snapshot: nil, issue: issue)
         }
     }
     private func invalidateSelectionIfNeeded(_ issue: ProbeBatchIssue) {
