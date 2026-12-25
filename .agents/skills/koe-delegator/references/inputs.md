@@ -29,7 +29,7 @@ runtime.py --store RUN init --input FILE 接受以下JSON。
 
 ## 任务
 
-register输入task_id及metadata。metadata含issue/attempt/base/head/source/status，后续门禁需pr/required_ci/required_checks/required_criteria/reports。source含session/pane/terminal/cwd/branch。生命周期使用status，不另写phase。
+register输入task_id及metadata。metadata含issue/attempt/base/head/source/status，后续门禁需pr/required_ci/required_checks/required_criteria/reports。source含session/pane/terminal/cwd/branch。生命周期使用status，不另写phase。register缺省status为pending；显式值仅接受pending、ready、dispatched、working、inflight、paused、blocked、done、completed、failed、cancelled、superseded。自动后继仅考虑pending/ready，其他已知状态会列出跳过原因；遗留缺失或未知状态明确阻塞，不会静默标完成。
 
 固定身份及版本不可变，新提交使用新轮次task_id。受控update_task可补PR/报告/检查配置，使用expected_revision防覆盖；在途dispatch配置不能改。
 
@@ -77,3 +77,21 @@ check.py --task-id/--attempt生成可信检查回执。证据限目标仓库.koe
 新dispatch注册listener时绑定--run-store。root收到事件后先验证报告，再用runtime.accept_event保存事件和下一动作，之后listener ack才可成功。旧未绑定监听保留兼容，不能据此跳过新运行的状态契约。
 
 advance.py --store RUN --task ID只读预演，--execute才领取当前授权Spec动作。合入读回、留证关票、核后继状态及已有预约，不能重复扇出。blocked/uncertain返回非0且不计completed；外部不明须对账。没有后继配置时明确阻塞，不静默声称全任务完成。
+
+## 受控恢复
+
+动作blocked与uncertain分开处理。只读schedule配置修好后，推进器重新校验配置再恢复；同批健康后继可先执行，仍有错误则结果保持非零。重复推进不会重新派出已登记的健康后继。
+
+派工在发送前被预检或监听注册阻断时，先修好并重新核对真实来源及活动。只有确认未发送且日志仍在发送前，才能用resume-blocked；遇sending/sent或是否送达不明必须走uncertain对账，不能借恢复重发。每次恢复用新owner。
+
+```sh
+python3 -B .agent/skills/koe-delegator/scripts/runtime.py \
+  --store "$KOE_RUN" resume-blocked --action "$KOE_ACTION" \
+  --input "$KOE_READBACK" --revision "$KOE_REVISION"
+```
+
+readback输入包含evidence对象。必填action_id、kind、outcome（not_applied）、source（只读恢复可runtime；派工为herdr/codex）、observed_at（实际正有限时间且不早于claim）、attempt_number、definition_sha256。后两项从当前实际动作和definition_digest取得；同一action的旧证明不适用于后续尝试。不得从代理PASS推造对账凭证。
+
+若配置或版本必须换轮次，先登记同issue的新task，用supersede-blocked --replacement-task NEW_TASK和同样的未发送证据安全取代旧blocked动作。历史保留，原定义不改，未能证明未发送的动作不能取代。随后让推进器重新选择后继。
+
+外部not_applied对账只授权紧接的一次新claim。claim产生递增attempt_number并消费该授权、清旧result；新发送意图带本次attempt。再次发送不确定必须取得该次新证据，不得重复使用上一轮not_applied。

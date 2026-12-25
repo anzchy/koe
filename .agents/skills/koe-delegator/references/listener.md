@@ -15,7 +15,7 @@ python3 -B .agent/skills/koe-delegator/scripts/listen.py start \
   --event "$KOE_EVENT" --task "$KOE_TASK" --thread "$CODEX_THREAD_ID" \
   --session koe --pane "$KOE_SOURCE_PANE" --terminal "$KOE_SOURCE_TERMINAL" \
   --cwd "$KOE_SOURCE_CWD" --branch "$KOE_SOURCE_BRANCH" \
-  --marker "$KOE_COMPLETION_MARKER"
+  --marker "$KOE_COMPLETION_MARKER" --run-store "$KOE_RUN"
 ```
 
 源注册名和标题可变化；terminal、pane、工作目录或分支变化会停止本事件并通知，不能追随新同名 agent。任务简报要求最终 marker 独占一行。不保存终端文本，仅检查精确 marker，消息只包含事件、任务和源 pane。
@@ -28,7 +28,7 @@ report_ready 是“回执可读取”提示，不能当测试或验收通过。b
 
 投递使用 codex queue --thread <UUID> --message <脱敏元数据> --resume。忙碌会话先排队，空闲时请求继续该会话。电脑和本地服务须保持运行，不承诺休眠期间执行。queued仅代表队列接受，不等于已消费。
 
-本会话收到通知后，先读原始任务、真实回执、工作树与提交，再确认收件。不能根据通知元数据直接关闭票、合并PR或操作设备。
+本会话收到通知后，先读原始任务、真实回执、工作树与提交，再用runtime.accept_event持久化该事件和非空下一动作，然后确认收件。绑定监听会核验动作定义、归属任务和持久状态；未登记下一动作不能ack。旧未绑定事件只用于迁移兼容。不能根据通知元数据直接关闭票、合并PR或操作设备。
 
 ```sh
 python3 -B .agent/skills/koe-delegator/scripts/listen.py ack \
