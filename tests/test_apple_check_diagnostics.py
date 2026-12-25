@@ -250,12 +250,334 @@ class AppleCheckDiagnosticsTests(unittest.TestCase):
     def test_workflow_appends_failure_only_diagnostics_without_weakening_checks(self):
         workflow=json.loads((ROOT/'.github/workflows/koe-delegator.yml').read_text())
         steps=workflow['jobs']['apple-probe']['steps']
-        self.assertEqual(steps[-2]['run'], 'python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json')
+        self.assertEqual(steps[3]['run'], 'python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json')
+        self.assertNotIn('if',steps[3])
         self.assertEqual(workflow['jobs']['apple-probe']['runs-on'], 'macos-26')
         self.assertEqual(workflow['permissions'], {'contents':'read'})
-        self.assertEqual(steps[-1]['if'], 'failure()')
-        self.assertEqual(steps[-1]['run'], 'python3 -B tools/ci/apple_check_diagnostics.py')
-        self.assertFalse(any('continue-on-error' in step or 'upload-artifact' in step.get('uses','') for step in steps))
+        self.assertFalse(steps[0]['with']['persist-credentials'])
+        self.assertEqual(steps[4]['if'], 'failure()')
+        self.assertEqual(steps[4]['run'], 'python3 -B tools/ci/apple_check_diagnostics.py')
+        self.assertFalse(any('continue-on-error' in step for step in steps))
+        condition="failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true"
+        self.assertEqual(steps[5]['if'],condition)
+        self.assertEqual(steps[6]['if'],condition+" && steps.apple-failure-bundle.outcome == 'success'")
+        self.assertEqual(steps[6]['uses'],'actions/upload-artifact@v4')
+        self.assertEqual(steps[6]['with']['retention-days'],3)
+        self.assertNotIn('include-hidden-files',steps[6]['with'])
+        self.assertEqual(diagnostics.BUNDLE_DIRECTORY,'koe-apple-failure-bundle')
+        expected={'${{ runner.temp }}/koe-apple-failure-bundle/'+name for name in ('probe-tests.log','python-regressions.log','manifest.json','toolchain.json')}
+        self.assertEqual(set(steps[6]['with']['path'].splitlines()),expected)
+        self.assertNotIn('*',steps[6]['with']['path'])
+
+
+class AppleFailureBundleTests(unittest.TestCase):
+    setUp = AppleCheckDiagnosticsTests.setUp
+    summary = AppleCheckDiagnosticsTests.summary
+    row = AppleCheckDiagnosticsTests.row
+    serialized = AppleCheckDiagnosticsTests.serialized
+
+    def context(self):
+        temp=self.repo/'runner-temp'; temp.mkdir(exist_ok=True)
+        home=self.repo/'runner-home'; home.mkdir(exist_ok=True)
+        include=self.repo/'sdk/include'; include.mkdir(parents=True,exist_ok=True)
+        (include/'Python.h').write_text('synthetic header')
+        library=self.repo/'sdk/lib'; library.mkdir(parents=True,exist_ok=True)
+        (library/'libpython3.12.dylib').write_text('synthetic library metadata only')
+        config={'INCLUDEPY':str(include),'LIBDIR':str(library),'LDLIBRARY':'libpython3.12.dylib',
+                'PYTHONFRAMEWORK':'Python','PYTHONFRAMEWORKPREFIX':str(self.repo/'frameworks'),'Py_ENABLE_SHARED':1}
+        return dict(failure=True,runner_environment='github-hosted',runner_os='macOS',runner_label='macos-26',private_repo=True,
+                    source_head='a459f862b813ec0cdef1bb0cd997ee25c6fca35e',
+                    runner_paths={'HOME':str(home),'GITHUB_WORKSPACE':str(self.repo),'RUNNER_TEMP':str(temp)},
+                    config_getter=lambda key:config[key],versions_getter=lambda:{'python':'3.12.12','macos':'26.2','swift':'6.2.3','xcode':'26.2','xcode_build':'17C52'})
+
+    def eligible_summary(self, rows):
+        path=self.summary(rows)
+        value=json.loads(path.read_text());value['environment']['os']='26.2';path.write_text(json.dumps(value))
+
+    def output(self): return self.repo/'runner-temp'/diagnostics.BUNDLE_DIRECTORY
+
+    def bundle_text(self):
+        return '\n'.join(path.read_text() for path in self.output().iterdir())
+
+    def test_only_two_failed_logs_generate_new_sanitized_fixed_files_and_manifest(self):
+        import hashlib
+        raw=(f'{self.swift}:3:9: error: cannot find "{SECRET}" in scope\n'
+             f'Authorization: Bearer {SECRET}\nauth_key={"a"*64}\n'
+             'error: undefined symbol: _Py_Initialize\n')
+        self.eligible_summary([self.row('probe-tests',raw,executed=0),
+            self.row('python-regressions',f'FAIL: test_keeps_copy (test_example.ExampleTests.test_keeps_copy)\nAssertionError: 0 != 1\nFAILED (failures=1)\ntoken={SECRET}\n'),
+            self.row('koekit-tests',SECRET),self.row('cli-replay',SECRET,status='passed')])
+        result=diagnostics.create_bundle(self.repo,**self.context())
+        self.assertEqual(result['status'],'created')
+        self.assertEqual(set(p.name for p in self.output().iterdir()),{'probe-tests.log','python-regressions.log','manifest.json','toolchain.json'})
+        manifest=json.loads((self.output()/'manifest.json').read_text())
+        self.assertEqual(set(manifest),{'schema','source_head','checkout_head','logs'})
+        self.assertEqual(manifest['checkout_head'],HEAD)
+        self.assertEqual(manifest['source_head'],'a459f862b813ec0cdef1bb0cd997ee25c6fca35e')
+        self.assertEqual([r['check'] for r in manifest['logs']],['probe-tests','python-regressions'])
+        self.assertEqual(manifest['logs'][0]['original_sha256'],hashlib.sha256(raw.encode()).hexdigest())
+        self.assertTrue(manifest['logs'][0]['observations']['compiler_error'])
+        self.assertEqual(manifest['logs'][1]['observations']['unittest_failures'],1)
+        self.assertEqual(set(manifest['logs'][0]),{'check','file','original_sha256','original_bytes','original_lines','retained_lines','truncated','observations'})
+        for forbidden in (SECRET,'a'*64,str(self.repo),'Authorization: Bearer '+SECRET): self.assertNotIn(forbidden,self.bundle_text())
+        self.assertIn('0 != 1',(self.output()/'python-regressions.log').read_text())
+        self.assertIn('_Py_Initialize',(self.output()/'probe-tests.log').read_text())
+
+    def test_hosted_private_failure_and_exact_macos26_conditions_are_all_required(self):
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        from unittest.mock import Mock
+        for changes in ({'failure':False},{'runner_environment':'self-hosted'},{'runner_os':'Linux'},
+                        {'runner_label':'macos-27'},{'private_repo':False}):
+            with self.subTest(changes=changes):
+                context=self.context();context.update(changes)
+                getter=Mock(side_effect=AssertionError('must not collect'))
+                context['config_getter']=getter;context['versions_getter']=getter
+                result=diagnostics.create_bundle(self.repo,**context)
+                self.assertEqual(result['reason'],'BUNDLE_CONDITIONS_NOT_MET')
+                self.assertFalse(self.output().exists());getter.assert_not_called()
+        value=json.loads((self.evidence/'ci-apple.json').read_text());value['environment']['os']='27.0';(self.evidence/'ci-apple.json').write_text(json.dumps(value))
+        self.assertEqual(diagnostics.create_bundle(self.repo,**self.context())['reason'],'BUNDLE_CONDITIONS_NOT_MET')
+        self.assertFalse(self.output().exists())
+
+    def test_passed_or_other_checks_do_not_create_a_bundle(self):
+        self.eligible_summary([self.row('probe-tests','error: marker',status='passed'),self.row('koekit-tests','error: marker')])
+        result=diagnostics.create_bundle(self.repo,**self.context())
+        self.assertEqual(result['reason'],'NO_ELIGIBLE_FAILED_LOGS')
+        self.assertFalse(self.output().exists())
+
+    def test_log_traversal_link_and_partial_success_never_publish_a_bundle(self):
+        linked=self.evidence/'linked.log';linked.symlink_to(self.swift)
+        for path in ('.koe-evidence/../tests/test_example.py','.koe-evidence/linked.log',str(self.swift)):
+            with self.subTest(path=path):
+                self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n'),
+                    dict(name='python-regressions',status='failed',evidence=path)])
+                result=diagnostics.create_bundle(self.repo,**self.context())
+                self.assertEqual(result['status'],'unavailable')
+                self.assertFalse(self.output().exists())
+
+    def test_unknown_binary_or_unsafe_context_declines_without_any_files(self):
+        for raw in (SECRET+'\n','error: text\x00'+SECRET,'error: text\x1b]52;'+SECRET):
+            with self.subTest(raw_kind=raw[:5]):
+                self.eligible_summary([self.row('probe-tests',raw)])
+                result=diagnostics.create_bundle(self.repo,**self.context())
+                self.assertEqual(result['reason'],'UNSAFE_LOG')
+                self.assertFalse(self.output().exists())
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();context['runner_paths']['RUNNER_TEMP']=str(self.repo/'runner-temp/../runner-temp')
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'BUNDLE_CONTEXT_UNSAFE')
+        self.assertFalse(self.output().exists())
+
+    def test_head_tail_truncation_is_bounded_and_keeps_both_failure_regions(self):
+        raw='error: first marker\n'+('error: no member named _Py_Initialize in struct PyObject\n'*6000)+'error: final marker\n'
+        self.eligible_summary([self.row('probe-tests',raw)])
+        result=diagnostics.create_bundle(self.repo,**self.context())
+        self.assertEqual(result['status'],'created')
+        copy=self.output()/'probe-tests.log';data=copy.read_bytes();text=data.decode()
+        self.assertLessEqual(len(data),diagnostics.BUNDLE_MAX_BYTES)
+        self.assertLessEqual(len(text.splitlines()),diagnostics.BUNDLE_MAX_LINES)
+        self.assertIn('first',text);self.assertIn('final',text)
+        manifest=json.loads((self.output()/'manifest.json').read_text())
+        self.assertTrue(manifest['logs'][0]['truncated'])
+
+    def test_toolchain_has_only_six_config_keys_normalized_paths_and_real_exists_values(self):
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();seen=[];getter=context['config_getter']
+        def config(key): seen.append(key);return getter(key)
+        context['config_getter']=config
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+        toolchain=json.loads((self.output()/'toolchain.json').read_text())
+        self.assertEqual(set(toolchain),{'schema','versions','sysconfig','candidates'})
+        self.assertEqual(set(toolchain['sysconfig']),{'INCLUDEPY','LIBDIR','LDLIBRARY','PYTHONFRAMEWORK','PYTHONFRAMEWORKPREFIX','Py_ENABLE_SHARED'})
+        self.assertEqual(seen,['INCLUDEPY','LIBDIR','LDLIBRARY','PYTHONFRAMEWORK','PYTHONFRAMEWORKPREFIX','Py_ENABLE_SHARED'])
+        self.assertTrue(toolchain['candidates']['include_python_h']['exists'])
+        self.assertTrue(toolchain['candidates']['library']['exists'])
+        self.assertFalse(toolchain['candidates']['framework']['exists'])
+        self.assertNotIn(str(self.repo),json.dumps(toolchain))
+        self.assertEqual(toolchain['versions']['python'],'3.12.12')
+
+    def test_existing_output_or_symlink_temp_is_never_overwritten_or_uploaded(self):
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();self.output().mkdir();old=self.output()/'old.log';old.write_text(SECRET)
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'BUNDLE_OUTPUT_EXISTS')
+        self.assertEqual(old.read_text(),SECRET)
+        import shutil
+        shutil.rmtree(self.output());temp=self.repo/'runner-temp';saved=self.repo/'real-temp';temp.rename(saved);temp.symlink_to(saved,target_is_directory=True)
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'BUNDLE_CONTEXT_UNSAFE')
+
+
+    def test_cli_bundle_preserves_console_and_reports_success_only_after_generation(self):
+        import io
+        from unittest.mock import patch
+        self.eligible_summary([self.row('probe-tests',f'{self.swift}:3:9: error: cannot find "{SECRET}" in scope\n')])
+        context=self.context();output=io.StringIO()
+        args=['--repo',str(self.repo),'--bundle','--failure','--runner-environment','github-hosted',
+              '--runner-os','macOS','--runner-label','macos-26','--private-repo','true','--source-head',context['source_head']]
+        with patch.object(diagnostics,'selected_runner_paths',return_value=context['runner_paths']), \
+             patch.object(diagnostics.sysconfig,'get_config_var',side_effect=context['config_getter']), \
+             patch.object(diagnostics,'collect_versions',side_effect=context['versions_getter']),patch('sys.stdout',output):
+            code=diagnostics.main(args)
+        self.assertEqual(code,0)
+        result=json.loads(output.getvalue());self.serialized(result)
+        self.assertEqual(result['checkout_head'],HEAD)
+        self.assertEqual(result['bundle']['status'],'created')
+        self.assertEqual(result['failures'][0]['check'],'probe-tests')
+
+    def test_cli_declines_public_repo_and_reads_only_three_runner_path_keys(self):
+        import io
+        from unittest.mock import patch
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        output=io.StringIO()
+        with patch.object(diagnostics.sysconfig,'get_config_var',side_effect=AssertionError('not allowed')),patch('sys.stdout',output):
+            code=diagnostics.main(['--repo',str(self.repo),'--bundle','--failure','--runner-environment','github-hosted',
+                '--runner-os','macOS','--runner-label','macos-26','--private-repo','false'])
+        self.assertEqual(code,1)
+        result=json.loads(output.getvalue());self.serialized(result)
+        self.assertEqual(result['bundle']['reason'],'BUNDLE_CONDITIONS_NOT_MET')
+        seen=[]
+        class SelectedKeys:
+            def get(self,key,default):
+                if key not in ('HOME','GITHUB_WORKSPACE','RUNNER_TEMP'): raise AssertionError('extra environment key')
+                seen.append(key);return '/synthetic/'+key
+        diagnostics.selected_runner_paths(SelectedKeys())
+        self.assertEqual(seen,['HOME','GITHUB_WORKSPACE','RUNNER_TEMP'])
+
+    def test_candidate_exists_changes_when_the_synthetic_library_is_removed(self):
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();(self.repo/'sdk/lib/libpython3.12.dylib').unlink()
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+        toolchain=json.loads((self.output()/'toolchain.json').read_text())
+        self.assertFalse(toolchain['candidates']['library']['exists'])
+        self.assertTrue(toolchain['candidates']['include_python_h']['exists'])
+
+
+    def test_byte_and_line_boundaries_are_both_enforced(self):
+        import shutil
+        context=self.context()
+        for line_count in (1999,2000,2001):
+            with self.subTest(lines=line_count):
+                self.eligible_summary([self.row('probe-tests','error: value 1\n'*line_count)])
+                self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+                manifest=json.loads((self.output()/'manifest.json').read_text())
+                self.assertEqual(manifest['logs'][0]['truncated'],line_count > 2000)
+                self.assertLessEqual(len((self.output()/'probe-tests.log').read_text().splitlines()),2000)
+                shutil.rmtree(self.output())
+        raw='error: first marker\n'+('error: '+('expected actual '*100)+'\n')*500+'error: final marker\n'
+        self.eligible_summary([self.row('probe-tests',raw)])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+        data=(self.output()/'probe-tests.log').read_bytes()
+        self.assertLessEqual(len(data),256*1024);self.assertIn(b'first',data);self.assertIn(b'final',data)
+        self.assertTrue(json.loads((self.output()/'manifest.json').read_text())['logs'][0]['truncated'])
+
+    def test_oversized_input_duplicate_failed_rows_and_invalid_utf8_never_publish(self):
+        context=self.context()
+        self.eligible_summary([self.row('probe-tests','x'*(diagnostics.BUNDLE_INPUT_BYTES+1))])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'LOG_TOO_LARGE')
+        self.assertFalse(self.output().exists())
+        row=self.row('probe-tests','error: value 1\n');self.eligible_summary([row,row])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'SUMMARY_INVALID')
+        self.assertFalse(self.output().exists())
+        self.eligible_summary([row]);(self.evidence/'probe-tests.log').write_bytes(b'error: \xff')
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'UNSAFE_LOG')
+        self.assertFalse(self.output().exists())
+
+    def test_structured_toolchain_never_hides_unknown_text_and_actual_os_is_checked(self):
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();original=context['config_getter']
+        context['config_getter']=lambda key: SECRET if key in ('LDLIBRARY','PYTHONFRAMEWORK') else original(key)
+        versions=context['versions_getter']();versions['message']=SECRET;versions['python']=SECRET
+        context['versions_getter']=lambda:versions
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+        self.assertNotIn(SECRET,self.bundle_text())
+        toolchain=json.loads((self.output()/'toolchain.json').read_text())
+        self.assertIsNone(toolchain['versions']['python']);self.assertNotIn('message',toolchain['versions'])
+        self.assertIsNone(toolchain['candidates']['library']['exists'])
+        import shutil
+        shutil.rmtree(self.output());versions['macos']='27.0.1'
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'BUNDLE_CONDITIONS_NOT_MET')
+        self.assertFalse(self.output().exists())
+
+    def test_executed_zero_is_not_used_to_invent_a_compiler_failure(self):
+        self.eligible_summary([self.row('python-regressions','FAIL: test_keeps_copy (test_example.ExampleTests.test_keeps_copy)\nAssertionError: 0 != 1\nFAILED (failures=1)\n',executed=0)])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**self.context())['status'],'created')
+        observations=json.loads((self.output()/'manifest.json').read_text())['logs'][0]['observations']
+        self.assertFalse(observations['compiler_error']);self.assertEqual(observations['unittest_failures'],1)
+
+    def test_source_snippets_commands_and_unlabelled_secret_words_are_not_uploaded(self):
+        raw=(f'{self.swift}:3:9: error: cannot find {SECRET} in scope\n'
+             f'  3 | let value = "{SECRET}"\n'
+             f'Failed frontend command: cd /private/{SECRET} --token={SECRET}\n'
+             f'AssertionError: "{SECRET}" != "secret"\n')
+        self.eligible_summary([self.row('probe-tests',raw)])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**self.context())['status'],'created')
+        text=(self.output()/'probe-tests.log').read_text()
+        self.assertNotIn(SECRET,text);self.assertNotIn('let value',text);self.assertNotIn('/private/',text)
+        self.assertIn('SOURCE_CONTEXT_REDACTED',text);self.assertIn('COMMAND_REDACTED',text)
+        self.assertNotIn('"secret"',text)
+
+    def test_output_write_failure_removes_only_new_owned_files(self):
+        from unittest.mock import patch
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        context=self.context();real_open=diagnostics.os.open
+        def fail(name,flags,*args,**kwargs):
+            if name == 'toolchain.json': raise OSError('synthetic disk fault '+SECRET)
+            return real_open(name,flags,*args,**kwargs)
+        with patch.object(diagnostics.os,'open',side_effect=fail):
+            result=diagnostics.create_bundle(self.repo,**context)
+        self.assertEqual(result['status'],'unavailable');self.assertFalse(self.output().exists())
+        self.serialized(result)
+
+
+    def test_quoted_paths_are_normalized_once_and_hex_and_parameter_values_are_masked(self):
+        context=self.context();hex_value='0123456789abcdef'*2
+        raw=(f'FAIL: test_keeps_copy (test_example.ExampleTests.test_keeps_copy)\n'
+             f'  File "{self.python}", line 4, in test_keeps_copy\n'
+             f'  File "{context["runner_paths"]["HOME"]}/{SECRET}/{hex_value}/Python.h", line 1\n'
+             f'✘ Test case passing 1 argument value → 7654321 to keepsExistingCopy() started.\n'
+             'AssertionError: 0 != 1\n')
+        self.eligible_summary([self.row('python-regressions',raw)])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['status'],'created')
+        text=(self.output()/'python-regressions.log').read_text()
+        self.assertIn('<WORKSPACE>/tests/test_example.py',text)
+        self.assertNotIn('<WORKSPACE><ABS>',text)
+        self.assertNotIn(hex_value,text);self.assertNotIn(SECRET,text);self.assertNotIn('7654321',text)
+        self.assertIn('PARAMETER_CASE_REDACTED',text)
+
+    def test_version_collector_uses_only_fixed_version_commands_and_emits_no_raw_output(self):
+        from unittest.mock import patch
+        output=[subprocess.CompletedProcess([],0,'Apple Swift version 6.2.3\n'+SECRET,'private '+SECRET),
+                subprocess.CompletedProcess([],0,'Xcode 26.2\nBuild version 17C52\n'+SECRET,'private '+SECRET)]
+        with patch.object(diagnostics.subprocess,'run',side_effect=output) as run, \
+             patch.object(diagnostics.platform,'python_version',return_value='3.12.12'), \
+             patch.object(diagnostics.platform,'mac_ver',return_value=('26.2',(),'')):
+            versions=diagnostics.collect_versions()
+        self.assertEqual(versions,{'python':'3.12.12','macos':'26.2','swift':'6.2.3','xcode':'26.2','xcode_build':'17C52'})
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [['/usr/bin/xcrun','swift','--version'],['/usr/bin/xcodebuild','-version']])
+        self.assertNotIn(SECRET,json.dumps(versions))
+
+    def test_invalid_sha_or_unsafe_config_never_enters_a_manifest(self):
+        context=self.context()
+        self.eligible_summary([self.row('probe-tests','error: undefined symbol: _Py_Initialize\n')])
+        bad=dict(context,source_head=SECRET)
+        self.assertEqual(diagnostics.create_bundle(self.repo,**bad)['reason'],'BUNDLE_CONTEXT_UNSAFE')
+        self.assertFalse(self.output().exists())
+        original=context['config_getter'];context['config_getter']=lambda key: '/synthetic/../'+SECRET if key == 'INCLUDEPY' else original(key)
+        self.assertEqual(diagnostics.create_bundle(self.repo,**context)['reason'],'UNSAFE_TOOLCHAIN')
+        self.assertFalse(self.output().exists())
+
+
+    def test_repository_referenced_compiler_symbols_survive_but_literal_forgery_does_not(self):
+        source=self.repo/'tools/p0/ReadOnlyLauncher.m';source.parent.mkdir(parents=True)
+        source.write_text('void synthetic(void) { Py_SetProgramName(); }\nconst char *payload = "Py_'+SECRET+'";\nint x=\'Py_'+SECRET+'\';\n')
+        raw=(f'{source}:1:3: error: call to undeclared identifier \'Py_SetProgramName\'\n'
+             f'{source}:2:3: error: cannot find \'Py_{SECRET}\' in scope\n')
+        self.eligible_summary([self.row('python-regressions',raw)])
+        self.assertEqual(diagnostics.create_bundle(self.repo,**self.context())['status'],'created')
+        text=(self.output()/'python-regressions.log').read_text()
+        self.assertIn('Py_SetProgramName',text)
+        self.assertIn('ReadOnlyLauncher.m',text)
+        self.assertNotIn(SECRET,text)
+        self.assertNotIn('const char',text)
 
 
 if __name__ == '__main__': unittest.main()

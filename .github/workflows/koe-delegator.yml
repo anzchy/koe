@@ -24,7 +24,9 @@
         {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
         {"run": "command -v xcodegen >/dev/null || brew install xcodegen"},
         {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"},
-        {"name": "Sanitized Apple failure diagnostics", "if": "failure()", "run": "python3 -B tools/ci/apple_check_diagnostics.py"}
+        {"name": "Sanitized Apple failure diagnostics", "if": "failure()", "run": "python3 -B tools/ci/apple_check_diagnostics.py"},
+        {"id": "apple-failure-bundle", "name": "Build redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true", "run": "python3 -B tools/ci/apple_check_diagnostics.py --bundle --failure --runner-environment github-hosted --runner-os macOS --runner-label macos-26 --private-repo true --source-head \"${{ github.event.pull_request.head.sha || github.sha }}\""},
+        {"name": "Upload redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true && steps.apple-failure-bundle.outcome == 'success'", "uses": "actions/upload-artifact@v4", "with": {"name": "koe-apple-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}", "path": "${{ runner.temp }}/koe-apple-failure-bundle/probe-tests.log\n${{ runner.temp }}/koe-apple-failure-bundle/python-regressions.log\n${{ runner.temp }}/koe-apple-failure-bundle/manifest.json\n${{ runner.temp }}/koe-apple-failure-bundle/toolchain.json", "retention-days": 3, "if-no-files-found": "error"}}
       ]
     }
   }
