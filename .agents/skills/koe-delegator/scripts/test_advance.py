@@ -65,6 +65,37 @@ class Advance(unittest.TestCase):
         live=pr();live["statusCheckRollup"]=[dict(name="unrelated",conclusion="SUCCESS")]
         with self.assertRaises(AdvanceError):make_plan(value,"task-12",live,records())
 
+    def test_required_ci_all_same_name_runs_must_pass(self):
+        live=pr()
+        live["statusCheckRollup"]=[dict(name="product-tests",conclusion="FAILURE"),dict(name="product-tests",conclusion="SUCCESS")]
+        with self.assertRaises(AdvanceError):make_plan(state(),"task-12",live,records())
+
+    def test_nonrequired_skipped_is_not_a_failure(self):
+        live=pr();live["statusCheckRollup"].append(dict(name="apple-probe",conclusion="SKIPPED"))
+        self.assertEqual(len(make_plan(state(),"task-12",live,records())),5)
+        for conclusion in ("FAILURE","CANCELLED","TIMED_OUT","ACTION_REQUIRED","PENDING",None):
+            live["statusCheckRollup"][-1]["conclusion"]=conclusion
+            with self.assertRaises(AdvanceError):make_plan(state(),"task-12",live,records())
+
+    def test_required_skipped_cannot_pass(self):
+        live=pr();live["statusCheckRollup"][0]["conclusion"]="SKIPPED"
+        with self.assertRaises(AdvanceError):make_plan(state(),"task-12",live,records())
+
+    def test_existing_dispatch_or_audit_wins_over_stale_ready_status(self):
+        value=state();value["tasks"]["task-13"]=dict(issue=13,status="ready")
+        rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[]))]
+        for kind in ("dispatch","audit"):
+            for status in ("pending","running","completed","uncertain"):
+                value["actions"]={"old":dict(task_id="task-13",kind=kind,status=status)}
+                self.assertEqual(eligible_successors(value,rows),[])
+
+    def test_canonical_status_overrides_stale_phase(self):
+        rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[]))]
+        value=state();value["tasks"]["task-13"]=dict(issue=13,status="working",phase="ready")
+        self.assertEqual(eligible_successors(value,rows),[])
+        value["tasks"]["task-13"].update(status="ready",phase="working")
+        self.assertEqual(eligible_successors(value,rows),[13])
+
     def test_fail_closed(self):
         cases=[]
         v=state();v["authorization"]["merge_spec"]=False;cases.append((v,pr(),records()))
@@ -114,10 +145,11 @@ class Advance(unittest.TestCase):
 
 
 class RuntimeIntegration(unittest.TestCase):
-    def make_store(self, root):
+    def make_store(self, root, issues=None):
         import hashlib,json
         from runtime import RunStore
         value=state()
+        if issues is not None:value["scope"]["issues"]=issues
         metadata=copy.deepcopy(value["tasks"]["task-12"])
         metadata["reports"]=[]
         metadata["source"]=dict(cwd=str(root))
@@ -162,7 +194,7 @@ class RuntimeIntegration(unittest.TestCase):
         from advance import advance_once
         with tempfile.TemporaryDirectory() as t:
             store,plan=self.make_store(Path(t));g=FakeGH()
-            store.register_task("task-13",dict(issue=13,phase="ready",dispatch=dict(event_id="task13-r1")))
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
             g.rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=1,nodes=[dict(number=12,state="CLOSED")]))]
             for index,action in enumerate(plan):advance_once(store,action["id"],"owner-"+str(index),g,execute=True)
             actions=store.load()["actions"]
@@ -177,7 +209,7 @@ class RuntimeIntegration(unittest.TestCase):
         import types,sys
         with tempfile.TemporaryDirectory() as t:
             store,plan=self.make_store(Path(t));g=FakeGH();calls=[]
-            store.register_task("task-13",dict(issue=13,phase="ready",dispatch=dict(event_id="task13-r1")))
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
             g.rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=1,nodes=[dict(number=12,state="CLOSED")]))]
             def dispatch(payload,ledger,owner):
                 calls.append(payload["task_id"])
@@ -197,7 +229,7 @@ class RuntimeIntegration(unittest.TestCase):
         from runtime import RunStore
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);store,plan=self.make_store(root);g=FakeGH();calls=[]
-            store.register_task("task-13",dict(issue=13,phase="ready",dispatch=dict(event_id="task13-r1")))
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
             g.rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=1,nodes=[dict(number=12,state="CLOSED")]))]
             for i,a in enumerate(plan):advance_once(store,a["id"],"old-"+str(i),g,True)
             store=RunStore(root/"state")
@@ -208,6 +240,137 @@ class RuntimeIntegration(unittest.TestCase):
                 result=advance_run(store,"task-12",g,"resumed",True)
             self.assertEqual(calls,["task-13"])
             self.assertEqual(result["status"],"completed")
+            self.assertEqual(sum(x[:2]==["pr","merge"] for x in g.writes),1)
+
+
+    def test_real_update_status_controls_eligibility(self):
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t))
+            store.register_task("task-13",dict(issue=13,status="working",phase="ready"))
+            rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[]))]
+            self.assertEqual(eligible_successors(store.load(),rows),[])
+            store.update_task("task-13",dict(status="ready"))
+            self.assertEqual(eligible_successors(store.load(),rows),[13])
+            for status in ("dispatched","working","inflight","done","blocked"):
+                store.update_task("task-13",dict(status=status))
+                self.assertEqual(eligible_successors(store.load(),rows),[])
+
+    def test_late_missing_successor_config_creates_no_partial_dispatch(self):
+        from advance import advance_once
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t),[12,13,14]);g=FakeGH()
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
+            for number in (13,14):
+                g.rows.append(dict(number=number,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[])))
+            for index,action in enumerate(plan[:-1]):advance_once(store,action["id"],"owner-"+str(index),g,True)
+            with self.assertRaises(AdvanceError):advance_once(store,plan[-1]["id"],"schedule-owner",g,True)
+            final=store.load()
+            self.assertNotIn("task-13.dispatch",final["actions"])
+            self.assertEqual(final["actions"][plan[-1]["id"]]["status"],"blocked")
+
+    def test_dispatch_preflight_blocked_stops_drain_and_cli_nonzero(self):
+        from advance import advance_run
+        import advance,types,sys,io,contextlib
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t));g=FakeGH()
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
+            g.rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[]))]
+            def dispatch(payload,ledger,owner):
+                ledger.claim(payload["action_id"],owner);ledger.block(payload["action_id"],owner,"preflight")
+                return dict(state="blocked")
+            with patch.dict(sys.modules,{"dispatch":types.SimpleNamespace(execute_dispatch=dispatch)}):
+                result=advance_run(store,"task-12",g,"runner",True)
+                self.assertEqual(result["status"],"blocked")
+                self.assertNotIn("task-13.dispatch",result["completed_actions"])
+                with patch.object(sys,"argv",["advance.py","--store",str(Path(t)/"state"),"--task","task-12","--execute"]),patch("runtime.RunStore",return_value=store),patch.object(advance,"GitHub",return_value=g),contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(advance.main(),1)
+
+    def test_unsettled_dispatch_is_not_recorded_completed(self):
+        from advance import advance_run
+        import types,sys
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t));g=FakeGH()
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dict(event_id="task13-r1")))
+            g.rows=[dict(number=13,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=0,nodes=[]))]
+            def dispatch(payload,ledger,owner):
+                ledger.claim(payload["action_id"],owner)
+                return dict(state="delivery_uncertain")
+            with patch.dict(sys.modules,{"dispatch":types.SimpleNamespace(execute_dispatch=dispatch)}):
+                result=advance_run(store,"task-12",g,"runner",True)
+            self.assertEqual(result["status"],"blocked")
+            self.assertNotIn("task-13.dispatch",result["completed_actions"])
+            self.assertEqual(store.load()["actions"]["task-13.dispatch"]["status"],"running")
+
+    def test_audit_action_uses_readonly_dispatch_bridge(self):
+        from advance import advance_once
+        import types,sys
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t));calls=[]
+            metadata=store.load()["tasks"]["task-12"]
+            action=dict(id="task-12.audit",task_id="task-12",kind="audit",payload=dict(read_only=True,write_set=[],read_strategy="git_objects",subject=dict(cwd="/synthetic",base=BASE,head=HEAD)))
+            event=dict(id="audit-event",task_id="task-12",attempt="r1",base=BASE,head=HEAD,source=metadata["source"])
+            store.accept_event(event,[action])
+            def dispatch(payload,ledger,owner):
+                calls.append(payload);ledger.claim(payload["action_id"],owner)
+                ledger.complete(payload["action_id"],owner,dict(started=True))
+                return dict(started=True)
+            with patch.dict(sys.modules,{"dispatch":types.SimpleNamespace(execute_dispatch=dispatch)}):
+                self.assertEqual(advance_once(store,action["id"],"auditor",None,True),dict(started=True))
+            self.assertTrue(calls[0]["read_only"])
+            self.assertEqual(store.load()["actions"][action["id"]]["status"],"completed")
+
+
+    def test_parallel_predecessors_do_not_redispatch_inflight_child(self):
+        from advance import advance_once
+        from runtime import RunStore
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);store,plan=self.make_store(root,[12,13,14,15]);g=FakeGH()
+            store.register_task("task-13",dict(issue=13,status="done"))
+            store.register_task("task-14",dict(issue=14,status="ready",dispatch=dict(event_id="task14-r1")))
+            store.register_task("task-15",dict(issue=15,status="ready",dispatch=dict(event_id="task15-r1")))
+            # Predecessor13 schedules and completes child14 dispatch while issue14
+            # remains OPEN, unassigned, with stale ready task metadata.
+            first_schedule=dict(id="task-13.schedule.first",task_id="task-13",kind="schedule",payload={})
+            first_event=dict(id="first-schedule",task_id="task-13")
+            store.accept_event(first_event,[first_schedule])
+            store.claim(first_schedule["id"],"first-scheduler")
+            store.complete(first_schedule["id"],"first-scheduler",{})
+            child=dict(id="task-14.dispatch",task_id="task-14",kind="dispatch",depends_on=[first_schedule["id"]],payload=dict(event_id="task14-r1"))
+            store.accept_event(dict(id="child14-ready",task_id="task-14"),[child])
+            store.claim(child["id"],"implementor")
+            store.complete(child["id"],"implementor",dict(started=True))
+            self.assertEqual(store.load()["tasks"]["task-14"]["status"],"ready")
+            # After predecessor12 finishes, both14 and15 look ready on GitHub.
+            for number in (14,15):
+                g.rows.append(dict(number=number,parent=dict(number=10),assignees=[],labels=[dict(name="ready-for-agent")],blockedBy=dict(totalCount=2,nodes=[dict(number=12,state="CLOSED"),dict(number=13,state="CLOSED")])))
+            for index,action in enumerate(plan):advance_once(store,action["id"],"second-"+str(index),g,True)
+            state_after=RunStore(root/"state").load()
+            self.assertIn("task-15.dispatch",state_after["actions"])
+            self.assertEqual(state_after["actions"]["task-14.dispatch"]["depends_on"],[first_schedule["id"]])
+            self.assertEqual(state_after["actions"]["task-14.dispatch"]["status"],"completed")
+
+    def test_merge_readback_gate_error_stays_uncertain_then_reconciles(self):
+        from advance import advance_once,reconcile_pending
+        from unittest.mock import patch
+        class ReadbackGH(FakeGH):
+            fail_gate=True
+            def pr(self,number):
+                if self.value["state"]=="MERGED" and self.fail_gate:
+                    raise AdvanceError("UNEXPECTED_MERGE_STRATEGY")
+                return super().pr(number)
+        with tempfile.TemporaryDirectory() as t:
+            store,plan=self.make_store(Path(t));g=ReadbackGH()
+            with patch("runtime.time.time",return_value=1000):
+                with self.assertRaises(UncertainError):advance_once(store,plan[0]["id"],"first",g,True)
+            self.assertEqual(store.load()["actions"][plan[0]["id"]]["status"],"running")
+            with patch("runtime.time.time",return_value=1400):store.recover()
+            self.assertEqual(store.load()["actions"][plan[0]["id"]]["status"],"uncertain")
+            g.fail_gate=False
+            reconcile_pending(store,g,"task-12")
+            self.assertEqual(store.load()["actions"][plan[0]["id"]]["status"],"completed")
             self.assertEqual(sum(x[:2]==["pr","merge"] for x in g.writes),1)
 
 

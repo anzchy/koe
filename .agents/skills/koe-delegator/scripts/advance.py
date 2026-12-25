@@ -118,9 +118,14 @@ def live_ready(state, task_id, pr, reports):
     require(checks, "LIVE_CI_MISSING")
     required_ci = task.get("required_ci")
     require(isinstance(required_ci, list) and required_ci and all(isinstance(n, str) and n.strip() for n in required_ci), "REQUIRED_CI_NAMES_MISSING")
-    statuses = {c.get("name", c.get("context")): c.get("conclusion", c.get("state")) for c in checks}
+    statuses = {}
+    for check in checks:
+        name = check.get("name", check.get("context"))
+        statuses.setdefault(name, []).append(check.get("conclusion", check.get("state")))
     require(set(required_ci) <= set(statuses), "REQUIRED_CI_NOT_PRESENT")
-    require(all(c.get("conclusion", c.get("state")) == "SUCCESS" for c in checks), "LIVE_CI_NOT_PASS")
+    for name, conclusions in statuses.items():
+        allowed = {"SUCCESS"} if name in required_ci else {"SUCCESS", "SKIPPED"}
+        require(all(conclusion in allowed for conclusion in conclusions), "LIVE_CI_NOT_PASS")
     require(pr.get("reviewDecision", "") in {"", "APPROVED"}, "GITHUB_REVIEW_NOT_APPROVED")
     if pr["state"] == "OPEN":
         require(pr.get("mergeable") == "MERGEABLE" and pr.get("mergeStateStatus") == "CLEAN", "PR_NOT_CLEAN")
@@ -197,6 +202,17 @@ def action_predecessors(state, action):
         require(state["actions"].get(predecessor, {}).get("status") == "completed", "PREDECESSOR_NOT_COMPLETE")
 
 
+
+def issue_has_dispatch(state, issue):
+    # The durable action wins over stale task status and delayed GitHub assignment.
+    # Pending or blocked reservations also need reconciliation, not a second send.
+    return any(
+        action.get("kind") in {"dispatch", "audit"}
+        and action.get("status") in {"pending", "running", "completed", "uncertain", "blocked"}
+        and state["tasks"].get(action.get("task_id"), {}).get("issue") == issue
+        for action in state["actions"].values()
+    )
+
 def eligible_successors(state, issue_rows):
     scope = state["scope"]
     result = []
@@ -210,7 +226,9 @@ def eligible_successors(state, issue_rows):
             continue
         if any(n["state"] != "CLOSED" for n in blockers["nodes"]):
             continue
-        if any(t.get("issue") == n and t.get("phase") not in {"pending", "ready"} for t in state["tasks"].values()):
+        if issue_has_dispatch(state, n):
+            continue
+        if any(t.get("issue") == n and t.get("status") not in {"pending", "ready"} for t in state["tasks"].values()):
             continue
         result.append(n)
     return sorted(result)
@@ -238,10 +256,16 @@ def execute_action(state, action, gh, reports):
             gh.command(["pr", "ready", str(task["pr"]), "--repo", scope["repo"]])
         gh.command(["pr", "merge", str(task["pr"]), "--repo", scope["repo"], "--merge",
                     "--match-head-commit", task["head"]])
-        after = gh.pr(task["pr"])
-        if after["state"] != "MERGED" or after["headRefOid"] != task["head"]:
-            raise UncertainError("MERGE_NOT_CONFIRMED")
-        return {"merge_commit": after["mergeCommit"]["oid"]}
+        try:
+            after = gh.pr(task["pr"])
+            if after["state"] != "MERGED" or after["headRefOid"] != task["head"]:
+                raise UncertainError("MERGE_NOT_CONFIRMED")
+            live_ready(state, task_id, after, reports)
+            return {"merge_commit": after["mergeCommit"]["oid"]}
+        except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+            # The external mutation may have completed even if parsing or any
+            # subsequent read-back gate failed. Preserve its lease for reconciliation.
+            raise UncertainError("MERGE_READBACK_UNCONFIRMED") from None
     require(pr["state"] == "MERGED", "MERGE_NOT_CONFIRMED")
     if kind == "verify_merge":
         merge = pr["mergeCommit"]["oid"]
@@ -284,9 +308,9 @@ def advance_once(store, action_id, owner, gh, execute=False):
     """Plan is read-only. Execute persists a claim before any external mutation."""
     state = store.load()
     action = state["actions"][action_id]
-    if action["kind"] == "dispatch":
+    if action["kind"] in {"dispatch", "audit"}:
         if not execute:
-            return {"mode": "dry_run", "action": "dispatch", "requires_preflight": True}
+            return {"mode": "dry_run", "action": action["kind"], "requires_preflight": True}
         from dispatch import execute_dispatch
         payload = dict(action["payload"], action_id=action["id"], task_id=action["task_id"])
         return execute_dispatch(payload, store, owner)
@@ -299,29 +323,44 @@ def advance_once(store, action_id, owner, gh, execute=False):
     store.claim(action_id, owner)
     try:
         result = execute_action(store.load(), action, gh, reports)
+        if action["payload"].get("stage") == "schedule_successors":
+            current = store.load()
+            followups = []
+            # Validate the complete successor set before writing the first event.
+            for issue in result["eligible_issues"]:
+                if issue_has_dispatch(current, issue):
+                    continue
+                candidates = [(task_id, task) for task_id, task in current["tasks"].items()
+                              if task.get("issue") == issue and task.get("status") in {"pending", "ready"}
+                              and isinstance(task.get("dispatch"), dict) and task["dispatch"]]
+                require(len(candidates) == 1, "SUCCESSOR_DISPATCH_NOT_CONFIGURED")
+                child_id, child = candidates[0]
+                next_action = {"id": f"{child_id}.dispatch", "task_id": child_id, "kind": "dispatch",
+                               "depends_on": [action_id],
+                               "payload": dict(child["dispatch"], task_id=child_id,
+                                               action_id=f"{child_id}.dispatch")}
+                event = {"id": action_id + ".ready." + child_id,
+                         "task_id": child_id, "kind": "successors_ready"}
+                event.update({k: child[k] for k in ("attempt", "source", "base", "head") if k in child})
+                followups.append((issue, event, next_action))
+            for issue, event, next_action in followups:
+                if issue_has_dispatch(store.load(), issue):
+                    continue
+                # Follow-up is durable before completion, so recovery cannot lose it.
+                try:
+                    store.accept_event(event, [next_action])
+                except ValueError:
+                    # Another predecessor can reserve this issue after our read.
+                    # Its existing immutable dispatch remains authoritative.
+                    if not issue_has_dispatch(store.load(), issue):
+                        raise
+        store.complete(action_id, owner, result)
     except UncertainError:
         # Retain the external lease. recover() will require read-back reconciliation.
         raise
-    except (AdvanceError, ReportError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, OSError):
         store.block(action_id, owner, "GATE_BLOCKED")
         raise
-    if action["payload"].get("stage") == "schedule_successors":
-        current = store.load()
-        for issue in result["eligible_issues"]:
-            candidates = [(task_id, task) for task_id, task in current["tasks"].items()
-                          if task.get("issue") == issue and task.get("dispatch")]
-            require(len(candidates) == 1, "SUCCESSOR_DISPATCH_NOT_CONFIGURED")
-            child_id, child = candidates[0]
-            next_action = {"id": f"{child_id}.dispatch", "task_id": child_id, "kind": "dispatch",
-                           "depends_on": [action_id],
-                           "payload": dict(child["dispatch"], task_id=child_id,
-                                           action_id=f"{child_id}.dispatch")}
-            event = {"id": action_id + ".ready." + child_id,
-                     "task_id": child_id, "kind": "successors_ready"}
-            event.update({k: child[k] for k in ("attempt", "source", "base", "head") if k in child})
-            # Follow-up is durable before completion, so recovery cannot lose it.
-            store.accept_event(event, [next_action])
-    store.complete(action_id, owner, result)
     return result
 
 
@@ -396,6 +435,12 @@ def advance_run(store, task_id, gh, owner, execute=False):
                     "completed_actions": completed, "pending_reconciliation": sorted(unfinished)}
         action = pending[0]
         result = advance_once(store, action["id"], owner + "." + uuid.uuid4().hex, gh, execute=True)
+        persisted = store.load()["actions"][action["id"]]
+        if persisted["status"] != "completed":
+            remaining = sorted(identifier for identifier in allowed
+                               if store.load()["actions"][identifier]["status"] != "completed")
+            return {"mode": "execute", "status": "blocked",
+                    "completed_actions": completed, "pending_reconciliation": remaining}
         completed.append(action["id"])
         if action["payload"].get("stage") == "schedule_successors":
             current = store.load()
@@ -423,11 +468,14 @@ def main():
     else:
         result = advance_run(store, args.task, gh, args.owner, args.execute)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    if args.execute:
+        return 0 if result.get("status") == "completed" or (args.action and store.load()["actions"][args.action]["status"] == "completed") else 1
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (AdvanceError, ReportError, OSError, KeyError, TypeError, ValueError):
         print('{"status":"BLOCKED","reason":"GATE_OR_RECONCILIATION_REQUIRED"}', file=sys.stderr)
         sys.exit(1)
