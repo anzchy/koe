@@ -23,7 +23,8 @@
         {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
         {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
         {"run": "command -v xcodegen >/dev/null || brew install xcodegen"},
-        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"}
+        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"},
+        {"name": "Sanitized Apple failure diagnostics", "if": "failure()", "run": "python3 -B tools/ci/apple_check_diagnostics.py"}
       ]
     }
   }
