@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run checks in a real checkout. Never launch an app or operate devices."""
-import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,uuid
+import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,uuid,stat
 from pathlib import Path
 from preflight import package_requirements
 
@@ -140,6 +140,49 @@ def attach_receipts(result,task_id,attempt):
     result["trusted_checks"]=receipts
     return result
 
+def output_relative(repo,output):
+    repo=Path(repo).resolve();target=Path(output)
+    if ".." in target.parts or "\\" in str(target):raise ValueError("unsafe_output")
+    relative=target.relative_to(repo) if target.is_absolute() else target
+    if len(relative.parts)<2 or relative.parts[0]!=".koe-evidence":
+        raise ValueError("output_outside_evidence")
+    current=repo
+    for part in relative.parts:
+        current=current/part
+        if current.is_symlink():raise ValueError("output_symlink")
+    return relative
+
+
+def write_output(repo,output,text):
+    repo=Path(repo).resolve();relative=output_relative(repo,output)
+    flags=os.O_RDONLY|os.O_DIRECTORY|getattr(os,"O_NOFOLLOW",0)
+    current=os.open(repo,flags)
+    name=None
+    try:
+        for component in relative.parts[:-1]:
+            try:os.mkdir(component,mode=0o700,dir_fd=current)
+            except FileExistsError:pass
+            next_fd=os.open(component,flags,dir_fd=current)
+            os.close(current);current=next_fd
+        try:
+            existing=os.stat(relative.name,dir_fd=current,follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode):raise ValueError("output_not_regular")
+        except FileNotFoundError:pass
+        name=".koe-output-"+uuid.uuid4().hex+".tmp"
+        fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600,dir_fd=current)
+        with os.fdopen(fd,"w") as stream:
+            os.fchmod(stream.fileno(),0o600)
+            stream.write(text+"\n");stream.flush();os.fsync(stream.fileno())
+        os.replace(name,relative.name,src_dir_fd=current,dst_dir_fd=current)
+        name=None
+        os.fsync(current)
+    finally:
+        if name is not None:
+            try:os.unlink(name,dir_fd=current)
+            except FileNotFoundError:pass
+        os.close(current)
+    return repo/relative
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo",type=Path,default=Path.cwd());p.add_argument("--profile",choices=("skills","apple","auto"),default="auto")
@@ -147,13 +190,16 @@ def main():
     p.add_argument("--plan-only",action="store_true",help="read-only plan, no builds, logs or writes");p.add_argument("--output",type=Path);p.add_argument("--evidence-root",type=Path);p.add_argument("--task-id");p.add_argument("--attempt")
     a=p.parse_args()
     try:
-        plan=plan_checks(a.repo,a.profile,a.python);result=plan if a.plan_only else real_run(plan,strict_26=a.strict_26,log_root=a.evidence_root)
+        repo=a.repo.resolve()
+        if a.output and not a.plan_only:output_relative(repo,a.output)
+        plan=plan_checks(repo,a.profile,a.python)
+        result=plan if a.plan_only else real_run(plan,strict_26=a.strict_26,log_root=a.evidence_root)
         if not a.plan_only and (a.task_id or a.attempt):result=attach_receipts(result,a.task_id,a.attempt)
-    except (OSError,ValueError,TypeError):result=dict(schema=1,status="blocked",issues=["source_or_plan_unavailable"])
-    text=json.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)
-    if a.output and not a.plan_only:
-        fd=os.open(a.output,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-        with os.fdopen(fd,"w") as f:f.write(text+"\n")
+        text=json.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)
+        if a.output and not a.plan_only:write_output(repo,a.output,text)
+    except (OSError,ValueError,TypeError,KeyError,subprocess.SubprocessError):
+        result=dict(schema=1,status="blocked",issues=["source_plan_or_output_unavailable"])
+        text=json.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)
     print(text);return 0 if result["status"] in ("passed","ready") else 1
 
 if __name__=="__main__":raise SystemExit(main())

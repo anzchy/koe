@@ -1,9 +1,11 @@
 import json
+import sys
+from unittest.mock import patch
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from check import plan_checks,checked_count,real_run,attach_receipts
+from check import plan_checks,checked_count,real_run,attach_receipts,write_output
 from preflight import package_requirements
 class Checks(unittest.TestCase):
     def test_ci_routes_real_apple_sources_to_probe_and_app_checks(self):
@@ -13,6 +15,75 @@ class Checks(unittest.TestCase):
         runs=[step.get("run","") for step in jobs["apple-probe"]["steps"]]
         self.assertTrue(any("--profile apple --strict-26" in line for line in runs))
         self.assertTrue(any("--profile skills" in step.get("run","") for step in jobs["inspect"]["steps"]))
+
+    def fixture_skill(self,repo):
+        scripts=repo/".agents/skills/koe-delegator/scripts"
+        scripts.mkdir(parents=True)
+        (scripts/"test_listener.py").write_text("import unittest\nclass Probe(unittest.TestCase):\n def test_ok(self): self.assertTrue(True)\n")
+
+    def run_cli(self,repo,cwd,output):
+        script=Path(__file__).with_name("check.py").resolve()
+        return subprocess.run([sys.executable,"-B",str(script),"--repo",str(repo),
+            "--profile","skills","--output",str(output)],cwd=cwd,capture_output=True,text=True)
+
+    def test_cli_output_is_relative_to_selected_repo(self):
+        with tempfile.TemporaryDirectory() as selected,tempfile.TemporaryDirectory() as caller:
+            repo=Path(selected).resolve();self.fixture_skill(repo)
+            proc=self.run_cli(repo,caller,".koe-evidence/nested/result.json")
+            self.assertEqual(proc.returncode,0,proc.stdout+proc.stderr)
+            result=json.loads((repo/".koe-evidence/nested/result.json").read_text())
+            self.assertEqual(result["status"],"passed")
+            self.assertFalse((Path(caller)/".koe-evidence").exists())
+
+    def test_cli_output_rejects_escape_and_reports_fixed_error(self):
+        with tempfile.TemporaryDirectory() as selected,tempfile.TemporaryDirectory() as caller:
+            repo=Path(selected).resolve();self.fixture_skill(repo)
+            for output in (".koe-evidence/../escape.json",str(Path(caller)/"outside.json"),"ordinary.json"):
+                proc=self.run_cli(repo,caller,output)
+                self.assertEqual(proc.returncode,1)
+                self.assertEqual(json.loads(proc.stdout)["status"],"blocked")
+                self.assertNotIn("Traceback",proc.stderr+proc.stdout)
+                self.assertNotIn(caller,proc.stderr+proc.stdout)
+            self.assertFalse((Path(caller)/"outside.json").exists())
+
+    def test_cli_output_rejects_symlink_parent_and_file(self):
+        with tempfile.TemporaryDirectory() as selected,tempfile.TemporaryDirectory() as caller:
+            repo=Path(selected).resolve();self.fixture_skill(repo)
+            outside=Path(caller)/"private-value";outside.write_text("do-not-touch")
+            (repo/".koe-evidence").symlink_to(caller,target_is_directory=True)
+            proc=self.run_cli(repo,caller,".koe-evidence/result.json")
+            self.assertEqual(proc.returncode,1)
+            (repo/".koe-evidence").unlink();(repo/".koe-evidence").mkdir()
+            (repo/".koe-evidence/result.json").symlink_to(outside)
+            proc=self.run_cli(repo,caller,".koe-evidence/result.json")
+            self.assertEqual(proc.returncode,1)
+            self.assertEqual(outside.read_text(),"do-not-touch")
+            self.assertNotIn("Traceback",proc.stderr+proc.stdout)
+
+    def test_output_replacement_is_atomic_private_and_preserves_on_failure(self):
+        with tempfile.TemporaryDirectory() as selected:
+            repo=Path(selected).resolve()
+            target=write_output(repo,Path(".koe-evidence/result.json"),"old")
+            before=target.stat().st_ino
+            write_output(repo,target,"new")
+            self.assertEqual(target.read_text(),"new\n")
+            self.assertNotEqual(target.stat().st_ino,before)
+            self.assertEqual(target.stat().st_mode & 0o777,0o600)
+            with patch("check.os.replace",side_effect=OSError("private detail")),self.assertRaises(OSError):
+                write_output(repo,target,"partial")
+            self.assertEqual(target.read_text(),"new\n")
+            self.assertEqual(list(target.parent.glob(".koe-output-*.tmp")),[])
+
+    def test_plan_only_output_does_not_write(self):
+        with tempfile.TemporaryDirectory() as selected,tempfile.TemporaryDirectory() as caller:
+            repo=Path(selected).resolve();self.fixture_skill(repo)
+            script=Path(__file__).with_name("check.py").resolve()
+            proc=subprocess.run([sys.executable,"-B",str(script),"--repo",str(repo),
+                "--profile","skills","--plan-only","--output",".koe-evidence/result.json"],
+                cwd=caller,capture_output=True,text=True)
+            self.assertEqual(proc.returncode,0,proc.stdout+proc.stderr)
+            self.assertFalse((repo/".koe-evidence").exists())
+            self.assertFalse((Path(caller)/".koe-evidence").exists())
 
     def test_apple_required_sources_absent_blocks(self):
         with tempfile.TemporaryDirectory() as t:self.assertEqual(plan_checks(t,"apple",tools={})["status"],"blocked")
