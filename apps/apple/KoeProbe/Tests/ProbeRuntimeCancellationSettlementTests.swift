@@ -195,3 +195,101 @@ private func assertRuntimeSettled(_ runtime: ProbeRuntime, snapshot: ProbeBatchS
         #expect(await radio.base.ledger.counts().1 == 1)
     }
 }
+
+// Only cancellation cleanup's first clock sample is held. Normal timing and
+// transport deadlines keep their real shared monotonic origin.
+private actor RuntimeLateCancellationClock: DownloadClock {
+    let base = MonotonicDownloadClock()
+    var nextSample: RuntimeSettlementGate?
+    func holdNextSample(_ gate: RuntimeSettlementGate) { nextSample = gate }
+    func elapsed() async -> Duration {
+        let gate = nextSample; nextSample = nil
+        await gate?.hold()
+        return await base.elapsed()
+    }
+    func sleep(until deadline: Duration) async throws { try await base.sleep(until: deadline) }
+}
+private actor RuntimeLateSnapshotRead {
+    let entry = RuntimeSettlementGate()
+    let delivery = RuntimeSettlementGate()
+    var first: ProbeBatchSnapshot?
+    func read(_ batch: ProbeBatchCoordinator) async -> ProbeBatchSnapshot {
+        await entry.hold()
+        let value = await batch.snapshot() // genuine coordinator state, never a fabricated result
+        if first == nil {
+            first = value
+            await delivery.hold()
+        }
+        return value
+    }
+    func firstValue() -> ProbeBatchSnapshot? { first }
+}
+private func assertRuntimeDisconnected(_ runtime: ProbeRuntime, vault: ProbeCredentials,
+                                       grant: ProbeNativeDownloadAuthorization) async {
+    #expect(await runtime.listing.currentResult() == nil)
+    #expect(await runtime.sessions.status() == .disconnected)
+    await #expect(throws: ConnectionIssue.missingCredential) { try await vault.keys() }
+    // In addition to invalidating listing/keys, disconnect retires selectedNativeCard.
+    await #expect(throws: ProbeNativeDownloadFailure.busy) { try await runtime.makeNativeDownloadSource(grant) }
+}
+
+extension ProbeRuntimeCancellationSettlementTests {
+    @Test(arguments: [true, false])
+    func cancellationAfterFirstJoinCannotAcceptAnInFlightHalfCancelledSnapshot(cleanupBeforeDelivery: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("runtime-late-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let radio = RuntimeSettlementRadio(), vault = ProbeCredentials(), clock = RuntimeLateCancellationClock()
+        let runtime = try ProbeRuntime(radio: radio, credentials: vault, clock: clock)
+        let grant = try await settlementAuthorization(runtime, root: root)
+        await radio.base.ledger.setFault(.temporary)
+        let read = RuntimeLateSnapshotRead()
+        await runtime.setNativeSnapshotReaderForTesting { await read.read($0) }
+        let run = Task { try await runtime.runNativeBatch(grant) { _ in } }
+        // This seam is reached after observer drain, the first cancellation join
+        // and the final waitUntilSettled. No public radio seam can stop this read.
+        await read.entry.waitUntilEntered()
+        let cleanup = RuntimeSettlementGate()
+        await clock.holdNextSample(cleanup)
+        let cancel = Task { await runtime.cancelNativeBatch() }
+        await cleanup.waitUntilEntered() // real batch.cancel cleared its endpoint; cleanup cannot finish
+        await read.entry.release()
+        await read.delivery.waitUntilEntered()
+        let half = try #require(await read.firstValue())
+        #expect(half.state == .cancelled && half.endedAt == nil)
+        #expect(half.progress.completedCount == 1 && half.progress.cancelledCount == 0)
+        #expect(half.progress.items.last?.state == .waiting)
+        #expect(await runtime.nativeTimingIntervals().filter { $0.phase == .batchEndToEnd }.isEmpty)
+        if cleanupBeforeDelivery {
+            // The cancellation task may finish AND be cleared before the old
+            // read resumes. Checking only whether a task is nonnil cannot help.
+            await cleanup.release(); await cancel.value
+            await read.delivery.release()
+        } else {
+            // Deliver the same captured half snapshot with cancellation pending.
+            await read.delivery.release(); await cleanup.release()
+        }
+        let result = try await run.value
+        await cancel.value
+        try await assertRuntimeSettled(runtime, snapshot: result)
+        await assertRuntimeDisconnected(runtime, vault: vault, grant: grant)
+        #expect(await radio.base.ledger.counts().1 == 1)
+    }
+
+    @Test func cancellationAfterCompletionKeepsTheCompletedWallAndStillDisconnects() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("runtime-complete-cancel-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let radio = RuntimeSettlementRadio(), vault = ProbeCredentials()
+        let runtime = try ProbeRuntime(radio: radio, credentials: vault)
+        let grant = try await settlementAuthorization(runtime, root: root)
+        let completed = try await runtime.runNativeBatch(grant) { _ in }
+        #expect(completed.state == .completed && completed.progress.completedCount == 2)
+        await runtime.cancelNativeBatch(); await runtime.cancelNativeBatch()
+        let report = await runtime.nativeTimingReport()
+        let walls = await runtime.nativeTimingIntervals().filter { $0.phase == .batchEndToEnd }
+        #expect(report.batchState == .completed)
+        #expect(walls.count == 1 && walls.first?.ended == completed.endedAt)
+        #expect(report.batch.rates.endToEndBytesPerSecond == completed.endToEndBytesPerSecond)
+        await assertRuntimeDisconnected(runtime, vault: vault, grant: grant)
+        #expect(await radio.base.ledger.counts().1 == 2)
+    }
+}

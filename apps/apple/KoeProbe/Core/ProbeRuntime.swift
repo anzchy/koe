@@ -26,6 +26,12 @@ public actor ProbeRuntime {
     private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
     private var nativeBatch: ProbeBatchCoordinator?
     private var nativeBatchCancellation: Task<Void, Never>?
+    // Internal test seam for the existing cross-actor snapshot read. Nil keeps
+    // the production path unchanged; tests delay real reads, not fabricate state.
+    private var nativeSnapshotReader: (@Sendable (ProbeBatchCoordinator) async -> ProbeBatchSnapshot)?
+    func setNativeSnapshotReaderForTesting(_ reader: @escaping @Sendable (ProbeBatchCoordinator) async -> ProbeBatchSnapshot) {
+        nativeSnapshotReader = reader
+    }
     private var nativeLastBatchSnapshot: ProbeBatchSnapshot?
     private var nativeBatchWorking = false
     private var nativeLogicalDrained = false
@@ -281,36 +287,53 @@ public actor ProbeRuntime {
         // The update callback can itself suspend. Cancellation may finish while
         // it drains, so a snapshot captured before this join is not authoritative.
         observer.cancel(); await observer.value
-        // Runtime cancellation also owns disconnect/credential cleanup. Joining
-        // just the coordinator worker cannot release this operation early.
-        if let cancellation = nativeBatchCancellation { await cancellation.value }
-        await batch.waitUntilSettled()
-        let value = await batch.snapshot()
-        if let actionError, value.state != .cancelled { throw actionError }
-        // A retired monitor must never cache over, or clear, another batch.
-        guard nativeBatch === batch else { return value }
-        nativeLastBatchSnapshot = value
-        switch value.state {
-        case .completed, .partial, .cancelled:
-            nativeContext = nil; nativeBatch = nil; await credentials.clear()
-        default: break
+        while true {
+            // Cancellation owns disconnect as well as coordinator settlement.
+            if let cancellation = nativeBatchCancellation { await cancellation.value }
+            let ownedBeforeRead = nativeBatch === batch
+            await batch.waitUntilSettled()
+            let value: ProbeBatchSnapshot
+            if let nativeSnapshotReader { value = await nativeSnapshotReader(batch) }
+            else { value = await batch.snapshot() }
+            // Either await above may let a cancellation start, or finish and
+            // retire this owner. In both cases discard the in-flight value.
+            if nativeBatchCancellation != nil { continue }
+            if ownedBeforeRead, nativeBatch !== batch { continue }
+            if let actionError, value.state != .cancelled { throw actionError }
+            // An already retired owner was settled before this iteration began;
+            // its fresh snapshot may be returned, never cached over a new owner.
+            guard nativeBatch === batch else { return value }
+            // No suspension between the final cancellation/ownership decision
+            // and committing the snapshot and ownership transition.
+            nativeLastBatchSnapshot = value
+            switch value.state {
+            case .completed, .partial, .cancelled:
+                nativeContext = nil; nativeBatch = nil; await credentials.clear()
+            default: break
+            }
+            return value
         }
-        return value
     }
     public func cancelNativeBatch() async {
         if let cancellation = nativeBatchCancellation { await cancellation.value; return }
         let batch = nativeBatch
-        let cancellation = Task { await self.finishNativeBatchCancellation(batch) }
+        let cancellation = Task {
+            await self.finishNativeBatchCancellation(batch)
+            // The task retires its own barrier before completing. Awaiters must
+            // not clear a newer cancellation that started after their join.
+            self.nativeBatchCancellation = nil
+        }
         nativeBatchCancellation = cancellation
         await cancellation.value
-        nativeBatchCancellation = nil
     }
     private func finishNativeBatchCancellation(_ batch: ProbeBatchCoordinator?) async {
         if let batch {
             await batch.cancel()
             await batch.waitUntilSettled()
             let value = await batch.snapshot()
-            guard nativeBatch === batch else { return }
+            // A monitor may already have retired this owner. Cleanup still owes
+            // disconnect, but must not touch a genuinely different active batch.
+            if let active = nativeBatch, active !== batch { return }
             nativeLastBatchSnapshot = value
         }
         await disconnect()
