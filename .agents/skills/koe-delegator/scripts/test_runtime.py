@@ -34,6 +34,22 @@ class Runtime(unittest.TestCase):
         with self.assertRaises(m.StateError):self.store.update_task('task27',{'status':'working'},expected_revision=revision)
         for key in ['head','base','source','issue','attempt']:
             with self.assertRaises(m.StateError):self.store.update_task('task27',{key:'changed'})
+    def test_required_ci_is_mutable_with_cas_and_exact_names(self):
+        revision=self.store.load()['revision']
+        updated=self.store.update_task('task27',{'required_ci':['KoeKit tests','Probe build']},expected_revision=revision)
+        self.assertEqual(updated['required_ci'],['KoeKit tests','Probe build'])
+        self.assertEqual(self.store.load()['tasks']['task27']['required_ci'],updated['required_ci'])
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'required_ci':['other']},expected_revision=revision)
+    def test_required_ci_rejects_invalid_lists_without_mutation(self):
+        before=self.store.load()
+        for value in [True, False, None, '', [], [''], [' '], [True], [1], [['nested']], ['unit','unit']]:
+            with self.subTest(value=value):
+                with self.assertRaises(m.StateError):self.store.update_task('task27',{'required_ci':value})
+                self.assertEqual(self.store.load(),before)
+    def test_status_is_canonical_and_phase_is_not_mutable(self):
+        self.store.update_task('task27',{'status':'ready'})
+        self.assertEqual(self.store.load()['tasks']['task27']['status'],'ready')
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'phase':'completed'})
     def test_sent_dispatch_configuration_cannot_be_rewritten(self):
         self.store.update_task('task27',{'dispatch':{'pane':'w2:p1'}})
         self.accept(self.action('send','dispatch'))

@@ -39,6 +39,18 @@ class Handoff(unittest.TestCase):
             acceptance_scope='offline',required_acceptance=['unit','hardware'])
         self.expected['trusted_checks']['unit'].update(task_id='task27',attempt='r1',head=self.head,executed=3,skipped=0)
     def valid(self):return m.validate_handoff(self.report,self.expected,self.repo)
+    def test_empty_required_checks_cannot_pass_even_with_receipts(self):
+        self.expected['required_checks']=[]
+        with self.assertRaises(m.HandoffError):self.valid()
+    def test_empty_checks_and_receipts_cannot_establish_code_ready(self):
+        self.expected['required_checks']=[]
+        self.expected['trusted_checks']={}
+        self.report['checks']=[]
+        with self.assertRaises(m.HandoffError):self.valid()
+    def test_nonempty_required_checks_with_empty_receipts_are_rejected(self):
+        self.expected['trusted_checks']={}
+        self.report['checks']=[]
+        with self.assertRaises(m.HandoffError):self.valid()
     def test_independent_receipt_cannot_skip_or_have_zero_tests(self):
         trusted=self.expected['trusted_checks']['unit']
         for field,value in [('executed',0),('skipped',1),('head',self.base),('attempt','r0')]:

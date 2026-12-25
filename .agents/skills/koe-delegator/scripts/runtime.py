@@ -89,8 +89,9 @@ class RunStore:
             if metadata.get("issue") is not None and metadata["issue"] not in run["scope"]["issues"]: raise StateError("task outside scope")
             run["tasks"][task_id] = metadata; self._write(run); return copy.deepcopy(metadata)
     def update_task(self, task_id, changes, expected_revision=None):
+        """CAS-update mutable fields. Task lifecycle is status; phase is not canonical."""
         ident(task_id); changes = clone(changes)
-        allowed = {"status", "pr", "reports", "required_checks", "required_criteria", "dispatch"}
+        allowed = {"status", "pr", "reports", "required_checks", "required_ci", "required_criteria", "dispatch"}
         if not isinstance(changes, dict) or not changes or set(changes) - allowed:
             raise StateError("only explicit mutable task fields may change")
         if expected_revision is not None and type(expected_revision) is not int:
@@ -98,6 +99,12 @@ class RunStore:
         if "status" in changes: ident(changes["status"])
         if "pr" in changes and (type(changes["pr"]) is not int or changes["pr"] < 1):
             raise StateError("invalid pull request")
+        if "required_ci" in changes:
+            required_ci = changes["required_ci"]
+            if (not isinstance(required_ci, list) or not required_ci
+                    or not all(isinstance(name, str) and name.strip() for name in required_ci)
+                    or len(set(required_ci)) != len(required_ci)):
+                raise StateError("required_ci must be a nonempty unique string list")
         for key in ("reports", "required_checks"):
             if key in changes and not isinstance(changes[key], list): raise StateError("list task field required")
         for key in ("required_criteria", "dispatch"):

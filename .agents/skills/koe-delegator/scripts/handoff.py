@@ -83,6 +83,7 @@ def validate_handoff(report, expected, repo):
     if set(writes) != actual - set(preserved): raise HandoffError("actual write set differs from handoff")
     if (not isinstance(expected["trusted_checks"], dict)
             or not isinstance(expected["required_checks"], list)
+            or not expected["required_checks"]
             or not all(isinstance(k, str) and k for k in expected["required_checks"])
             or not isinstance(expected["required_acceptance"], list)
             or not all(isinstance(k, str) and k for k in expected["required_acceptance"])):
