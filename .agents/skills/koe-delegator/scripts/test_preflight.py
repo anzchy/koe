@@ -98,4 +98,23 @@ class Preflight(unittest.TestCase):
         snap=copy.deepcopy(SNAP);snap["packages"]=[dict(path="Package.swift",missing=["KoeDownload"])]
         self.assertEqual(validate_snapshot(PLAN,snap)["status"],"blocked")
 
+class Schema(unittest.TestCase):
+    def test_supported_fields_are_typed_before_collection(self):
+        from preflight import validate_plan_schema,PlanSchemaError
+        cases=[("session",None),("required_tools",None),("required_tools",[{}]),
+            ("required_products",{}),("owners",[]),("owners",{"src/a.py":None}),
+            ("owners",{"src/a.py":[7]}),("shared_files",[{}]),
+            ("other_writes",{"T9":None}),("other_writes",{"T9":[7]}),
+            ("allowed_dirty",None),("allowed_dirty",["../escape"]),
+            ("build_executor",[]),("requires_app_build",1),("read_only","yes"),
+            ("subject",None),("subject",{"cwd":"/tmp/x","base":None,"head":"b"*40}),
+            ("repo_path",7),("read_strategy",[]),("cwd",None),("pane",7),
+            ("terminal",[]),("task_id",7),("head",None),("branch",[])]
+        for key,value in cases:
+            with self.subTest(key=key,value=value):
+                plan=copy.deepcopy(PLAN);plan[key]=value
+                with self.assertRaises(PlanSchemaError):validate_plan_schema(plan)
+                self.assertEqual(validate_snapshot(plan,SNAP)["status"],"blocked")
+                with self.assertRaises(PlanSchemaError):collect(plan,run=lambda *a,**kw:self.fail("tool invoked"))
+
 if __name__=="__main__":unittest.main()

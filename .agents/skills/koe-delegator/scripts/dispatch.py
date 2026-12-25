@@ -3,7 +3,7 @@
 import argparse,contextlib,fcntl,hashlib,json,os,math,re
 from pathlib import Path
 import subprocess,sys,tempfile,time,uuid
-from preflight import collect,validate_snapshot,invoke
+from preflight import collect,validate_snapshot,invoke,validate_plan_schema
 class DispatchError(ValueError):pass
 
 def atomic(path,value):
@@ -25,39 +25,103 @@ def action_lock(path):
 def json_result(completed):
     if completed.returncode:raise DispatchError("command_failed")
     value=json.loads(completed.stdout)
-    if "error" in value:raise DispatchError("herdr_failed")
+    if not isinstance(value,dict) or "error" in value:raise DispatchError("herdr_failed")
     return value
 
 def validate_payload(payload):
-    for key in ("task_id","action_id","event_id","thread","marker","brief_file","pane","terminal","cwd","branch","head","write_set"):
-        if key not in payload:raise DispatchError("payload_missing_"+key)
+    """One schema gate shared by registration and execution; never leak type errors."""
+    try:
+        validate_plan_schema(payload)
+        from preflight import IDENT
+        for key in ("action_id","event_id","marker"):
+            if not isinstance(payload.get(key),str) or not IDENT.fullmatch(payload[key]):raise DispatchError("invalid_"+key)
+        if not isinstance(payload.get("thread"),str) or str(uuid.UUID(payload["thread"]))!=payload["thread"]:raise DispatchError("invalid_thread")
+        if "origin_schedule" in payload and (not isinstance(payload["origin_schedule"],str) or not IDENT.fullmatch(payload["origin_schedule"])):raise DispatchError("invalid_origin_schedule")
+        if "issue" in payload and (type(payload["issue"]) is not int or payload["issue"]<1):raise DispatchError("invalid_issue")
+        name=payload.get("brief_file")
+        if not isinstance(name,str) or not Path(name).is_absolute() or any(ord(c)<32 for c in name):raise DispatchError("invalid_brief_file")
+        brief=Path(name)
+        if brief.is_symlink() or brief.suffix not in {".md",".txt"}:raise DispatchError("unsafe_brief")
+    except DispatchError:raise
+    except (ValueError,TypeError,AttributeError,KeyError) as error:raise DispatchError("invalid_payload") from error
+    try:
+        fd=os.open(brief,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0))
+        with os.fdopen(fd,"r",encoding="utf-8") as source:
+            import stat
+            info=os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size>65536:raise DispatchError("unsafe_brief")
+            text=source.read(65537)
+            if len(text)>65536:raise DispatchError("unsafe_brief")
+            return text
+    except DispatchError:raise
+    except (OSError,UnicodeError) as error:raise DispatchError("brief_unavailable") from error
+
+
+def completed_delivery(action,payload):
+    result=action.get("result")
+    if isinstance(result,dict) and result.get("state")=="started":return result
+    return dict(state="started",delivery="already_completed",event_id=payload.get("event_id"),task_id=action["task_id"])
+
+
+def bound_action(payload,store):
     from preflight import IDENT
-    for key in ("task_id","action_id","event_id","marker"):
-        if not IDENT.fullmatch(str(payload[key])):raise DispatchError("invalid_identifier")
-    if str(uuid.UUID(payload["thread"]))!=payload["thread"]:raise DispatchError("invalid_thread")
-    from preflight import SHA,safe_path
-    if not isinstance(payload["pane"],str) or not re.fullmatch(r"w[0-9]+:p[0-9A-Za-z]+",payload["pane"]):raise DispatchError("invalid_pane")
-    if not isinstance(payload["terminal"],str) or not re.fullmatch(r"term_[A-Za-z0-9_]+",payload["terminal"]):raise DispatchError("invalid_terminal")
-    if not isinstance(payload["cwd"],str) or not Path(payload["cwd"]).is_absolute() or any(c in payload["cwd"] for c in ("\0","\n","\r")):raise DispatchError("invalid_cwd")
-    branch=payload["branch"]
-    if (not isinstance(branch,str) or not branch or branch in {"HEAD","@"} or branch.startswith("-")
-            or any(c.isspace() or ord(c)<32 for c in branch)
-            or any(token in branch for token in ("..","@{","//","~","^",":","?","*","[","\\"))
-            or branch.endswith(("/",".",".lock")) or any(p.startswith(".") for p in branch.split("/"))):
-        raise DispatchError("invalid_branch")
-    if not isinstance(payload["head"],str) or not SHA.fullmatch(payload["head"]):raise DispatchError("invalid_head")
-    writes=payload["write_set"]
-    if not isinstance(writes,list) or not all(safe_path(p) for p in writes):raise DispatchError("invalid_write_set")
-    if payload.get("read_only") is True:
-        subject=payload.get("subject")
-        if writes or payload.get("read_strategy")!="git_objects" or not isinstance(subject,dict):raise DispatchError("invalid_read_only")
-        if (not isinstance(subject.get("cwd"),str) or not Path(subject["cwd"]).is_absolute()
-                or not all(isinstance(subject.get(k),str) and SHA.fullmatch(subject[k]) for k in ("base","head"))):
-            raise DispatchError("invalid_audit_subject")
-    elif not writes or payload.get("read_only",False) is not False:raise DispatchError("invalid_write_mode")
-    brief=Path(payload["brief_file"])
-    if brief.is_symlink() or brief.suffix not in {".md",".txt"} or not brief.is_file() or brief.stat().st_size>65536:raise DispatchError("unsafe_brief")
-    return brief.read_text(encoding="utf-8")
+    if not isinstance(payload,dict) or any(not isinstance(payload.get(k),str) or not IDENT.fullmatch(payload[k]) for k in ("action_id","task_id")):
+        raise DispatchError("invalid_action_identity")
+    action=store.load()["actions"].get(payload["action_id"])
+    if not action or action["kind"] not in {"dispatch","audit"} or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
+    expected=dict(payload);expected.pop("action_id",None)
+    actual=dict(action["payload"]);actual.pop("action_id",None)
+    if actual!=expected:raise DispatchError("action_payload_changed")
+    return action
+
+
+def presend_failure(payload,store,owner,reason):
+    """Legacy malformed actions become replaceable, unless an intent may exist."""
+    root=Path(store.root);journal=root/("dispatch-"+payload["action_id"]+".json")
+    with action_lock(root/("dispatch-"+payload["action_id"]+".lock")):
+        action=bound_action(payload,store)
+        if action["status"]=="completed":return completed_delivery(action,payload)
+        if action["status"] in {"blocked","uncertain"}:return dict(state=action["status"],reason="reconciliation_required")
+        try:
+            prior=json.loads(journal.read_text()) if journal.exists() else {}
+            if not isinstance(prior,dict) or prior.get("phase") not in {None,"preflight"}:return dict(state="uncertain",reason="prior_send_must_be_reconciled")
+        except (OSError,ValueError,TypeError):return dict(state="uncertain",reason="journal_requires_reconciliation")
+        if action["status"]=="pending":action=store.claim(payload["action_id"],owner)
+        elif action["status"]!="running" or action.get("owner")!=owner:raise DispatchError("action_not_owned")
+        store.block(payload["action_id"],owner,reason)
+        return dict(state="blocked",reason=reason)
+
+
+def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.monotonic,sleep=time.sleep,dry_run=False):
+    if not dry_run:
+        if store is None:raise DispatchError("durable_store_required")
+        action=bound_action(payload,store)
+        if action["status"]=="completed":return completed_delivery(action,payload)
+        if action["status"] in {"blocked","uncertain"}:return dict(state=action["status"],reason="reconciliation_required")
+    try:
+        brief=validate_payload(payload)
+        if not dry_run and action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
+            raise DispatchError("invalid_audit_mode")
+    except DispatchError as error:
+        if dry_run:raise
+        return presend_failure(payload,store,owner,"brief_unavailable" if str(error)=="brief_unavailable" else "invalid_payload")
+    plan=dict(payload,session=payload.get("session","koe"))
+    if plan.get("read_only") is True:
+        subject=plan["subject"]
+        brief=("[read_only git_objects audit boundary] No writes, builds, device operations or permission answers. "
+               "Read the fixed subject Git objects, not dirty working-tree contents. "
+               "subject="+subject["cwd"]+" base="+subject["base"]+" head="+subject["head"]+"\n"+brief)
+    kwargs={"run":run}
+    if which is not None:kwargs["which"]=which
+    try:snapshot=collect(plan,**kwargs);preflight=validate_snapshot(plan,snapshot)
+    except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError) as error:
+        if dry_run:raise DispatchError("preflight_collection_failed") from error
+        return presend_failure(payload,store,owner,"preflight_collection_failed")
+    if dry_run:return dict(state="ready" if preflight["status"]=="ready" else "blocked",preflight=preflight)
+    try:return _execute_prepared(payload,store,owner,brief,plan,kwargs,snapshot,preflight,run,clock,sleep)
+    except DispatchError:raise
+    except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError):
+        return presend_failure(payload,store,owner,"preflight_collection_failed")
 
 
 def replay_allowed(action,permit,prior):
@@ -80,32 +144,11 @@ def replay_allowed(action,permit,prior):
         and type(observed) in (int,float) and math.isfinite(observed)
         and type(sent) in (int,float) and math.isfinite(sent) and observed>=sent)
 
-def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.monotonic,sleep=time.sleep,dry_run=False):
-    brief=validate_payload(payload)
-    plan=dict(payload,session=payload.get("session","koe"))
-    if plan.get("read_only") is True:
-        subject=plan.get("subject",{})
-        brief=("[read_only git_objects audit boundary] No writes, builds, device operations or permission answers. "
-               "Read the fixed subject Git objects, not dirty working-tree contents. "
-               "subject="+str(subject.get("cwd"))+" base="+str(subject.get("base"))+" head="+str(subject.get("head"))+"\n"+brief)
-    kwargs={"run":run}
-    if which is not None:kwargs["which"]=which
-    snapshot=collect(plan,**kwargs);preflight=validate_snapshot(plan,snapshot)
-    if dry_run:return dict(state="ready" if preflight["status"]=="ready" else "blocked",preflight=preflight)
-    if store is None:raise DispatchError("durable_store_required")
-    state=store.load();action=state["actions"].get(payload["action_id"])
-    if not action or action["kind"] not in {"dispatch","audit"} or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
-    if action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
-        raise DispatchError("audit_requires_read_only_empty_writes")
-    expected=dict(payload);expected.pop("action_id",None)
-    actual=dict(action["payload"]);actual.pop("action_id",None)
-    if actual!=expected:raise DispatchError("action_payload_changed")
-    if action["status"]=="completed":return action["result"]
-    if action["status"] in {"blocked","uncertain"}:return dict(state=action["status"],reason="reconciliation_required")
+def _execute_prepared(payload,store,owner,brief,plan,kwargs,snapshot,preflight,run,clock,sleep):
     root=Path(store.root);journal=root/("dispatch-"+payload["action_id"]+".json")
     with action_lock(root/("dispatch-"+payload["action_id"]+".lock")):
         state=store.load();action=state["actions"][payload["action_id"]]
-        if action["status"]=="completed":return action["result"]
+        if action["status"]=="completed":return completed_delivery(action,payload)
         claimed_here=action["status"]=="pending"
         permit=None
         if claimed_here:
@@ -150,7 +193,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
                 raise DispatchError("listener_registration_failed")
             second=validate_snapshot(plan,collect(plan,**kwargs))
             if second["status"]!="ready":raise DispatchError("pre_send_source_changed")
-        except (OSError,ValueError,subprocess.SubprocessError):
+        except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError):
             if prior.get("phase") in {"sending","sent"}:
                 return dict(state="uncertain",reason="reconciled_send_presend_failed_new_readback_required")
             store.block(payload["action_id"],owner,"listener_or_presend_check_failed")
@@ -164,7 +207,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
             sent=run(["herdr","--session",plan["session"],"agent","prompt",payload["pane"],brief])
             value=json_result(sent)
             if value.get("result",{}).get("type")!="agent_prompted":raise DispatchError("prompt_not_acknowledged")
-        except (OSError,ValueError,subprocess.SubprocessError):
+        except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError):
             return dict(state="uncertain",reason="prompt_delivery_not_confirmed")
         atomic(journal,dict(intent,phase="sent"))
         baseline=snapshot["agent"].get("completion_seq",0)
@@ -182,7 +225,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
                 if observed=="blocked":
                     store.block(payload["action_id"],owner,"agent_requires_attention")
                     return dict(state="blocked",reason="agent_requires_attention")
-            except (OSError,ValueError,KeyError,subprocess.SubprocessError):pass
+            except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError):pass
             sleep(0.25)
         return dict(state="uncertain",reason="start_not_observed_do_not_resend")
 
@@ -199,7 +242,7 @@ def main():
             if args.store is None:raise DispatchError("store_required")
             store=RunStore(args.store)
         result=execute_dispatch(payload,store,args.owner,dry_run=args.dry_run)
-    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
         result=dict(state="blocked",reason="dispatch_validation_failed")
     print(json.dumps(result,ensure_ascii=False,sort_keys=True))
     return 0 if result["state"] in {"ready","started"} else 1

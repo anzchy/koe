@@ -13,6 +13,73 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
+class PlanSchemaError(ValueError):pass
+
+def validate_plan_schema(plan):
+    """Validate every collector input before invoking tools or iterating values."""
+    def fail(key):raise PlanSchemaError("invalid_"+key)
+    def text(value,key):
+        if not isinstance(value,str) or not value or any(ord(c)<32 for c in value):fail(key)
+    def ident(value,key):
+        text(value,key)
+        if not IDENT.fullmatch(value):fail(key)
+    def absolute(value,key):
+        text(value,key)
+        if not Path(value).is_absolute():fail(key)
+    def branch(value,key):
+        text(value,key)
+        if (value in {"HEAD","@"} or value.startswith("-") or any(c.isspace() for c in value)
+            or any(t in value for t in ("..","@{","//","~","^",":","?","*","[","\\"))
+            or value.endswith(("/",".",".lock")) or any(p.startswith(".") for p in value.split("/"))):fail(key)
+    if not isinstance(plan,dict):fail("plan")
+    for key in ("task_id","pane","terminal","cwd","branch","head","write_set"):
+        if key not in plan:fail(key)
+    ident(plan["task_id"],"task_id")
+    for key,pattern in (("pane",r"w[0-9]+:p[0-9A-Za-z]+"),("terminal",r"term_[A-Za-z0-9_]+")):
+        text(plan[key],key)
+        if not re.fullmatch(pattern,plan[key]):fail(key)
+    absolute(plan["cwd"],"cwd");branch(plan["branch"],"branch")
+    text(plan["head"],"head")
+    if not SHA.fullmatch(plan["head"]):fail("head")
+    if "session" in plan:ident(plan["session"],"session")
+    for key in ("read_only","requires_app_build"):
+        if key in plan and type(plan[key]) is not bool:fail(key)
+    for key in ("write_set","shared_files","allowed_dirty","required_tools","required_products"):
+        if key not in plan:continue
+        if not isinstance(plan[key],list):fail(key)
+        for value in plan[key]:
+            text(value,key)
+            if key in {"write_set","shared_files","allowed_dirty"} and not safe_path(value):fail(key)
+    for key in ("owners","other_writes"):
+        if key not in plan:continue
+        if not isinstance(plan[key],dict):fail(key)
+        for name,values in plan[key].items():
+            text(name,key)
+            if key=="owners" and not safe_path(name):fail(key)
+            if key=="other_writes":ident(name,key)
+            if not isinstance(values,list):fail(key)
+            for value in values:
+                text(value,key)
+                if key=="owners":ident(value,key)
+                elif not safe_path(value):fail(key)
+    if "build_executor" in plan and (not isinstance(plan["build_executor"],str) or plan["build_executor"] not in {"delegator","implementor"}):fail("build_executor")
+    if "repo_path" in plan:absolute(plan["repo_path"],"repo_path")
+    if "repository" in plan:text(plan["repository"],"repository")
+    if "read_strategy" in plan and plan["read_strategy"]!="git_objects":fail("read_strategy")
+    if "subject" in plan:
+        subject=plan["subject"]
+        if not isinstance(subject,dict):fail("subject")
+        absolute(subject.get("cwd"),"subject_cwd")
+        for key in ("base","head"):
+            text(subject.get(key),"subject_"+key)
+            if not SHA.fullmatch(subject[key]):fail("subject_"+key)
+        if "branch" in subject:branch(subject["branch"],"subject_branch")
+    if plan.get("read_only") is True:
+        if plan["write_set"] or plan.get("read_strategy")!="git_objects" or "subject" not in plan:fail("read_only")
+    elif not plan["write_set"]:fail("write_set")
+    return plan
+
+
 def safe_path(value):
     return (isinstance(value,str) and bool(value) and not PurePosixPath(value).is_absolute()
             and ".." not in PurePosixPath(value).parts and ".git" not in PurePosixPath(value).parts
@@ -58,6 +125,8 @@ def ownership_issues(plan):
 
 
 def validate_snapshot(plan, snapshot):
+    try:validate_plan_schema(plan)
+    except PlanSchemaError as error:return dict(schema=1,status="blocked",issues=[str(error)])
     issues=ownership_issues(plan)
     required=("task_id","pane","terminal","cwd","branch","head","write_set")
     if any(k not in plan for k in required) or not IDENT.fullmatch(str(plan.get("task_id",""))):
@@ -146,6 +215,7 @@ def package_requirements(repo):
 
 
 def collect(plan, run=invoke, which=shutil.which):
+    validate_plan_schema(plan)
     repo=Path(plan["cwd"]).resolve()
     snap=dict(agent={},git={},tools={},packages=[],capabilities={},collection_issues=[])
     env=dict(os.environ,GIT_OPTIONAL_LOCKS="0")
@@ -203,7 +273,7 @@ def main():
     try:
         plan=json.loads(args.plan.read_text())
         result=validate_snapshot(plan,collect(plan))
-    except (OSError,ValueError,TypeError,KeyError):
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
         result=dict(schema=1,status="blocked",issues=["invalid_or_unreadable_plan"])
     print(json.dumps(result,ensure_ascii=False,sort_keys=True))
     return 0 if result["status"]=="ready" else 1

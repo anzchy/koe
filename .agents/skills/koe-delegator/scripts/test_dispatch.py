@@ -289,4 +289,103 @@ class ReplayRecovery(unittest.TestCase):
                     execute_dispatch(p,s,"B",run=Dispatch().runner(calls))
                 self.assertEqual(calls.count("prompt"),1)
 
+class LegacyPayload(unittest.TestCase):
+    def setup_real(self,root,changes=None):
+        p,_=Dispatch().setup_task(root);p.update(changes or {})
+        s=RunStore(Path(root)/"state")
+        s.initialize("run1",dict(repo="anzchy/getseed-app",spec=26,issues=[28],integration_branch="spec/retro",default_branch="master"),dict(merge_spec=False,merge_default=False))
+        s.register_task("T1",dict(issue=28));payload=dict(p);payload.pop("action_id")
+        s.accept_event(dict(id="initial",task_id="T1"),[dict(id="dispatch1",task_id="T1",kind="dispatch",payload=payload)])
+        return p,s
+
+    def test_schema_errors_are_dispatch_errors_before_registration(self):
+        from dispatch import validate_payload,DispatchError
+        cases=[("required_tools",None),("session",None),("other_writes",{"T9":None}),
+            ("thread",7),("owners",{"Package.swift":None}),("shared_files",{}),
+            ("allowed_dirty",[7]),("required_products",None),("build_executor",[]),
+            ("requires_app_build",None),("subject",7),("brief_file",7)]
+        with tempfile.TemporaryDirectory() as t:
+            p,_=Dispatch().setup_task(t)
+            for key,value in cases:
+                with self.subTest(key=key):
+                    bad=dict(p);bad[key]=value
+                    with self.assertRaises(DispatchError):validate_payload(bad)
+                    with patch("dispatch.collect") as collect,self.assertRaises(DispatchError):
+                        execute_dispatch(bad,None,"A",dry_run=True)
+                    collect.assert_not_called()
+            for invalid in (None,[],7):
+                with self.assertRaises(DispatchError):validate_payload(invalid)
+
+    def test_legacy_invalid_payload_is_claimed_and_safely_blocked(self):
+        for changes in ({"required_tools":None},{"session":None},{"other_writes":{"T9":None}},{"thread":7}):
+            with self.subTest(changes=changes),tempfile.TemporaryDirectory() as t:
+                p,s=self.setup_real(t,changes);calls=[]
+                with patch("dispatch.collect") as collect:
+                    result=execute_dispatch(p,s,"A",run=Dispatch().runner(calls))
+                self.assertEqual(result,dict(state="blocked",reason="invalid_payload"));collect.assert_not_called()
+                action=s.load()["actions"]["dispatch1"]
+                self.assertEqual(action["status"],"blocked");self.assertEqual(action["attempt_number"],1)
+                self.assertEqual(action["result"]["reason"],"invalid_payload");self.assertEqual(calls,[])
+
+    def test_disappeared_brief_is_blocked_before_collect(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s=self.setup_real(t);Path(p["brief_file"]).unlink()
+            with patch("dispatch.collect") as collect:
+                result=execute_dispatch(p,s,"A",run=lambda *a,**kw:self.fail("external invoked"))
+            self.assertEqual(result["reason"],"brief_unavailable");collect.assert_not_called()
+            self.assertEqual(s.load()["actions"]["dispatch1"]["status"],"blocked")
+
+    def test_collect_type_and_attribute_errors_become_recoverable_local_blocks(self):
+        for error in (TypeError,AttributeError):
+            with self.subTest(error=error),tempfile.TemporaryDirectory() as t:
+                p,s=self.setup_real(t);calls=[]
+                with patch("dispatch.collect",side_effect=error("bad collector")):
+                    result=execute_dispatch(p,s,"A",run=Dispatch().runner(calls))
+                self.assertEqual(result["reason"],"preflight_collection_failed");self.assertEqual(calls,[])
+                s.resume_blocked("dispatch1",ReplayRecovery().evidence(s))
+                with patch("dispatch.collect",return_value=SNAP):
+                    self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls))["state"],"started")
+                self.assertEqual(calls.count("prompt"),1)
+
+    def test_send_intent_preserves_uncertain_on_payload_or_collection_failure(self):
+        from dispatch import atomic
+        for failure in ("schema","brief","collect"):
+            for phase in ("sending","sent","started"):
+                with self.subTest(failure=failure,phase=phase),tempfile.TemporaryDirectory() as t:
+                    p,s=self.setup_real(t,{"thread":7} if failure=="schema" else None)
+                    s.claim("dispatch1","A")
+                    atomic(s.root/"dispatch-dispatch1.json",dict(phase=phase,attempt_number=1,send_started_at=time.time()))
+                    if failure=="brief":Path(p["brief_file"]).unlink()
+                    with patch("dispatch.collect",side_effect=TypeError("collector failed")):
+                        result=execute_dispatch(p,s,"A",run=lambda *a,**kw:self.fail("external invoked"))
+                    self.assertEqual(result["state"],"uncertain")
+                    self.assertEqual(s.load()["actions"]["dispatch1"]["status"],"running")
+
+    def test_post_intent_type_error_never_becomes_presend_block(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s=self.setup_real(t);calls=[];delegate=Dispatch().runner(calls)
+            def run(argv,**kwargs):
+                if "prompt" in argv:calls.append("prompt");raise AttributeError("transport malformed")
+                return delegate(argv,**kwargs)
+            with patch("dispatch.collect",return_value=SNAP):result=execute_dispatch(p,s,"A",run=run)
+            self.assertEqual(result["state"],"uncertain")
+            self.assertEqual(s.load()["actions"]["dispatch1"]["status"],"running")
+            self.assertEqual(calls.count("prompt"),1)
+
+    def test_reconciled_applied_cli_returns_completed_delivery_without_brief(self):
+        import contextlib,io
+        from dispatch import main
+        with tempfile.TemporaryDirectory() as t:
+            p,s=self.setup_real(t);calls=[]
+            with patch("dispatch.collect",return_value=SNAP):execute_dispatch(p,s,"A",run=Dispatch().runner(calls,True))
+            ReplayRecovery().expire(s)
+            proof=ReplayRecovery().evidence(s);proof["evidence"]["outcome"]="applied"
+            s.reconcile("dispatch1","applied",proof);Path(p["brief_file"]).unlink()
+            payload=Path(t)/"payload.json";payload.write_text(json.dumps(p));output=io.StringIO()
+            with patch("sys.argv",["dispatch.py","--payload",str(payload),"--store",str(s.root)]),patch("dispatch.collect") as collect,contextlib.redirect_stdout(output):
+                self.assertEqual(main(),0)
+            result=json.loads(output.getvalue());self.assertEqual(result["state"],"started")
+            self.assertEqual(result["delivery"],"already_completed");collect.assert_not_called()
+            self.assertEqual(calls.count("prompt"),1)
+
 if __name__=="__main__":unittest.main()
