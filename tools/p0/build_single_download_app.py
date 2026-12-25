@@ -1,6 +1,6 @@
 """Build a separate private one-shot app; never launch or access BLE."""
 import argparse
-from build_support import validate_source_root, private_build_directory
+from build_support import validate_source_root, private_build_directory, owner_python_config, PythonEmbeddingError
 from datetime import datetime
 import hashlib
 import json
@@ -50,8 +50,8 @@ def main():
         os.chmod(config_path,0o600)
         json.dump(grant,stream,ensure_ascii=True,indent=2);stream.write('\n')
     digest=grant_digest(grant)
-    query="import json,sys,sysconfig; print(json.dumps(dict(base=sys.base_prefix,include=sysconfig.get_config_var('INCLUDEPY'),lib=sysconfig.get_config_var('LIBDIR'),dylib=sysconfig.get_config_var('LDLIBRARY'),site=sysconfig.get_path('purelib'))))"
-    python=json.loads(subprocess.check_output([str(OWNER_VENV/'bin/python'),'-I','-c',query],text=True))
+    try: python=owner_python_config(OWNER_VENV/'bin/python')
+    except PythonEmbeddingError as error: raise SystemExit(str(error)) from None
     purpose=('One-time owner-authorized validation: authenticate the sole owner GetSeed, recheck its recording list, '
              'download only one locally selected recording after human confirmation that recording is stopped, '
              'then read lists to check retention. No other recording downloads, time sync, deletion, firmware update, or upload.')
@@ -75,8 +75,7 @@ def main():
     source.write_text(launcher)
     binary=macos/'GetSeedP0Single'
     subprocess.run(['xcrun','clang','-fobjc-arc','-framework','Foundation','-I'+python['include'],
-                    '-I'+str(run_dir),str(source),str(Path(python['lib'])/python['dylib']),
-                    '-Wl,-rpath,'+python['lib'],'-o',str(binary)],check=True)
+                    '-I'+str(run_dir),str(source),*python['link_args'],'-o',str(binary)],check=True)
     subprocess.run(['codesign','--force','--sign','-',str(app)],check=True,capture_output=True)
     subprocess.run(['codesign','--verify','--strict',str(app)],check=True,capture_output=True)
     receipt=dict(schema='koe-p0-single-build-v1',app=str(app),result=str(result),local_config=str(config_path),
