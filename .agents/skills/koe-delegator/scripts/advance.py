@@ -11,6 +11,7 @@ import time
 import uuid
 
 from reports import ReportError, load_artifact, SHA, ID
+from runtime import TASK_STATUSES
 
 REPO = "anzchy/getseed-app"
 KINDS = ("merge_spec", "verify_merge", "record_acceptance", "close_issue", "schedule_successors")
@@ -138,7 +139,7 @@ def make_plan(state, task_id, pr, reports):
     previous = []
     plan = []
     for kind in KINDS:
-        identifier = f"{task_id}.{kind}.{task['head'][:12]}"
+        identifier = bounded_id(task_id, kind, task["head"][:12])
         plan.append({"id": identifier, "task_id": task_id, "kind": RUNTIME_KIND[kind],
                      "depends_on": previous[-1:], "payload": {"stage": kind, "issue": task["issue"], "pr": task["pr"],
                                  "head": task["head"], "base": task["base"]}})
@@ -203,35 +204,63 @@ def action_predecessors(state, action):
 
 
 
+def bounded_id(*parts):
+    value = ".".join(str(part) for part in parts)
+    if len(value) <= 128:
+        return value
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    return str(parts[0])[:24] + "." + digest
+
+
 def issue_has_dispatch(state, issue):
-    # The durable action wins over stale task status and delayed GitHub assignment.
-    # Pending or blocked reservations also need reconciliation, not a second send.
+    # A blocked pre-send reservation is resumable, not evidence of a sent task.
     return any(
         action.get("kind") in {"dispatch", "audit"}
-        and action.get("status") in {"pending", "running", "completed", "uncertain", "blocked"}
+        and action.get("status") in {"pending", "running", "completed", "uncertain"}
         and state["tasks"].get(action.get("task_id"), {}).get("issue") == issue
         for action in state["actions"].values()
     )
 
-def eligible_successors(state, issue_rows):
+
+def successor_frontier(state, issue_rows):
     scope = state["scope"]
-    result = []
+    ready, blocked, skipped = [], {}, {}
+    known = TASK_STATUSES
     for row in issue_rows:
-        n = row["number"]
-        if n not in scope["issues"] or (row.get("parent") or {}).get("number") != scope["spec"]:
+        number = row["number"]
+        if number not in scope["issues"] or (row.get("parent") or {}).get("number") != scope["spec"]:
             continue
         blockers = row["blockedBy"]
         require(blockers["totalCount"] == len(blockers["nodes"]), "BLOCKERS_TRUNCATED")
-        if row["assignees"] or "ready-for-agent" not in {x["name"] for x in row["labels"]}:
+        if row["assignees"]:
+            skipped[str(number)] = "GITHUB_ASSIGNED"
             continue
-        if any(n["state"] != "CLOSED" for n in blockers["nodes"]):
+        if "ready-for-agent" not in {x["name"] for x in row["labels"]}:
+            skipped[str(number)] = "GITHUB_NOT_READY"
             continue
-        if issue_has_dispatch(state, n):
+        if any(item["state"] != "CLOSED" for item in blockers["nodes"]):
+            skipped[str(number)] = "OPEN_PREDECESSORS"
             continue
-        if any(t.get("issue") == n and t.get("status") not in {"pending", "ready"} for t in state["tasks"].values()):
+        if issue_has_dispatch(state, number):
+            skipped[str(number)] = "ISSUE_ALREADY_RESERVED"
             continue
-        result.append(n)
-    return sorted(result)
+        tasks = [(identifier, task) for identifier, task in state["tasks"].items()
+                 if task.get("issue") == number and task.get("status") != "superseded"]
+        if not tasks:
+            blocked[str(number)] = "SUCCESSOR_TASK_NOT_CONFIGURED"
+        elif any(not isinstance(task.get("status"), str) or task["status"] not in known for _, task in tasks):
+            blocked[str(number)] = "SUCCESSOR_STATUS_MISSING_OR_UNKNOWN"
+        elif any(task["status"] not in {"pending", "ready"} for _, task in tasks):
+            skipped[str(number)] = "TASK_NOT_EXECUTABLE"
+        else:
+            ready.append(number)
+    return {"eligible_issues": sorted(ready), "blocked_issues": blocked, "skipped_issues": skipped}
+
+
+def eligible_successors(state, issue_rows):
+    result = successor_frontier(state, issue_rows)
+    require(not result["blocked_issues"], "SUCCESSOR_CONFIGURATION_BLOCKED")
+    return result["eligible_issues"]
 
 
 def acceptance_marker(task_id, head):
@@ -301,7 +330,103 @@ def execute_action(state, action, gh, reports):
             raise UncertainError("CLOSE_NOT_CONFIRMED")
         return {"closed": task["issue"]}
     require(gh.issue(task["issue"])["state"] == "CLOSED", "CLOSE_NOT_CONFIRMED")
-    return {"eligible_issues": eligible_successors(state, gh.open_issues())}
+    frontier = successor_frontier(state, gh.open_issues())
+    return {key: value for key, value in frontier.items() if value or key == "eligible_issues"}
+
+
+
+def action_readback(action, source="runtime", outcome="not_applied"):
+    digest = hashlib.sha256(json.dumps(action["definition"], sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return {"evidence": {"action_id": action["id"], "kind": action["kind"],
+            "outcome": outcome, "source": source, "observed_at": time.time(),
+            "attempt_number": action.get("attempt_number", 0), "definition_sha256": digest}}
+
+
+def resume_local_action(store, action):
+    if action["status"] != "blocked":
+        return False
+    if (action["kind"] == "schedule"
+            and (action.get("result") or {}).get("reason") == "SUCCESSOR_CONFIGURATION_BLOCKED"):
+        store.resume_blocked(action["id"], action_readback(action))
+        return True
+    if (action["kind"] in {"dispatch", "audit"}
+            and (action.get("result") or {}).get("reason") in {"preflight_failed", "listener_or_presend_check_failed"}):
+        store.resume_blocked(action["id"], action_readback(action, "herdr"))
+        return True
+    return False
+
+
+def dispatch_payload(child_id, child, schedule):
+    return dict(child["dispatch"], task_id=child_id,
+                action_id=bounded_id(child_id, "dispatch"), origin_schedule=schedule["id"])
+
+
+def enqueue_successors(store, action, result):
+    from dispatch import validate_payload
+    current = store.load()
+    failures = dict(result.get("blocked_issues", {}))
+    skipped = dict(result.get("skipped_issues", {}))
+    prepared = []
+    for issue in result["eligible_issues"]:
+        if issue_has_dispatch(current, issue):
+            skipped[str(issue)] = "ISSUE_ALREADY_RESERVED"
+            continue
+        candidates = [(identifier, task) for identifier, task in current["tasks"].items()
+                      if task.get("issue") == issue and task.get("status") in {"pending", "ready"}]
+        if len(candidates) != 1:
+            failures[str(issue)] = "SUCCESSOR_TASK_NOT_UNIQUE"
+            continue
+        child_id, child = candidates[0]
+        if not isinstance(child.get("dispatch"), dict) or not child["dispatch"]:
+            failures[str(issue)] = "SUCCESSOR_DISPATCH_NOT_CONFIGURED"
+            continue
+        payload = dispatch_payload(child_id, child, action)
+        try:
+            validate_payload(payload)
+        except (ValueError, OSError, KeyError, TypeError):
+            failures[str(issue)] = "SUCCESSOR_DISPATCH_INVALID"
+            continue
+        prior = current["actions"].get(payload["action_id"])
+        if prior:
+            if prior["status"] == "blocked":
+                old = {k: v for k, v in prior["payload"].items() if k != "origin_schedule"}
+                fresh = {k: v for k, v in payload.items() if k != "origin_schedule"}
+                if old != fresh:
+                    failures[str(issue)] = "DISPATCH_CONFIGURATION_REQUIRES_SUPERSESSION"
+                    continue
+                prepared.append((issue, child_id, child, payload, prior))
+            else:
+                skipped[str(issue)] = "ISSUE_ALREADY_RESERVED"
+            continue
+        prepared.append((issue, child_id, child, payload, None))
+    # Invalid configurations are not registered. Healthy siblings are independent.
+    enqueued = []
+    for issue, child_id, child, payload, prior in prepared:
+        try:
+            if prior:
+                if not resume_local_action(store, store.load()["actions"][prior["id"]]):
+                    failures[str(issue)] = "DISPATCH_BLOCK_REQUIRES_RECONCILIATION"
+                    continue
+                enqueued.append(prior["id"])
+                continue
+            if issue_has_dispatch(store.load(), issue):
+                skipped[str(issue)] = "ISSUE_ALREADY_RESERVED"
+                continue
+            next_action = {"id": payload["action_id"], "task_id": child_id, "kind": "dispatch",
+                           "depends_on": list(action.get("depends_on", [])), "payload": payload}
+            event = {"id": bounded_id(action["id"], "ready", child_id), "task_id": child_id,
+                     "kind": "successors_ready"}
+            event.update({k: child[k] for k in ("attempt", "source", "base", "head") if k in child})
+            store.accept_event(event, [next_action])
+            enqueued.append(next_action["id"])
+        except (ValueError, OSError, KeyError, TypeError):
+            if issue_has_dispatch(store.load(), issue):
+                skipped[str(issue)] = "ISSUE_ALREADY_RESERVED"
+            else:
+                failures[str(issue)] = "SUCCESSOR_REGISTRATION_BLOCKED"
+    result.update(dispatch_actions=enqueued, blocked_issues=failures, skipped_issues=skipped)
+    return result
 
 
 def advance_once(store, action_id, owner, gh, execute=False):
@@ -324,39 +449,12 @@ def advance_once(store, action_id, owner, gh, execute=False):
     try:
         result = execute_action(store.load(), action, gh, reports)
         if action["payload"].get("stage") == "schedule_successors":
-            current = store.load()
-            followups = []
-            # Validate the complete successor set before writing the first event.
-            for issue in result["eligible_issues"]:
-                if issue_has_dispatch(current, issue):
-                    continue
-                candidates = [(task_id, task) for task_id, task in current["tasks"].items()
-                              if task.get("issue") == issue and task.get("status") in {"pending", "ready"}
-                              and isinstance(task.get("dispatch"), dict) and task["dispatch"]]
-                require(len(candidates) == 1, "SUCCESSOR_DISPATCH_NOT_CONFIGURED")
-                child_id, child = candidates[0]
-                next_action = {"id": f"{child_id}.dispatch", "task_id": child_id, "kind": "dispatch",
-                               "depends_on": [action_id],
-                               "payload": dict(child["dispatch"], task_id=child_id,
-                                               action_id=f"{child_id}.dispatch")}
-                event = {"id": action_id + ".ready." + child_id,
-                         "task_id": child_id, "kind": "successors_ready"}
-                event.update({k: child[k] for k in ("attempt", "source", "base", "head") if k in child})
-                followups.append((issue, event, next_action))
-            for issue, event, next_action in followups:
-                if issue_has_dispatch(store.load(), issue):
-                    continue
-                # Follow-up is durable before completion, so recovery cannot lose it.
-                try:
-                    store.accept_event(event, [next_action])
-                except ValueError:
-                    # Another predecessor can reserve this issue after our read.
-                    # Its existing immutable dispatch remains authoritative.
-                    if not issue_has_dispatch(store.load(), issue):
-                        raise
+            result = enqueue_successors(store, action, result)
+            if result["blocked_issues"]:
+                store.block(action_id, owner, "SUCCESSOR_CONFIGURATION_BLOCKED")
+                return result
         store.complete(action_id, owner, result)
     except UncertainError:
-        # Retain the external lease. recover() will require read-back reconciliation.
         raise
     except (ValueError, KeyError, TypeError, OSError):
         store.block(action_id, owner, "GATE_BLOCKED")
@@ -400,8 +498,7 @@ def reconcile_pending(store, gh, task_id):
                 elif count > 1:
                     outcome = "blocked"
         if outcome:
-            details["evidence"] = dict(action_id=identifier, kind=action["kind"],
-                outcome=outcome, source="gh", observed_at=time.time())
+            details.update(action_readback(action, "gh", outcome))
             store.reconcile(identifier, outcome, details)
             repaired.append(identifier)
     return repaired
@@ -416,37 +513,89 @@ def advance_run(store, task_id, gh, owner, execute=False):
     plan = make_plan(state, task_id, gh.pr(task["pr"]), read_reports(task))
     if not execute:
         return {"mode": "dry_run", "actions": plan}
-    event = {"id": f"{task_id}.integration.{task['attempt']}.{task['head'][:12]}",
+    event = {"id": bounded_id(task_id, "integration", task["attempt"], task["head"][:12]),
              "task_id": task_id, "kind": "acceptance_ready"}
     event.update({k: task[k] for k in ("attempt", "source", "base", "head") if k in task})
     store.accept_event(event, plan)
-    allowed = {action["id"] for action in plan}
+    plan_ids = {action["id"] for action in plan}
+    schedule_ids = {identifier for identifier, action in store.load()["actions"].items()
+                    if action["task_id"] == task_id and action["kind"] == "schedule"
+                    and action["payload"].get("stage") == "schedule_successors"
+                    and action["payload"].get("head") == task["head"]
+                    and action["payload"].get("base") == task["base"]}
+    allowed = plan_ids | schedule_ids
     for identifier, action in store.load()["actions"].items():
-        if action["kind"] == "dispatch" and any(dep in allowed for dep in action.get("depends_on", [])):
+        if action["kind"] == "dispatch" and (action["payload"].get("origin_schedule") in schedule_ids
+                or any(dep in schedule_ids for dep in action.get("depends_on", []))):
             allowed.add(identifier)
-    completed = []
+    for identifier in list(allowed):
+        action = store.load()["actions"][identifier]
+        if action["status"] != "blocked":
+            continue
+        if action["kind"] == "dispatch":
+            metadata = store.load()["tasks"][action["task_id"]]
+            if not isinstance(metadata.get("dispatch"), dict):
+                continue
+            wanted = dict(metadata["dispatch"], task_id=action["task_id"], action_id=action["id"])
+            existing = {k: v for k, v in action["payload"].items() if k != "origin_schedule"}
+            if wanted != existing:
+                continue
+            try:
+                from dispatch import validate_payload
+                validate_payload(wanted)
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
+        try:
+            resume_local_action(store, action)
+        except (ValueError, OSError):
+            # Unsafe or stale replay remains blocked and is reported below.
+            pass
+    # A completed schedule is immutable. A newly configured round gets its own
+    # durable frontier refresh instead of changing an old event's action list.
+    latest = store.load()
+    if schedule_ids and all(latest["actions"][identifier]["status"] in {"completed", "superseded"}
+                            for identifier in schedule_ids):
+        frontier = successor_frontier(latest, gh.open_issues())
+        if frontier["eligible_issues"] or frontier["blocked_issues"]:
+            configuration = {identifier: {"status": item.get("status"), "dispatch": item.get("dispatch")}
+                             for identifier, item in latest["tasks"].items()
+                             if item.get("issue") in latest["scope"]["issues"]}
+            digest = hashlib.sha256(json.dumps({"configuration": configuration, "frontier": frontier},
+                sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:24]
+            refresh = {"id": bounded_id(task_id, "schedule_refresh", task["head"][:12], digest),
+                       "task_id": task_id, "kind": "schedule",
+                       "depends_on": list(plan[-1]["depends_on"]),
+                       "payload": dict(plan[-1]["payload"], refresh=digest)}
+            refreshed = {"id": bounded_id(task_id, "frontier", digest), "task_id": task_id,
+                         "kind": "frontier_changed"}
+            refreshed.update({k: task[k] for k in ("attempt", "source", "base", "head") if k in task})
+            store.accept_event(refreshed, [refresh])
+            allowed.add(refresh["id"])
+    completed, blocked_issues, skipped_issues = [], {}, {}
     for count in range(100):
         pending = [a for a in store.pending_actions() if a["id"] in allowed]
         if not pending:
             snapshot = store.load()
             unfinished = [identifier for identifier in allowed
-                          if snapshot["actions"][identifier]["status"] != "completed"]
+                          if snapshot["actions"][identifier]["status"] not in {"completed", "superseded"}]
+            reasons = {identifier: (snapshot["actions"][identifier].get("result") or {}).get(
+                "reason", snapshot["actions"][identifier]["status"]) for identifier in unfinished}
             return {"mode": "execute", "status": "blocked" if unfinished else "completed",
-                    "completed_actions": completed, "pending_reconciliation": sorted(unfinished)}
+                    "completed_actions": completed, "pending_reconciliation": sorted(unfinished),
+                    "blocked_issues": blocked_issues, "skipped_issues": skipped_issues,
+                    "blocked_actions": reasons}
         action = pending[0]
-        result = advance_once(store, action["id"], owner + "." + uuid.uuid4().hex, gh, execute=True)
-        persisted = store.load()["actions"][action["id"]]
-        if persisted["status"] != "completed":
-            remaining = sorted(identifier for identifier in allowed
-                               if store.load()["actions"][identifier]["status"] != "completed")
-            return {"mode": "execute", "status": "blocked",
-                    "completed_actions": completed, "pending_reconciliation": remaining}
-        completed.append(action["id"])
+        result = advance_once(store, action["id"], bounded_id(owner, uuid.uuid4().hex), gh, execute=True)
         if action["payload"].get("stage") == "schedule_successors":
-            current = store.load()
-            for identifier, item in current["actions"].items():
-                if item["kind"] == "dispatch" and action["id"] in item.get("depends_on", []):
-                    allowed.add(identifier)
+            allowed.update(result.get("dispatch_actions", []))
+            blocked_issues.update(result.get("blocked_issues", {}))
+            skipped_issues.update(result.get("skipped_issues", {}))
+        persisted = store.load()["actions"][action["id"]]
+        if persisted["status"] == "completed":
+            completed.append(action["id"])
+        elif persisted["status"] == "pending":
+            raise AdvanceError("ACTION_NOT_SETTLED")
+        # A healthy sibling can continue even when another action is blocked.
     raise AdvanceError("ACTION_BUDGET_EXCEEDED")
 
 
