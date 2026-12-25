@@ -253,4 +253,73 @@ class RecoveryR2(unittest.TestCase):
         self.assertEqual(self.store.load()['tasks']['t1']['status'],'mystery')
         with self.assertRaises(m.StateError):self.store.register_task('t1',dict(issue=27,status='mystery'))
 
+class StatusBypassR3(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.store=m.RunStore(Path(self.temp.name)/'run')
+        self.store.initialize('r3',SCOPE,AUTH)
+        self.store.register_task('producer',dict(issue=27,status='ready'))
+        self.store.accept_event(dict(id='event-r3',task_id='producer'),
+            [dict(id='send-r3',task_id='producer',kind='dispatch',payload={})])
+    def proof(self,action,source='runtime'):
+        return dict(evidence=dict(action_id=action['id'],kind=action['kind'],outcome='not_applied',source=source,
+            observed_at=m.time.time(),attempt_number=action.get('attempt_number',0),
+            definition_sha256=m.definition_digest(action['definition'])))
+    def assert_cannot_supersede_status(self):
+        before=self.store.load()
+        with self.assertRaises(m.StateError):self.store.update_task('producer',dict(status='superseded'))
+        self.assertEqual(self.store.load(),before)
+    def test_public_status_update_cannot_hide_pending_running_or_sent_block(self):
+        self.assert_cannot_supersede_status()
+        self.store.claim('send-r3','owner-r3')
+        self.assert_cannot_supersede_status()
+        self.store.block('send-r3','owner-r3','agent_requires_attention')
+        self.assert_cannot_supersede_status()
+        self.store.register_task('round-two',dict(issue=27,status='ready'))
+        action=self.store.load()['actions']['send-r3']
+        with self.assertRaises(m.StateError):self.store.supersede_blocked('send-r3','round-two',self.proof(action,'herdr'))
+    def test_public_status_update_cannot_hide_uncertain(self):
+        with patch.object(m.time,'time',return_value=10):self.store.claim('send-r3','owner-r3',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover()
+        self.assertEqual(self.store.load()['actions']['send-r3']['status'],'uncertain')
+        self.assert_cannot_supersede_status()
+    def test_safe_local_presend_recovery_uses_runtime_source(self):
+        self.store.claim('send-r3','owner-r3');self.store.block('send-r3','owner-r3','preflight_failed')
+        action=self.store.load()['actions']['send-r3']
+        self.store.resume_blocked('send-r3',self.proof(action))
+        self.assertEqual(self.store.load()['actions']['send-r3']['status'],'pending')
+    def test_local_runtime_cannot_reconcile_uncertain_or_sent_journal(self):
+        with patch.object(m.time,'time',return_value=10):self.store.claim('send-r3','owner-r3',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover();proof=self.proof(self.store.load()['actions']['send-r3'])
+        with self.assertRaises(m.StateError):self.store.reconcile('send-r3','not_applied',proof)
+    def test_audit_and_completed_task_freeze_dispatch_configuration(self):
+        self.store.register_task('audit-r3',dict(issue=27,status='ready',dispatch=dict(pane='w1:p3')))
+        self.store.accept_event(dict(id='audit-event',task_id='audit-r3'),
+            [dict(id='audit-action',task_id='audit-r3',kind='audit',payload={})])
+        self.store.claim('audit-action','audit-owner')
+        with self.assertRaises(m.StateError):self.store.update_task('audit-r3',dict(dispatch=dict(pane='w1:p1')))
+        self.store.register_task('completed-task',dict(issue=27,status='completed',dispatch=dict(pane='w1:p3')))
+        with self.assertRaises(m.StateError):self.store.update_task('completed-task',dict(dispatch=dict(pane='w1:p1')))
+
+    def test_safe_presend_api_supersession_still_works_and_freezes_dispatch(self):
+        self.store.claim('send-r3','owner-r3');self.store.block('send-r3','owner-r3','preflight_failed')
+        self.store.register_task('round-two',dict(issue=27,status='ready'))
+        action=self.store.load()['actions']['send-r3']
+        self.store.supersede_blocked('send-r3','round-two',self.proof(action))
+        state=self.store.load()
+        self.assertEqual(state['actions']['send-r3']['status'],'superseded')
+        self.assertEqual(state['tasks']['producer']['status'],'superseded')
+        with self.assertRaises(m.StateError):self.store.update_task('producer',dict(dispatch=dict(pane='w3:p1')))
+        self.assertEqual(self.store.load()['tasks']['round-two']['status'],'ready')
+    def test_runtime_proof_never_crosses_presend_journal_barrier(self):
+        self.store.claim('send-r3','owner-r3');self.store.block('send-r3','owner-r3','preflight_failed')
+        self.store.register_task('round-two',dict(issue=27,status='ready'))
+        action=self.store.load()['actions']['send-r3'];proof=self.proof(action)
+        for phase in ['sending','sent','started','unknown']:
+            (self.store.root/'dispatch-send-r3.json').write_text(json.dumps(dict(phase=phase)))
+            with self.subTest(phase=phase):
+                with self.assertRaises(m.StateError):self.store.resume_blocked('send-r3',proof)
+                with self.assertRaises(m.StateError):self.store.supersede_blocked('send-r3','round-two',proof)
+        self.assertEqual(self.store.load()['actions']['send-r3']['status'],'blocked')
+
 if __name__=='__main__':unittest.main()

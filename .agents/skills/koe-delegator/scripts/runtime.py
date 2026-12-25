@@ -112,7 +112,12 @@ class RunStore:
             raise StateError("only explicit mutable task fields may change")
         if expected_revision is not None and type(expected_revision) is not int:
             raise StateError("invalid expected revision")
-        if "status" in changes: task_status(changes["status"])
+        if "status" in changes:
+            task_status(changes["status"])
+            # Only supersede_blocked can establish the evidence that releases a
+            # previous round. A public status edit must never hide sent work.
+            if changes["status"] == "superseded":
+                raise StateError("use controlled supersede_blocked, not a status edit")
         if "pr" in changes and (type(changes["pr"]) is not int or changes["pr"] < 1):
             raise StateError("invalid pull request")
         if "required_ci" in changes:
@@ -132,10 +137,10 @@ class RunStore:
             task = run["tasks"].get(task_id)
             if task is None: raise StateError("unknown task")
             if "dispatch" in changes and changes["dispatch"] != task.get("dispatch"):
-                in_flight = any(a["task_id"] == task_id and a["kind"] == "dispatch"
+                in_flight = any(a["task_id"] == task_id and a["kind"] in {"dispatch", "audit"}
                                 and a["status"] in {"running", "completed", "uncertain"}
                                 for a in run["actions"].values())
-                if in_flight or task.get("status") in {"dispatched", "working", "inflight", "done"}:
+                if in_flight or task.get("status") in {"dispatched", "working", "inflight", "done", "completed", "superseded"}:
                     raise StateError("dispatch identity already in flight")
                 fixed = dict(task.get("source", {}))
                 fixed.update({key: task[key] for key in ("base", "head", "attempt", "issue") if key in task})
@@ -250,9 +255,10 @@ class RunStore:
         evidence = result.get("evidence") if isinstance(result, dict) else None
         if outcome not in {"applied", "not_applied", "blocked"} or not isinstance(evidence, dict):
             raise StateError("read-back evidence required")
-        sources = ({"runtime", "gh", "herdr", "git", "codex"} if allow_runtime else
-            {"dispatch": {"herdr", "codex"}, "audit": {"herdr", "codex"}, "push": {"git"},
-             "ack": {"codex"}}.get(action["kind"], {"gh"}))
+        sources = {"dispatch": {"herdr", "codex"}, "audit": {"herdr", "codex"}, "push": {"git"},
+                   "ack": {"codex"}}.get(action["kind"], {"gh"})
+        if allow_runtime:
+            sources = sources | {"runtime"}
         if (evidence.get("action_id") != action["id"] or evidence.get("kind") != action["kind"]
             or evidence.get("outcome") != outcome or evidence.get("source") not in sources
             or type(evidence.get("observed_at")) not in (int, float)
@@ -282,6 +288,10 @@ class RunStore:
                 data = json.loads(journal.read_text())
                 if data.get("phase") not in {"preflight", "registered", "reconciled_not_applied"}:
                     raise StateError("dispatch journal may contain a sent prompt")
+            # Local proof is sufficient only after both owned pre-send reason and
+            # journal barriers above show that no prompt was sent. Uncertain
+            # effects still use reconcile(), where runtime proof is forbidden.
+            return self._readback(action, "not_applied", result, allow_runtime=True)
         return self._readback(action, "not_applied", result)
 
     def resume_blocked(self, action_id, result, expected_revision=None):
