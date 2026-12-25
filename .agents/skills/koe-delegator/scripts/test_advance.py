@@ -383,7 +383,7 @@ class RuntimeIntegration(unittest.TestCase):
             self.assertEqual(store.load()["actions"][plan[0]["id"]]["status"],"completed")
             self.assertEqual(sum(x[:2]==["pr","merge"] for x in g.writes),1)
 
-def actual_dispatch_bridge(calls, busy=False):
+def actual_dispatch_bridge(calls, busy=False, blocked_after_send=False, prompt_timeout=False):
     import contextlib,subprocess,json
     from unittest.mock import patch
     import dispatch
@@ -395,8 +395,9 @@ def actual_dispatch_bridge(calls, busy=False):
             return subprocess.CompletedProcess(argv,0,json.dumps(dict(event=event,state="started")),"")
         if "prompt" in argv:
             calls.append(("prompt",argv[-1]))
+            if prompt_timeout:raise subprocess.TimeoutExpired("herdr",30)
             return subprocess.CompletedProcess(argv,0,json.dumps(dict(result=dict(type="agent_prompted"))),"")
-        return subprocess.CompletedProcess(argv,0,json.dumps(dict(result=dict(agent=dict(SNAP["agent"],agent_status="working")))),"")
+        return subprocess.CompletedProcess(argv,0,json.dumps(dict(result=dict(agent=dict(SNAP["agent"],agent_status="blocked" if blocked_after_send else "working")))),"")
     snap=copy.deepcopy(SNAP)
     if busy:snap["agent"]["agent_status"]="working"
     @contextlib.contextmanager
@@ -473,7 +474,10 @@ class R2Recovery(unittest.TestCase):
             self.assertEqual(store.load()["actions"]["task-13.dispatch"]["result"]["reason"],"preflight_failed")
             with actual_dispatch_bridge(calls):result=advance_run(store,"task-12",g,"idle",True)
             self.assertEqual(result["status"],"completed");self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
-            self.assertEqual(store.load()["actions"]["task-13.dispatch"]["attempt_number"],2)
+            final=store.load()["actions"]["task-13.dispatch"]
+            self.assertEqual(final["attempt_number"],2)
+            resumed=next(item for item in final["history"] if item["event"]=="resume_blocked")
+            self.assertEqual(resumed["evidence"]["evidence"]["source"],"runtime")
 
     def test_new_round_supersedes_proven_unsent_reservation(self):
         from advance import advance_run,action_readback
@@ -500,6 +504,76 @@ class R2Recovery(unittest.TestCase):
         value=bounded_id(identifier,"integration",metadata["attempt"],HEAD)
         self.assertLessEqual(len(value),128);self.assertEqual(value,bounded_id(identifier,"integration",metadata["attempt"],HEAD))
         self.assertNotEqual(value,bounded_id(identifier,"integration",metadata["attempt"],BASE))
+
+
+    def test_postsend_blocked_reservation_survives_legacy_superseded_task(self):
+        from advance import advance_run,action_readback
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);store,plan=self.make_store(root);g=FakeGH();g.rows=self.ready_rows(13);calls=[]
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dispatch_config(root)))
+            with actual_dispatch_bridge(calls,blocked_after_send=True):
+                result=advance_run(store,"task-12",g,"first",True)
+            old=store.load()["actions"]["task-13.dispatch"]
+            self.assertEqual(old["status"],"blocked")
+            self.assertEqual(old["result"]["reason"],"agent_requires_attention")
+            self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
+            store.register_task("task-13-r2",dict(issue=13,status="ready",dispatch=dispatch_config(root,"task-13-r2","task13-r2")))
+            with self.assertRaises(ValueError):
+                store.supersede_blocked(old["id"],"task-13-r2",action_readback(old,"herdr"))
+            with self.assertRaises(ValueError):
+                store.update_task("task-13",dict(status="superseded"))
+            # Read a legacy persisted state produced by the formerly unguarded
+            # task-status update. Do not mutate action history or its send journal.
+            actual_load=store.load
+            def legacy_load():
+                state=actual_load();state["tasks"]["task-13"]["status"]="superseded";return state
+            with patch.object(store,"load",side_effect=legacy_load),actual_dispatch_bridge(calls):
+                result=advance_run(store,"task-12",g,"second",True)
+            self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
+            self.assertEqual(result["status"],"blocked")
+            self.assertNotIn("task-13-r2.dispatch",store.load()["actions"])
+
+    def test_blocked_attention_and_unknown_reasons_still_own_issue(self):
+        from advance import issue_has_dispatch
+        from runtime import PRESEND_REASONS
+        state_value=state();state_value["tasks"]["old"]=dict(issue=13,status="superseded")
+        for kind in ("dispatch","audit"):
+            for reason in ("agent_requires_attention","unexpected_failure",None):
+                state_value["actions"]={"old-action":dict(kind=kind,status="blocked",task_id="old",result={"reason":reason})}
+                self.assertTrue(issue_has_dispatch(state_value,13))
+            for reason in PRESEND_REASONS:
+                state_value["actions"]={"old-action":dict(kind=kind,status="blocked",task_id="old",result={"reason":reason})}
+                self.assertFalse(issue_has_dispatch(state_value,13))
+            state_value["actions"]={"old-action":dict(kind=kind,status="superseded",task_id="old",result={"reason":"agent_requires_attention"})}
+            self.assertFalse(issue_has_dispatch(state_value,13))
+
+
+    def test_local_runtime_proof_cannot_clear_uncertain_sent_prompt(self):
+        from advance import advance_run,action_readback,resume_local_action,issue_has_dispatch
+        from unittest.mock import patch
+        import time
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);store,plan=self.make_store(root);g=FakeGH();g.rows=self.ready_rows(13);calls=[]
+            store.register_task("task-13",dict(issue=13,status="ready",dispatch=dispatch_config(root)))
+            with actual_dispatch_bridge(calls,prompt_timeout=True):
+                result=advance_run(store,"task-12",g,"first",True)
+            self.assertEqual(result["status"],"blocked")
+            self.assertEqual(sum(kind=="prompt" for kind,_ in calls),1)
+            future=time.time()+1000
+            with patch("runtime.time.time",return_value=future):store.recover()
+            action=store.load()["actions"]["task-13.dispatch"]
+            self.assertEqual(action["status"],"uncertain")
+            with self.assertRaises(ValueError):
+                store.reconcile(action["id"],"not_applied",action_readback(action,"runtime"))
+            self.assertFalse(resume_local_action(store,action))
+            self.assertTrue(issue_has_dispatch(store.load(),13))
+            store.register_task("task-13-r2",dict(issue=13,status="ready",dispatch=dispatch_config(root,"task-13-r2","task13-r2")))
+            with actual_dispatch_bridge(calls):
+                result=advance_run(store,"task-12",g,"second",True)
+            self.assertEqual(result["status"],"blocked")
+            self.assertEqual(sum(kind=="prompt" for kind,_ in calls),1)
+            self.assertNotIn("task-13-r2.dispatch",store.load()["actions"])
 
 
 if __name__=="__main__":unittest.main()

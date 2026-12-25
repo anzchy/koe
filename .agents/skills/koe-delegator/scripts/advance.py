@@ -11,7 +11,7 @@ import time
 import uuid
 
 from reports import ReportError, load_artifact, SHA, ID
-from runtime import TASK_STATUSES
+from runtime import TASK_STATUSES, PRESEND_REASONS
 
 REPO = "anzchy/getseed-app"
 KINDS = ("merge_spec", "verify_merge", "record_acceptance", "close_issue", "schedule_successors")
@@ -213,10 +213,20 @@ def bounded_id(*parts):
 
 
 def issue_has_dispatch(state, issue):
-    # A blocked pre-send reservation is resumable, not evidence of a sent task.
+    def reserved(action):
+        status = action.get("status")
+        if status in {"pending", "running", "completed", "uncertain"}:
+            return True
+        if status == "blocked":
+            result = action.get("result")
+            reason = result.get("reason") if isinstance(result, dict) else None
+            # Only the runtime's known pre-send failures can release a slot.
+            # A task-status edit cannot erase a sent or unknown prompt.
+            return reason not in PRESEND_REASONS
+        return False
     return any(
         action.get("kind") in {"dispatch", "audit"}
-        and action.get("status") in {"pending", "running", "completed", "uncertain"}
+        and reserved(action)
         and state["tasks"].get(action.get("task_id"), {}).get("issue") == issue
         for action in state["actions"].values()
     )
@@ -351,8 +361,8 @@ def resume_local_action(store, action):
         store.resume_blocked(action["id"], action_readback(action))
         return True
     if (action["kind"] in {"dispatch", "audit"}
-            and (action.get("result") or {}).get("reason") in {"preflight_failed", "listener_or_presend_check_failed"}):
-        store.resume_blocked(action["id"], action_readback(action, "herdr"))
+            and (action.get("result") or {}).get("reason") in PRESEND_REASONS):
+        store.resume_blocked(action["id"], action_readback(action, "runtime"))
         return True
     return False
 
