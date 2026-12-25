@@ -45,6 +45,46 @@ class Listener(unittest.TestCase):
         return store.accept_event(dict(id=identifier or CONFIG["event"], task_id=task),
             [dict(id="next", task_id=task, kind="verify", payload={})])
 
+    def accept_child_action(self, store):
+        store.register_task("audit-child", dict(issue=27))
+        return store.accept_event(dict(id=CONFIG["event"], task_id=CONFIG["task"]),
+            [dict(id="audit-next", task_id="audit-child", kind="audit", payload={})])
+
+    def test_bound_ack_allows_registered_child_audit_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory, store = self.bound_fixture(Path(temp))
+            self.accept_child_action(store)
+            with contextlib.redirect_stdout(io.StringIO()): m.acknowledge(directory, THREAD)
+            self.assertEqual(m.read(directory / "status.json")["state"], "acknowledged")
+            self.assertEqual(store.pending_actions()[0]["task_id"], "audit-child")
+
+    def test_bound_ack_allows_registered_audit_fanout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory, store = self.bound_fixture(Path(temp))
+            for child in ("audit-opus", "audit-agy"):
+                store.register_task(child, dict(issue=27))
+            store.accept_event(dict(id=CONFIG["event"], task_id=CONFIG["task"]),
+                [dict(id=child + "-next", task_id=child, kind="audit", payload={})
+                 for child in ("audit-opus", "audit-agy")])
+            with contextlib.redirect_stdout(io.StringIO()): m.acknowledge(directory, THREAD)
+            self.assertEqual(m.read(directory / "status.json")["state"], "acknowledged")
+            self.assertEqual({a["task_id"] for a in store.pending_actions()}, {"audit-opus", "audit-agy"})
+
+    def test_bound_ack_rejects_invalid_child_action_links(self):
+        for defect in ("unregistered_child", "changed_task", "definition_mismatch"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temp:
+                directory, store = self.bound_fixture(Path(temp))
+                self.accept_child_action(store)
+                run = store.load()
+                if defect == "unregistered_child": del run["tasks"]["audit-child"]
+                elif defect == "changed_task":
+                    run["tasks"]["other-child"] = dict(issue=27)
+                    run["events"][CONFIG["event"]]["identity"]["actions"][0]["task_id"] = "other-child"
+                else: run["actions"]["audit-next"]["definition"]["payload"] = dict(unexpected=True)
+                m.atomic(store.root / "run.json", run)
+                with self.assertRaises(ValueError): m.acknowledge(directory, THREAD)
+                self.assertEqual(m.read(directory / "status.json")["state"], "queued")
+
     def test_bound_ack_requires_real_durable_next_action(self):
         with tempfile.TemporaryDirectory() as temp:
             directory, store = self.bound_fixture(Path(temp))

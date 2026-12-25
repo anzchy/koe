@@ -156,7 +156,9 @@ class RunStore:
             for k in ("attempt", "source", "base", "head"):
                 if k in meta and event.get(k) != meta[k]: raise StateError("event identity mismatch")
             actions = [self._action(a, run) for a in next_actions]
-            if any(a["task_id"] != event["task_id"] for a in actions) or len({a["id"] for a in actions}) != len(actions): raise StateError("invalid event action set")
+            # The event belongs to its producer. Next actions can target other
+            # registered tasks in this run, such as independent audit children.
+            if len({a["id"] for a in actions}) != len(actions): raise StateError("invalid event action set")
             graph = {k: a["depends_on"] for k, a in run["actions"].items()}
             for a in actions:
                 if a["id"] in run["actions"] and run["actions"][a["id"]]["definition"] != a: raise StateError("action id reused")

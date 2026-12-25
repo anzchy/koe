@@ -66,6 +66,27 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.store.load()['revision'],revision)
         with self.assertRaises(m.StateError):self.store.complete('verify','two',{'exit_code':0})
         with self.assertRaises(m.StateError):self.store.complete('verify','one',{'exit_code':1})
+    def test_producer_event_can_enqueue_registered_audit_child_idempotently(self):
+        self.store.register_task('audit27',{'issue':27,'attempt':'audit-r1','head':'a'*40})
+        action=dict(id='audit-next',task_id='audit27',kind='audit',payload={})
+        first=self.store.accept_event(self.event(),[action])
+        self.assertTrue(first['ack_ready'])
+        self.assertEqual(self.store.pending_actions()[0]['task_id'],'audit27')
+        revision=self.store.load()['revision']
+        self.assertTrue(self.store.accept_event(self.event(),[action])['duplicate'])
+        self.assertEqual(self.store.load()['revision'],revision)
+        self.assertEqual(len(self.store.pending_actions()),1)
+    def test_unregistered_child_and_rebound_child_action_are_rejected(self):
+        action=dict(id='audit-next',task_id='missing-child',kind='audit',payload={})
+        with self.assertRaises(m.StateError):self.store.accept_event(self.event(),[action])
+        self.store.register_task('audit27',{'issue':27})
+        self.store.register_task('audit-other',{'issue':27})
+        action['task_id']='audit27';self.store.accept_event(self.event(),[action])
+        rebound=dict(action,task_id='audit-other')
+        with self.assertRaises(m.StateError):self.store.accept_event(self.event(),[rebound])
+        with self.assertRaises(m.StateError):self.store.accept_event(self.event('other-event'),[rebound])
+        self.assertEqual(self.store.pending_actions()[0]['task_id'],'audit27')
+        with self.assertRaises(m.StateError):self.store.register_task('audit27',{'issue':28})
     def test_empty_next_step_cannot_ack(self):
         with self.assertRaises(m.StateError):self.store.accept_event(self.event(),[])
     def test_recovered_action_owner_cannot_be_reused(self):

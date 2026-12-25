@@ -301,11 +301,13 @@ def require_durable_next_action(config):
     for action in actions:
         if not isinstance(action, dict) or not isinstance(action.get("id"), str):
             raise ValueError("invalid_accepted_action")
-        if action["id"] in identifiers or action.get("task_id") != config["task"]:
-            raise ValueError("accepted_action_task_mismatch")
+        task_id = action.get("task_id")
+        if (action["id"] in identifiers or not isinstance(task_id, str)
+                or task_id not in state.get("tasks", {})):
+            raise ValueError("accepted_action_task_not_registered")
         identifiers.add(action["id"])
         persisted = state.get("actions", {}).get(action["id"])
-        if (not isinstance(persisted, dict) or persisted.get("task_id") != config["task"]
+        if (not isinstance(persisted, dict) or persisted.get("task_id") != task_id
                 or persisted.get("definition") != action):
             raise ValueError("next_action_not_durably_persisted")
 
