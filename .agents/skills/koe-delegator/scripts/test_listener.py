@@ -26,6 +26,75 @@ def agent(state="done", seq=6, **kwargs):
 
 
 class Listener(unittest.TestCase):
+    def bound_fixture(self, root):
+        from runtime import RunStore
+        directory = root / "listener"
+        directory.mkdir()
+        store = RunStore(root / "run")
+        store.initialize("retro", dict(repo="anzchy/getseed-app", spec=26, issues=[27],
+            integration_branch="spec/retro", default_branch="master"),
+            dict(merge_spec=True, close_tasks=True, merge_default=False, device=False))
+        store.register_task(CONFIG["task"], dict(issue=27))
+        m.atomic(directory / "config.json", dict(CONFIG, run_store=str(store.root)))
+        m.atomic(directory / "receipt.json", dict(thread=THREAD))
+        m.atomic(directory / "status.json", dict(state="queued"))
+        return directory, store
+
+    def accept_bound_event(self, store, identifier=None, task=None):
+        task = task or CONFIG["task"]
+        return store.accept_event(dict(id=identifier or CONFIG["event"], task_id=task),
+            [dict(id="next", task_id=task, kind="verify", payload={})])
+
+    def test_bound_ack_requires_real_durable_next_action(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory, store = self.bound_fixture(Path(temp))
+            with self.assertRaises(ValueError): m.acknowledge(directory, THREAD)
+            self.assertEqual(m.read(directory / "status.json")["state"], "queued")
+            self.accept_bound_event(store)
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.acknowledge(directory, THREAD)
+                m.acknowledge(directory, THREAD)
+            self.assertEqual(m.launch(directory), "acknowledged")
+            self.assertEqual(store.pending_actions()[0]["id"], "next")
+
+    def test_bound_ack_rejects_missing_store_or_wrong_event(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory, store = self.bound_fixture(Path(temp))
+            self.accept_bound_event(store, identifier="different-event")
+            with self.assertRaises(ValueError): m.acknowledge(directory, THREAD)
+            (store.root / "run.json").unlink()
+            with self.assertRaises(ValueError): m.acknowledge(directory, THREAD)
+            self.assertEqual(m.read(directory / "status.json")["state"], "queued")
+
+    def test_bound_ack_rejects_empty_next_actions_and_wrong_task(self):
+        for defect in ("empty", "wrong_task", "missing_action", "changed_action"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temp:
+                directory, store = self.bound_fixture(Path(temp))
+                self.accept_bound_event(store)
+                run = store.load()
+                event = run["events"][CONFIG["event"]]
+                if defect == "empty": event["identity"]["actions"] = []
+                elif defect == "wrong_task": event["identity"]["event"]["task_id"] = "other-task"
+                elif defect == "missing_action": run["actions"].clear()
+                else: run["actions"]["next"]["definition"]["kind"] = "dispatch"
+                m.atomic(store.root / "run.json", run)
+                with self.assertRaises(ValueError): m.acknowledge(directory, THREAD)
+                self.assertEqual(m.read(directory / "status.json")["state"], "queued")
+
+    def test_start_persists_optional_run_store_and_legacy_start_remains_compatible(self):
+        for bound in (False, True):
+            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                values = {key: CONFIG[key] for key in ("event", "task", "session", "pane", "terminal", "cwd", "thread", "marker", "adopt_completed", "interval", "grace")}
+                values.update(repo=root, minutes=1, branch=None, run_store=root / "run" if bound else None)
+                args = type("Args", (), values)()
+                with patch.object(m, "source", return_value=agent()), patch.object(m, "root_for", return_value=root), patch.object(m, "launch", return_value="started"), contextlib.redirect_stdout(io.StringIO()):
+                    m.start(args)
+                    m.start(args)
+                saved = m.read(root / CONFIG["event"] / "config.json")
+                if bound: self.assertEqual(saved["run_store"], str((root / "run").resolve()))
+                else: self.assertNotIn("run_store", saved)
+
     def test_ack_and_resume_remain_acknowledged(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)

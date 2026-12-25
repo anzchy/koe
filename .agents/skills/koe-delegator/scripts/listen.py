@@ -261,6 +261,8 @@ def start(args):
               "cwd": cwd, "thread": thread, "marker": args.marker,
               "adopt_completed": args.adopt_completed, "interval": args.interval,
               "grace": args.grace, "branch": getattr(args, "branch", None)}
+    if getattr(args, "run_store", None) is not None:
+        config["run_store"] = str(Path(args.run_store).resolve())
     agent = source(config)
     directory = root_for(args.repo) / args.event
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -268,7 +270,7 @@ def start(args):
         file = directory / "config.json"
         if file.exists():
             old = read(file)
-            if any(old[k] != v for k, v in config.items()):
+            if any(old.get(k) != v for k, v in config.items()):
                 raise ValueError("event_id_already_bound_to_another_dispatch")
         else:
             config.update(created=time.time(), expires=time.time() + args.minutes * 60,
@@ -276,6 +278,36 @@ def start(args):
             atomic(file, config)
             atomic(directory / "status.json", {"state": "registered"})
     print(json.dumps({"event": args.event, "state": launch(directory)}, ensure_ascii=False))
+
+
+def require_durable_next_action(config):
+    if "run_store" not in config:
+        return  # Legacy, unbound events retain their original acknowledgement contract.
+    from runtime import RunStore
+    root = Path(config["run_store"])
+    if not (root / "run.json").is_file():
+        raise ValueError("bound_run_store_missing")
+    state = RunStore(root).load()
+    accepted = state.get("events", {}).get(config["event"])
+    if not isinstance(accepted, dict) or accepted.get("ack_ready") is not True:
+        raise ValueError("event_not_durably_accepted")
+    identity = accepted.get("identity", {})
+    event = identity.get("event", {})
+    actions = identity.get("actions")
+    if (event.get("id") != config["event"] or event.get("task_id") != config["task"]
+            or not isinstance(actions, list) or not actions):
+        raise ValueError("accepted_event_or_next_actions_mismatch")
+    identifiers = set()
+    for action in actions:
+        if not isinstance(action, dict) or not isinstance(action.get("id"), str):
+            raise ValueError("invalid_accepted_action")
+        if action["id"] in identifiers or action.get("task_id") != config["task"]:
+            raise ValueError("accepted_action_task_mismatch")
+        identifiers.add(action["id"])
+        persisted = state.get("actions", {}).get(action["id"])
+        if (not isinstance(persisted, dict) or persisted.get("task_id") != config["task"]
+                or persisted.get("definition") != action):
+            raise ValueError("next_action_not_durably_persisted")
 
 
 def acknowledge(directory, thread):
@@ -286,6 +318,7 @@ def acknowledge(directory, thread):
             raise ValueError("acknowledgement_thread_mismatch")
         if read(directory / "status.json")["state"] not in {"queued", "acknowledged"}:
             raise ValueError("no_confirmed_queue_receipt")
+        require_durable_next_action(config)
         atomic(directory / "status.json",
                {"state": "acknowledged", "event": config["event"], "at": time.time()})
         print("acknowledged")
@@ -307,6 +340,7 @@ def main():
     for name in ("event", "task", "pane", "terminal", "cwd", "thread", "marker"):
         arm.add_argument("--" + name, required=True)
     arm.add_argument("--branch", help="expected source checkout branch")
+    arm.add_argument("--run-store", type=Path, help="require durable event and next actions before ack")
     arm.add_argument("--session", default="koe")
     arm.add_argument("--adopt-completed", action="store_true")
     arm.add_argument("--interval", type=positive, default=15)
