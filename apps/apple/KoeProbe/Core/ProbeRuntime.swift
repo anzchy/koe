@@ -25,6 +25,7 @@ public actor ProbeRuntime {
     private var nativePhysical: (any BluetoothConnection)?
     private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
     private var nativeBatch: ProbeBatchCoordinator?
+    private var nativeBatchCancellation: Task<Void, Never>?
     private var nativeLastBatchSnapshot: ProbeBatchSnapshot?
     private var nativeBatchWorking = false
     private var nativeLogicalDrained = false
@@ -232,7 +233,7 @@ public actor ProbeRuntime {
 
     public func runNativeBatch(_ authorization: ProbeNativeDownloadAuthorization,
                               update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        guard !nativeBatchWorking, nativeContext == nil else { throw ProbeNativeDownloadFailure.busy }
+        guard !nativeBatchWorking, nativeBatchCancellation == nil, nativeContext == nil else { throw ProbeNativeDownloadFailure.busy }
         nativeBatchWorking = true; defer { nativeBatchWorking = false }
         nativeLastBatchSnapshot = nil
         do {
@@ -253,7 +254,7 @@ public actor ProbeRuntime {
     }
     public func controlNativeBatch(_ action: ProbeNativeDownloadAction,
                                   update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        guard !nativeBatchWorking, let batch = nativeBatch, nativeContext != nil else { throw ProbeNativeDownloadFailure.busy }
+        guard !nativeBatchWorking, nativeBatchCancellation == nil, let batch = nativeBatch, nativeContext != nil else { throw ProbeNativeDownloadFailure.busy }
         nativeBatchWorking = true; defer { nativeBatchWorking = false }
         return try await monitorNativeBatch(batch, update: update) {
             switch action {
@@ -274,12 +275,21 @@ public actor ProbeRuntime {
                 if case .progress(let value) = event, value.endedAt != nil { return }
             }
         }
+        var actionError: (any Error)?
         do { try await action(); await batch.waitUntilSettled() }
-        catch { observer.cancel(); throw error }
-        let value = await batch.snapshot()
-        nativeLastBatchSnapshot = value
-        // Final value is authoritative even if cancellation stops a buffered UI observation.
+        catch { actionError = error }
+        // The update callback can itself suspend. Cancellation may finish while
+        // it drains, so a snapshot captured before this join is not authoritative.
         observer.cancel(); await observer.value
+        // Runtime cancellation also owns disconnect/credential cleanup. Joining
+        // just the coordinator worker cannot release this operation early.
+        if let cancellation = nativeBatchCancellation { await cancellation.value }
+        await batch.waitUntilSettled()
+        let value = await batch.snapshot()
+        if let actionError, value.state != .cancelled { throw actionError }
+        // A retired monitor must never cache over, or clear, another batch.
+        guard nativeBatch === batch else { return value }
+        nativeLastBatchSnapshot = value
         switch value.state {
         case .completed, .partial, .cancelled:
             nativeContext = nil; nativeBatch = nil; await credentials.clear()
@@ -288,8 +298,23 @@ public actor ProbeRuntime {
         return value
     }
     public func cancelNativeBatch() async {
-        if let batch = nativeBatch { await batch.cancel(); nativeLastBatchSnapshot = await batch.snapshot() }
-        await disconnect(); nativeBatch = nil
+        if let cancellation = nativeBatchCancellation { await cancellation.value; return }
+        let batch = nativeBatch
+        let cancellation = Task { await self.finishNativeBatchCancellation(batch) }
+        nativeBatchCancellation = cancellation
+        await cancellation.value
+        nativeBatchCancellation = nil
+    }
+    private func finishNativeBatchCancellation(_ batch: ProbeBatchCoordinator?) async {
+        if let batch {
+            await batch.cancel()
+            await batch.waitUntilSettled()
+            let value = await batch.snapshot()
+            guard nativeBatch === batch else { return }
+            nativeLastBatchSnapshot = value
+        }
+        await disconnect()
+        if nativeBatch === batch { nativeBatch = nil }
     }
 
     public func useTimingScope(_ scope: ProbeTimingScope) { nativeTimingScope = scope }
