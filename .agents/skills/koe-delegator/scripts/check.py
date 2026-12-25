@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Run checks in a real checkout. Never launch an app or operate devices."""
+import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,uuid
+from pathlib import Path
+from preflight import package_requirements
+
+def command(name,argv,count=None):return dict(name=name,argv=argv,count=count)
+
+def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
+    repo=Path(repo).resolve()
+    tools=tools if tools is not None else {n:shutil.which(n) for n in ("swift","xcrun","xcodegen","xcodebuild")}
+    skill=repo/".agents/skills/koe-delegator/scripts"
+    out=dict(schema=1,profile=profile,repo=str(repo),status="ready",issues=[],checks=[],apple="not_applicable")
+    if profile in ("skills","auto"):
+        if not (skill/"test_listener.py").is_file():out["issues"].append("skill_tests_missing")
+        else:out["checks"].append(command("delegator-tests",[python,"-B","-m","unittest","discover","-s",str(skill),"-p","test_*.py"],"python"))
+    if profile=="apple" or profile=="auto" and (repo/"apps/apple").is_dir():
+        out["apple"]="applicable"
+        for path in ("apps/apple/KoeKit/Package.swift","apps/apple/KoeProbe/Package.swift","apps/apple/KoeCLI/Package.swift","apps/apple/project.yml","contracts/p0/v1/receive.json"):
+            if not (repo/path).is_file():out["issues"].append("required_source_missing:"+path)
+            elif (repo/path).is_symlink():out["issues"].append("source_symlink_not_allowed:"+path)
+        for tool in ("swift","xcrun","xcodegen","xcodebuild"):
+            if not tools.get(tool):out["issues"].append("missing_tool:"+tool)
+        for item in package_requirements(repo):
+            if item.get("missing"):out["issues"].append("missing_package_dependency:"+item["path"])
+            if item.get("error"):out["issues"].append("unsafe_package_source:"+item["path"])
+        out["checks"].extend([
+            command("koekit-tests",["swift","test","--package-path","apps/apple/KoeKit","-Xswiftc","-strict-concurrency=complete"],"swift"),
+            command("probe-tests",["swift","test","--package-path","apps/apple/KoeProbe","-Xswiftc","-strict-concurrency=complete"],"swift"),
+            command("cli-replay",["swift","run","--package-path","apps/apple/KoeCLI","KoeCLI","contracts/p0/v1/receive.json"],"replay"),
+            command("ios-shared-build",["INTERNAL_IOS_BUILD"]),command("native-app-build",["INTERNAL_APP_BUILD"])])
+        for name,file in (("contracts","check_contracts.py"),("command-safety","command_guard.py"),("credentials","credential_guard.py"),("swift-credentials","swift_credential_guard.py")):
+            if (repo/"tools/ci"/file).is_file():out["checks"].append(command(name,[python,"-B",str(repo/"tools/ci"/file)]))
+        if (repo/"tests").is_dir():out["checks"].append(command("python-regressions",[python,"-B","-m","unittest","discover","-s","tests"],"python"))
+    if out["issues"]:out["status"]="blocked"
+    return out
+
+def invoke(argv,*,cwd,timeout=900,env=None):
+    return subprocess.run(argv,cwd=cwd,text=True,capture_output=True,timeout=timeout,env=env,check=False)
+
+def checked_count(kind,output):
+    if kind=="swift":
+        values=re.findall(r"Test run with (\d+) tests? in .*passed",output)
+        return bool(values) and int(values[-1])>0
+    if kind=="python":
+        match=re.search(r"Ran (\d+) tests? in",output)
+        return bool(match) and int(match.group(1))>0 and not re.search(r"\bskipped=[1-9]",output)
+    if kind=="replay":
+        match=re.search(r"Lists: (\d+)/(\d+) matched\.",output)
+        return bool(match) and int(match.group(1))==int(match.group(2))>0
+    return True
+
+def counts(kind,output):
+    if kind=="swift":
+        matches=re.findall(r"Test run with (\d+) tests? in .*passed",output)
+        return (int(matches[-1]) if matches else 0,0)
+    if kind=="python":
+        match=re.search(r"Ran (\d+) tests? in",output);skip=re.search(r"skipped=(\d+)",output)
+        return (int(match.group(1)) if match else 0,int(skip.group(1)) if skip else 0)
+    if kind=="replay":
+        match=re.search(r"Lists: (\d+)/(\d+) matched\.",output)
+        return (int(match.group(1)) if match and match.group(1)==match.group(2) else 0,0)
+    return (1,0)
+
+def build_native(repo,logs,run):
+    project=logs/"project";project.mkdir(exist_ok=True)
+    commands=[
+        ["xcodegen","generate","--spec",str(repo/"apps/apple/project.yml"),"--project",str(project)],
+        ["xcodebuild","-project",str(project/"KoeProbe.xcodeproj"),"-scheme","KoeProbe","-configuration","Debug","-destination","platform=macOS","-derivedDataPath",str(logs/"derived"),"-clonedSourcePackagesDirPath",str(logs/"packages"),"-packageCachePath",str(logs/"package-cache"),"-disablePackageRepositoryCache","-disableAutomaticPackageResolution","-skipPackageUpdates","build","CODE_SIGNING_ALLOWED=NO"]]
+    for n,argv in enumerate(commands):
+        if n==1:
+            for name in ("KoeKit","KoeProbe"):
+                target=project/name
+                if target.exists() and not target.is_symlink():
+                    target.rename(project/(name+"-generated"))
+                if not target.exists():target.symlink_to(repo/"apps/apple"/name,target_is_directory=True)
+        p=run(argv,cwd=repo);f=logs/f"app-{n}.log";f.write_text(p.stdout+p.stderr);f.chmod(0o600)
+        if p.returncode:raise ValueError("native_app_build_failed")
+    with (logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist").open("rb") as stream:info=plistlib.load(stream)
+    value=info.get("NSBluetoothAlwaysUsageDescription")
+    if not isinstance(value,str) or not value.strip() or not info.get("CFBundleIdentifier"):raise ValueError("bundle_declaration_missing")
+    with (repo/"apps/apple/KoeProbe/Info.plist").open("rb") as stream:expected=plistlib.load(stream)
+    if value!=expected.get("NSBluetoothAlwaysUsageDescription"):raise ValueError("bundle_declaration_differs_from_source")
+    return commands[-1], logs/"app-1.log"
+
+def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
+    repo=Path(plan["repo"]);out={k:v for k,v in plan.items() if k!="checks"};out["checks"]=[]
+    if plan["status"]!="ready":return out
+    logs=Path(log_root) if log_root else repo/".koe-evidence"/"checks"/str(uuid.uuid4())
+    if not logs.is_absolute():logs=repo/logs
+    if repo.resolve() not in logs.resolve().parents or ".koe-evidence" not in logs.relative_to(repo).parts:
+        raise ValueError("evidence_root_outside_private_checkout_area")
+    for ancestor in [logs,*logs.parents]:
+        if ancestor==repo:break
+        if ancestor.is_symlink():raise ValueError("evidence_symlink_not_allowed")
+    if logs.exists() and any(logs.iterdir()):raise ValueError("evidence_directory_not_empty")
+    logs.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(logs,0o700)
+    facts={}
+    for key,argv in (("head",["git","rev-parse","HEAD"]),("os",["sw_vers","-productVersion"]),("xcode",["xcodebuild","-version"]),("ios_sdk",["xcrun","--sdk","iphonesimulator","--show-sdk-version"])):
+        if key=="head" or plan["apple"]=="applicable":
+            try:
+                p=run(argv,cwd=repo,timeout=30);facts[key]=p.stdout.strip() if not p.returncode else "unavailable"
+            except (OSError,subprocess.SubprocessError):facts[key]="unavailable"
+    out["environment"]=facts
+    if strict_26 and plan["apple"]=="applicable" and (not facts.get("os","").startswith("26.") or not facts.get("ios_sdk","").startswith("26.")):
+        out.update(status="blocked",issues=["required_26_environment_unavailable"]);return out
+    for item in plan["checks"]:
+        name=item["name"];started=time.monotonic()
+        try:
+            argv=item["argv"]
+            if argv==["INTERNAL_IOS_BUILD"]:
+                sdk=run(["xcrun","--sdk","iphonesimulator","--show-sdk-path"],cwd=repo,timeout=30)
+                if sdk.returncode:raise ValueError("sdk_unavailable")
+                argv=["swift","build","--package-path","apps/apple/KoeKit","--scratch-path",str(logs/"ios"),"--triple","arm64-apple-ios26.0-simulator","--sdk",sdk.stdout.strip(),"-Xswiftc","-strict-concurrency=complete"]
+            if argv==["INTERNAL_APP_BUILD"]:
+                argv,evidence=build_native(repo,logs,run);row=dict(name=name,status="passed",duration=time.monotonic()-started,exit_code=0,evidence=str(evidence.relative_to(repo)),command=argv,executed=1,test_count=1,skipped=0,kind="build",sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
+            else:
+                p=run(argv,cwd=repo);output=p.stdout+p.stderr
+                file=logs/(name+".log");file.write_text(output);file.chmod(0o600)
+                good=not p.returncode and checked_count(item.get("count"),output)
+                executed,skipped=counts(item.get("count"),output)
+                row=dict(name=name,status="passed" if good else "failed",exit_code=p.returncode,duration=time.monotonic()-started,evidence=str(file.relative_to(repo)),command=argv,executed=executed,test_count=executed,skipped=skipped,kind=item.get("count") or "static",sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+        except (OSError,ValueError,subprocess.SubprocessError):
+            row=dict(name=name,status="blocked",reason="check_execution_failed",duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
+        out["checks"].append(row)
+    out["status"]="passed" if out["checks"] and all(r["status"]=="passed" for r in out["checks"]) else "failed"
+    return out
+
+def attach_receipts(result,task_id,attempt):
+    head=result.get("environment",{}).get("head","")
+    if not task_id or not attempt or not re.fullmatch(r"[0-9a-f]{40}",head):
+        raise ValueError("receipt_context_incomplete")
+    receipts={}
+    for item in result.get("checks",[]):
+        if item["status"]!="passed" or item.get("executed",0)<1 or item.get("skipped")!=0:
+            continue
+        receipts[item["name"]]=dict(task_id=task_id,attempt=attempt,head=head,status="PASS",
+            executed=item["executed"],skipped=item["skipped"],kind=item["kind"],
+            command=item["command"],exit_code=item["exit_code"],evidence=item["evidence"],sha256=item["sha256"])
+    result["trusted_checks"]=receipts
+    return result
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo",type=Path,default=Path.cwd());p.add_argument("--profile",choices=("skills","apple","auto"),default="auto")
+    p.add_argument("--python",default=sys.executable);p.add_argument("--strict-26",action="store_true")
+    p.add_argument("--plan-only",action="store_true",help="read-only plan, no builds, logs or writes");p.add_argument("--output",type=Path);p.add_argument("--evidence-root",type=Path);p.add_argument("--task-id");p.add_argument("--attempt")
+    a=p.parse_args()
+    try:
+        plan=plan_checks(a.repo,a.profile,a.python);result=plan if a.plan_only else real_run(plan,strict_26=a.strict_26,log_root=a.evidence_root)
+        if not a.plan_only and (a.task_id or a.attempt):result=attach_receipts(result,a.task_id,a.attempt)
+    except (OSError,ValueError,TypeError):result=dict(schema=1,status="blocked",issues=["source_or_plan_unavailable"])
+    text=json.dumps(result,ensure_ascii=False,sort_keys=True,indent=2)
+    if a.output and not a.plan_only:
+        fd=os.open(a.output,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+        with os.fdopen(fd,"w") as f:f.write(text+"\n")
+    print(text);return 0 if result["status"] in ("passed","ready") else 1
+
+if __name__=="__main__":raise SystemExit(main())
