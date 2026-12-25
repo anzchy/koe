@@ -322,4 +322,136 @@ class StatusBypassR3(unittest.TestCase):
                 with self.assertRaises(m.StateError):self.store.supersede_blocked('send-r3','round-two',proof)
         self.assertEqual(self.store.load()['actions']['send-r3']['status'],'blocked')
 
+class DeliveryLifecycleC(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.store=m.RunStore(Path(self.temp.name)/'run');self.store.initialize('lifecycle',SCOPE,AUTH)
+        self.store.register_task('old',dict(issue=27,status='ready'))
+        self.store.register_task('new',dict(issue=27,status='ready',attempt='r2'))
+    def create(self):
+        self.store.accept_event(dict(id='old-event',task_id='old'),[dict(id='send',task_id='old',kind='dispatch',payload={})])
+    def proof(self,outcome='not_applied',source='herdr'):
+        a=self.store.load()['actions']['send']
+        return dict(evidence=dict(action_id='send',kind='dispatch',outcome=outcome,source=source,
+            observed_at=m.time.time(),attempt_number=a.get('attempt_number',0),definition_sha256=m.definition_digest(a['definition'])))
+    def uncertain(self):
+        self.create()
+        with patch.object(m.time,'time',return_value=10):self.store.claim('send','one',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover()
+    def test_attention_block_can_finish_delivery_from_remote_applied_without_resend(self):
+        self.create();self.store.claim('send','one');self.store.block('send','one','agent_requires_attention')
+        self.store.reconcile('send','applied',self.proof('applied'))
+        self.assertEqual(self.store.load()['actions']['send']['status'],'completed')
+        self.assertEqual(self.store.load()['tasks']['old']['status'],'ready')
+        self.assertEqual(self.store.pending_actions(),[])
+    def test_uncertain_can_be_directly_superseded_from_fresh_not_applied(self):
+        self.uncertain();self.store.supersede_action('send','new',self.proof())
+        self.assertEqual(self.store.load()['actions']['send']['status'],'superseded')
+        self.assertEqual(self.store.load()['tasks']['old']['status'],'superseded')
+    def test_pending_permission_can_be_replaced_after_new_readback(self):
+        self.uncertain()
+        with patch.object(m.time,'time',return_value=12):proof=self.proof()
+        self.store.reconcile('send','not_applied',proof)
+        with self.assertRaises(m.StateError):self.store.supersede_action('send','new',proof)
+        self.store.supersede_action('send','new',self.proof())
+        self.assertEqual(self.store.load()['actions']['send']['status'],'superseded')
+    def test_unstarted_task_has_safe_controlled_supersession(self):
+        old=self.store.load()['tasks']['old']
+        proof=dict(evidence=dict(task_id='old',outcome='not_started',source='runtime',observed_at=m.time.time(),task_sha256=m.task_digest(old)))
+        self.store.supersede_unstarted_task('old','new',proof)
+        task=self.store.load()['tasks']['old']
+        self.assertEqual(task['status'],'superseded');self.assertEqual(task['superseded_by'],'new')
+        self.assertEqual(task['history'][-1]['previous_task'],old)
+
+    def test_lifecycle_supersession_rejects_stale_or_unproven_results(self):
+        self.uncertain();valid=self.proof()
+        for key,value in [('attempt_number',0),('definition_sha256','0'*64),('outcome','blocked'),('source','runtime')]:
+            bad=json.loads(json.dumps(valid));bad['evidence'][key]=value
+            with self.subTest(key=key),self.assertRaises(m.StateError):self.store.supersede_action('send','new',bad)
+        with self.assertRaises(m.StateError):self.store.supersede_action('send','new',{})
+        self.assertEqual(self.store.load()['actions']['send']['status'],'uncertain')
+    def test_blocked_unknown_requires_remote_not_applied_but_attention_cannot_reset(self):
+        self.create();self.store.claim('send','one');self.store.block('send','one','delivery_unknown')
+        with self.assertRaises(m.StateError):self.store.supersede_action('send','new',self.proof(source='runtime'))
+        self.store.supersede_action('send','new',self.proof())
+        self.assertEqual(self.store.load()['actions']['send']['status'],'superseded')
+    def test_delivered_block_needs_remote_applied_and_never_completes_task_acceptance(self):
+        self.create();self.store.claim('send','one');self.store.block('send','one','agent_requires_attention')
+        for outcome,source in [('applied','runtime'),('not_applied','herdr'),('blocked','herdr')]:
+            with self.subTest(outcome=outcome,source=source),self.assertRaises(m.StateError):
+                self.store.reconcile('send',outcome,self.proof(outcome,source))
+        with self.assertRaises(m.StateError):self.store.supersede_action('send','new',self.proof())
+        self.store.reconcile('send','applied',self.proof('applied'))
+        self.assertEqual(self.store.load()['tasks']['old']['status'],'ready')
+        self.assertEqual(self.store.load()['actions']['send']['status'],'completed')
+        with self.assertRaises(m.StateError):self.store.supersede_action('send','new',self.proof())
+    def test_queued_or_started_journal_cannot_be_replaced_as_not_applied(self):
+        self.uncertain()
+        for phase in ['sent','started']:
+            (self.store.root/'dispatch-send.json').write_text(json.dumps(dict(phase=phase)))
+            with self.subTest(phase=phase),self.assertRaises(m.StateError):self.store.supersede_action('send','new',self.proof())
+        self.assertEqual(self.store.load()['actions']['send']['status'],'uncertain')
+    def test_unknown_block_can_be_completed_by_explicit_remote_applied(self):
+        self.create();self.store.claim('send','one');self.store.block('send','one','delivery_unknown')
+        self.store.reconcile('send','applied',self.proof('applied'))
+        self.assertEqual(self.store.load()['actions']['send']['status'],'completed')
+    def test_unstarted_task_rejects_missing_or_stale_proof_and_any_workflow_activity(self):
+        old=self.store.load()['tasks']['old']
+        proof=dict(evidence=dict(task_id='old',outcome='not_started',source='runtime',observed_at=m.time.time(),task_sha256=m.task_digest(old)))
+        with self.assertRaises(m.StateError):self.store.supersede_unstarted_task('old','new',{})
+        self.store.update_task('old',dict(pr=24))
+        with self.assertRaises(m.StateError):self.store.supersede_unstarted_task('old','new',proof)
+        self.create()
+        current=self.store.load()['tasks']['old'];proof['evidence']['task_sha256']=m.task_digest(current)
+        with self.assertRaises(m.StateError):self.store.supersede_unstarted_task('old','new',proof)
+    def test_superseded_task_cannot_be_reawakened_by_late_listener_events(self):
+        self.uncertain();self.store.supersede_action('send','new',self.proof())
+        with self.assertRaises(m.StateError):self.store.accept_event(dict(id='late-event',task_id='old'),
+            [dict(id='late-action',task_id='new',kind='audit',payload={})])
+        with self.assertRaises(m.StateError):self.store.accept_event(dict(id='new-event',task_id='new'),
+            [dict(id='wrong-old-action',task_id='old',kind='dispatch',payload={})])
+
+    def test_zero_activity_configuration_block_can_be_safely_replaced(self):
+        self.store.update_task('old',dict(status='blocked'))
+        old=self.store.load()['tasks']['old']
+        proof=dict(evidence=dict(task_id='old',outcome='not_started',source='runtime',observed_at=m.time.time(),task_sha256=m.task_digest(old)))
+        self.store.supersede_unstarted_task('old','new',proof)
+        with self.assertRaises(m.StateError):self.store.update_task('old',dict(status='ready'))
+        self.assertEqual(self.store.load()['tasks']['old']['status'],'superseded')
+
+    def retire_old(self):
+        self.uncertain();self.store.supersede_action('send','new',self.proof())
+    def stale_inspect(self,identifier='dismiss-stale'):
+        return dict(id=identifier,task_id='old',kind='inspect',payload=dict(event_id='late-event',disposition='superseded'))
+    def test_retired_producer_can_durably_record_stale_event_then_bound_listener_ack(self):
+        import listen
+        self.retire_old()
+        event=dict(id='late-event',task_id='old');action=self.stale_inspect()
+        self.assertTrue(self.store.accept_event(event,[action])['ack_ready'])
+        self.assertTrue(self.store.accept_event(event,[action])['duplicate'])
+        directory=Path(self.temp.name)/'listener';directory.mkdir()
+        thread='00000000-0000-4000-8000-000000000001'
+        listen.atomic(directory/'config.json',dict(event='late-event',task='old',thread=thread,run_store=str(self.store.root)))
+        listen.atomic(directory/'receipt.json',dict(thread=thread))
+        listen.atomic(directory/'status.json',dict(state='queued'))
+        with contextlib.redirect_stdout(__import__('io').StringIO()):listen.acknowledge(directory,thread)
+        self.assertEqual(listen.read(directory/'status.json')['state'],'acknowledged')
+        self.assertEqual(self.store.load()['tasks']['old']['status'],'superseded')
+        self.assertEqual(self.store.pending_actions()[0]['kind'],'inspect')
+    def test_retired_producer_cannot_hide_executable_payload_in_inspect(self):
+        self.retire_old()
+        for action in [dict(self.stale_inspect(),kind='dispatch'),dict(self.stale_inspect(),task_id='new'),
+                       dict(self.stale_inspect(),payload=dict(stage='merge_spec')),
+                       dict(self.stale_inspect(),depends_on=['send'])]:
+            with self.assertRaises(m.StateError):self.store.accept_event(dict(id='late-event',task_id='old'),[action])
+        self.assertEqual(self.store.pending_actions(),[])
+    def test_exact_historical_event_remains_idempotent_after_producer_retires(self):
+        event=dict(id='historical',task_id='old')
+        action=dict(id='historical-inspect',task_id='new',kind='inspect',payload={})
+        self.store.accept_event(event,[action]);self.retire_old()
+        revision=self.store.load()['revision']
+        self.assertTrue(self.store.accept_event(event,[action])['duplicate'])
+        self.assertEqual(self.store.load()['revision'],revision)
+        with self.assertRaises(m.StateError):self.store.accept_event(event,[dict(action,kind='dispatch')])
+
 if __name__=='__main__':unittest.main()

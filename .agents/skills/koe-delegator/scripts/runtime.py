@@ -18,12 +18,15 @@ READ_ONLY = {"verify", "schedule", "inspect", "preflight"}
 EXTERNAL = {"dispatch", "open_pr", "merge", "close_issue", "comment", "push", "ack", "audit"}
 
 TASK_STATUSES = frozenset({"pending", "ready", "dispatched", "working", "inflight", "paused", "blocked", "done", "completed", "failed", "cancelled", "superseded"})
-PRESEND_REASONS = frozenset({"preflight_failed", "listener_or_presend_check_failed"})
+PRESEND_REASONS = frozenset({"preflight_failed", "listener_or_presend_check_failed", "invalid_payload", "brief_unavailable", "preflight_collection_failed"})
 
 class StateError(ValueError): pass
 
 def definition_digest(definition):
     return hashlib.sha256(json.dumps(definition, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+def task_digest(metadata):
+    return definition_digest(metadata)
 
 def task_status(value):
     if not isinstance(value, str) or value not in TASK_STATUSES:
@@ -136,6 +139,8 @@ class RunStore:
                 raise StateError("revision conflict")
             task = run["tasks"].get(task_id)
             if task is None: raise StateError("unknown task")
+            if task.get("status") == "superseded" and "status" in changes:
+                raise StateError("retired task rounds cannot be reactivated")
             if "dispatch" in changes and changes["dispatch"] != task.get("dispatch"):
                 in_flight = any(a["task_id"] == task_id and a["kind"] in {"dispatch", "audit"}
                                 and a["status"] in {"running", "completed", "uncertain"}
@@ -153,11 +158,11 @@ class RunStore:
             if all(task.get(k) == v for k, v in changes.items()): return copy.deepcopy(task)
             task.update(changes); self._write(run); return copy.deepcopy(task)
     @staticmethod
-    def _action(value, run):
+    def _action(value, run, retired_inspect=False):
         value = clone(value)
         if not isinstance(value, dict): raise StateError("action object required")
         ident(value.get("id")); ident(value.get("task_id"))
-        if value["task_id"] not in run["tasks"] or value.get("kind") not in READ_ONLY | EXTERNAL: raise StateError("unknown task or action kind")
+        if value["task_id"] not in run["tasks"] or (run["tasks"][value["task_id"]].get("status") == "superseded" and not (retired_inspect and value.get("kind") == "inspect")) or value.get("kind") not in READ_ONLY | EXTERNAL: raise StateError("unknown task or action kind")
         if set(value) - {"id", "task_id", "kind", "payload", "depends_on"}: raise StateError("runner fields are reserved")
         value.setdefault("payload", {}); value.setdefault("depends_on", [])
         if not isinstance(value["payload"], dict) or not isinstance(value["depends_on"], list): raise StateError("invalid action shape")
@@ -176,7 +181,23 @@ class RunStore:
             meta = run["tasks"][event["task_id"]]
             for k in ("attempt", "source", "base", "head"):
                 if k in meta and event.get(k) != meta[k]: raise StateError("event identity mismatch")
-            actions = [self._action(a, run) for a in next_actions]
+            if event_id in run["events"]:
+                normalized = []
+                for action in next_actions:
+                    if not isinstance(action, dict): raise StateError("action object required")
+                    item = dict(action); item.setdefault("payload", {}); item.setdefault("depends_on", [])
+                    normalized.append(item)
+                if run["events"][event_id]["identity"] != dict(event=event, actions=normalized):
+                    raise StateError("event id reused")
+                return dict(event_id=event_id, ack_ready=True, duplicate=True)
+            retired = meta.get("status") == "superseded"
+            if retired and (len(next_actions) != 1 or not isinstance(next_actions[0], dict)
+                or next_actions[0].get("task_id") != event["task_id"]
+                or next_actions[0].get("kind") != "inspect"
+                or next_actions[0].get("payload") != {"event_id": event_id, "disposition": "superseded"}
+                or next_actions[0].get("depends_on", []) != []):
+                raise StateError("retired producer only permits stale-event inspection")
+            actions = [self._action(a, run, retired_inspect=retired) for a in next_actions]
             # The event belongs to its producer. Next actions can target other
             # registered tasks in this run, such as independent audit children.
             if len({a["id"] for a in actions}) != len(actions): raise StateError("invalid event action set")
@@ -193,9 +214,6 @@ class RunStore:
             done = set()
             for node in graph: visit(node, set(), done)
             identity = dict(event=event, actions=actions)
-            if event_id in run["events"]:
-                if run["events"][event_id]["identity"] != identity: raise StateError("event id reused")
-                return dict(event_id=event_id, ack_ready=True, duplicate=True)
             for action in actions:
                 if action["id"] not in run["actions"]:
                     run["actions"][action["id"]] = dict(action, definition=copy.deepcopy(action), status="pending", owner=None, lease_until=None, result=None)
@@ -309,35 +327,106 @@ class RunStore:
             action.update(status="pending", owner=None, lease_until=None, result=proof)
             self._write(run); return copy.deepcopy(action)
 
-    def supersede_blocked(self, action_id, replacement_task_id, result, expected_revision=None):
+    @staticmethod
+    def _replacement(run, task_id, replacement_task_id):
+        original = run["tasks"].get(task_id)
+        replacement = run["tasks"].get(replacement_task_id)
+        if (not original or not replacement or task_id == replacement_task_id
+            or original.get("status") == "superseded"
+            or replacement.get("issue") != original.get("issue")
+            or replacement.get("issue") not in run["scope"]["issues"]
+            or replacement.get("status") not in {"pending", "ready"}):
+            raise StateError("replacement task is not a new scoped round")
+        old_event = (original.get("dispatch") or {}).get("event_id")
+        new_event = (replacement.get("dispatch") or {}).get("event_id")
+        if old_event and old_event == new_event:
+            raise StateError("replacement round needs a fresh event id")
+        return original, replacement
+
+    def _known_applied(self, action):
+        if (action.get("result") or {}).get("reason") == "agent_requires_attention":
+            return True
+        if ((action.get("result") or {}).get("evidence") or {}).get("outcome") == "applied":
+            return True
+        journal = self.root / ("dispatch-" + action["id"] + ".json")
+        return journal.exists() and json.loads(journal.read_text()).get("phase") in {"sent", "started"}
+
+    def _supersede_proof(self, action, result):
+        if action["kind"] in READ_ONLY:
+            return self._readback(action, "not_applied", result, allow_runtime=True)
+        if self._known_applied(action):
+            raise StateError("confirmed delivery must be reconciled as applied")
+        if action["status"] == "blocked" and (action.get("result") or {}).get("reason") in PRESEND_REASONS:
+            journal = self.root / ("dispatch-" + action["id"] + ".json")
+            if not journal.exists() or json.loads(journal.read_text()).get("phase") in {"preflight", "registered", "reconciled_not_applied"}:
+                return self._blocked_safe(action, result)
+        proof = self._readback(action, "not_applied", result)
+        if action["status"] == "pending":
+            permit = action.get("replay_authorization") or {}
+            if (permit.get("action_id") != action["id"]
+                or permit.get("from_attempt") != action.get("attempt_number", 0)
+                or permit.get("for_attempt") != action.get("attempt_number", 0) + 1
+                or permit.get("definition_sha256") != definition_digest(action["definition"])
+                or proof["evidence"]["observed_at"] <= permit.get("evidence", {}).get("observed_at", float("inf"))):
+                raise StateError("pending replacement needs fresh bound non-delivery proof")
+        return proof
+
+    def supersede_action(self, action_id, replacement_task_id, result, expected_revision=None):
         ident(action_id); ident(replacement_task_id)
         with self._lock():
             run = self._read()
             if expected_revision is not None and (type(expected_revision) is not int or run["revision"] != expected_revision):
                 raise StateError("revision conflict")
             action = run["actions"].get(action_id)
-            if not action or action["status"] != "blocked": raise StateError("action is not blocked")
-            replacement = run["tasks"].get(replacement_task_id)
-            original = run["tasks"][action["task_id"]]
-            if (not replacement or replacement_task_id == action["task_id"]
-                or replacement.get("issue") != original.get("issue")
-                or replacement.get("issue") not in run["scope"]["issues"]
-                or replacement.get("status") not in {"pending", "ready"}):
-                raise StateError("replacement task is not a new scoped round")
-            proof = self._blocked_safe(action, result)
-            action.setdefault("history", []).append(dict(event="supersede_blocked", at=time.time(),
-                attempt_number=action.get("attempt_number", 0), result=copy.deepcopy(action.get("result")), evidence=proof))
+            if not action or action["status"] not in {"blocked", "uncertain", "pending"}:
+                raise StateError("action is not safely replaceable")
+            original, _ = self._replacement(run, action["task_id"], replacement_task_id)
+            proof = self._supersede_proof(action, result)
+            action.setdefault("history", []).append(dict(event="supersede_blocked" if action["status"] == "blocked" else "supersede_action", at=time.time(),
+                attempt_number=action.get("attempt_number", 0), previous_status=action["status"], result=copy.deepcopy(action.get("result")), evidence=proof))
+            action.pop("replay_authorization", None)
             action.update(status="superseded", superseded_by=replacement_task_id, owner=None, lease_until=None)
             if not any(a["task_id"] == action["task_id"] and a["status"] in {"pending", "running", "blocked", "uncertain"}
                        for a in run["actions"].values()):
                 original["status"] = "superseded"
             self._write(run); return copy.deepcopy(action)
 
+    def supersede_blocked(self, action_id, replacement_task_id, result, expected_revision=None):
+        return self.supersede_action(action_id, replacement_task_id, result, expected_revision)
+
+    def supersede_unstarted_task(self, task_id, replacement_task_id, result, expected_revision=None):
+        ident(task_id); ident(replacement_task_id); result = clone(result)
+        with self._lock():
+            run = self._read()
+            if expected_revision is not None and (type(expected_revision) is not int or run["revision"] != expected_revision):
+                raise StateError("revision conflict")
+            original, _ = self._replacement(run, task_id, replacement_task_id)
+            if original.get("status") not in {"pending", "ready", "blocked"}:
+                raise StateError("task is not unstarted")
+            if any(a["task_id"] == task_id for a in run["actions"].values()) or any(
+                e.get("identity", {}).get("event", {}).get("task_id") == task_id for e in run["events"].values()):
+                raise StateError("task already has workflow activity")
+            evidence = result.get("evidence") if isinstance(result, dict) else None
+            if (not isinstance(evidence, dict) or evidence.get("task_id") != task_id
+                or evidence.get("outcome") != "not_started" or evidence.get("source") != "runtime"
+                or type(evidence.get("observed_at")) not in (int, float)
+                or not math.isfinite(evidence["observed_at"]) or evidence["observed_at"] <= 0
+                or evidence.get("task_sha256") != task_digest(original)):
+                raise StateError("current unstarted task proof required")
+            previous = copy.deepcopy(original)
+            original.setdefault("history", []).append(dict(event="supersede_unstarted_task", at=time.time(), previous_task=previous, evidence=result))
+            original.update(status="superseded", superseded_by=replacement_task_id)
+            self._write(run); return copy.deepcopy(original)
+
     def reconcile(self, action_id, outcome, result):
         ident(action_id)
         with self._lock():
             run = self._read(); action = run["actions"].get(action_id)
-            if not action or action["status"] != "uncertain": raise StateError("action is not uncertain")
+            if not action or not (action["status"] == "uncertain" or
+                (action["status"] == "blocked" and action["kind"] in {"dispatch", "audit"} and outcome == "applied")):
+                raise StateError("action does not accept this reconciliation")
+            if outcome == "not_applied" and self._known_applied(action):
+                raise StateError("confirmed delivery cannot be declared not applied")
             proof = self._readback(action, outcome, result)
             action.setdefault("history", []).append(dict(event="reconcile", at=time.time(),
                 attempt_number=action.get("attempt_number", 0), outcome=outcome, evidence=proof))
@@ -348,7 +437,7 @@ class RunStore:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__); p.add_argument("--store", type=Path, required=True)
-    p.add_argument("command", choices=["init", "status", "register", "update", "event", "pending", "claim", "complete", "block", "recover", "reconcile", "resume-blocked", "supersede-blocked"])
+    p.add_argument("command", choices=["init", "status", "register", "update", "event", "pending", "claim", "complete", "block", "recover", "reconcile", "resume-blocked", "supersede-blocked", "supersede-action", "supersede-task"])
     p.add_argument("--input", type=Path); p.add_argument("--action"); p.add_argument("--owner"); p.add_argument("--lease", type=float, default=300); p.add_argument("--outcome"); p.add_argument("--replacement-task"); p.add_argument("--revision", type=int)
     args = p.parse_args(); store = RunStore(args.store); data = json.loads(args.input.read_text()) if args.input else {}
     if args.command == "init": result = store.initialize(data["run_id"], data["scope"], data["authorization"])
@@ -362,6 +451,8 @@ def main():
     elif args.command == "block": result = store.block(args.action, args.owner, data["reason"])
     elif args.command == "recover": result = store.recover()
     elif args.command == "resume-blocked": result = store.resume_blocked(args.action, data, args.revision)
+    elif args.command == "supersede-action": result = store.supersede_action(args.action, args.replacement_task, data, args.revision)
+    elif args.command == "supersede-task": result = store.supersede_unstarted_task(data["task_id"], args.replacement_task, data, args.revision)
     elif args.command == "supersede-blocked": result = store.supersede_blocked(args.action, args.replacement_task, data, args.revision)
     else: result = store.reconcile(args.action, args.outcome, data)
     print(json.dumps(result, ensure_ascii=False, indent=2))
