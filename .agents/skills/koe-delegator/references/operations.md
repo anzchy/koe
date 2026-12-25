@@ -62,3 +62,9 @@ python3 -B .agent/skills/koe-delegator/scripts/advance.py \
 ```
 
 执行后读回动作状态和实际终端活动。恢复继续同一动作，不重新登记另一份简报。
+
+## 已取代任务的迟到事件
+
+迟到通知不复活旧任务。核对绑定监听与旧任务已取代状态后，accept_event只允许登记一个同任务inspect，payload精确为event_id和disposition="superseded"，无依赖。历史已接受事件只能原样幂等返回。
+
+该inspect只在delegator本地通过claim/complete记录旧事件处置，再按绑定listener确认收件。不要送入merge、close或audit执行器，不附stage，不派生其他任务。这样可以消费迟到事件，同时保持旧任务superseded。
