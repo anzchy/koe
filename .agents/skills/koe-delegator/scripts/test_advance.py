@@ -383,7 +383,7 @@ class RuntimeIntegration(unittest.TestCase):
             self.assertEqual(store.load()["actions"][plan[0]["id"]]["status"],"completed")
             self.assertEqual(sum(x[:2]==["pr","merge"] for x in g.writes),1)
 
-def actual_dispatch_bridge(calls, busy=False, blocked_after_send=False, prompt_timeout=False):
+def actual_dispatch_bridge(calls, busy=False, blocked_after_send=False, prompt_timeout=False, listener_state="started", terminal=None, collection_error=False):
     import contextlib,subprocess,json
     from unittest.mock import patch
     import dispatch
@@ -392,17 +392,22 @@ def actual_dispatch_bridge(calls, busy=False, blocked_after_send=False, prompt_t
     def tool(argv,**kwargs):
         if any(str(p).endswith("listen.py") for p in argv):
             event=argv[argv.index("--event")+1];calls.append(("listener",event))
-            return subprocess.CompletedProcess(argv,0,json.dumps(dict(event=event,state="started")),"")
+            return subprocess.CompletedProcess(argv,0,json.dumps(dict(event=event,state=listener_state)),"")
         if "prompt" in argv:
             calls.append(("prompt",argv[-1]))
             if prompt_timeout:raise subprocess.TimeoutExpired("herdr",30)
             return subprocess.CompletedProcess(argv,0,json.dumps(dict(result=dict(type="agent_prompted"))),"")
+        if argv[0]!="herdr" or argv[-2]!="get":raise AssertionError("only listener, prompt, and read-back are authorized")
         return subprocess.CompletedProcess(argv,0,json.dumps(dict(result=dict(agent=dict(SNAP["agent"],agent_status="blocked" if blocked_after_send else "working")))),"")
     snap=copy.deepcopy(SNAP)
     if busy:snap["agent"]["agent_status"]="working"
+    if terminal:snap["agent"]["terminal_id"]=terminal
+    def collect_snapshot(plan,**kwargs):
+        if collection_error and plan["task_id"]=="task-13":raise AttributeError("synthetic collection failure")
+        return copy.deepcopy(snap)
     @contextlib.contextmanager
     def context():
-        with patch.object(dispatch,"collect",return_value=snap),patch.object(dispatch,"execute_dispatch",side_effect=lambda p,s,o:real(p,s,o,run=tool)):
+        with patch.object(dispatch,"collect",side_effect=collect_snapshot),patch.object(dispatch,"execute_dispatch",side_effect=lambda p,s,o:real(p,s,o,run=tool)):
             yield
     return context()
 
@@ -575,5 +580,129 @@ class R2Recovery(unittest.TestCase):
             self.assertEqual(sum(kind=="prompt" for kind,_ in calls),1)
             self.assertNotIn("task-13-r2.dispatch",store.load()["actions"])
 
+
+
+class LifecycleMatrix(unittest.TestCase):
+    """Real store/dispatcher lifecycle, mocking only external observations."""
+    make_store=RuntimeIntegration.make_store
+    ready_rows=R2Recovery.ready_rows
+    def setup_round(self, root, issues=(12,13)):
+        store,plan=self.make_store(root,list(issues));g=FakeGH();g.rows=self.ready_rows(*issues[1:])
+        store.register_task("task-13",dict(issue=13,status="ready",dispatch=dispatch_config(root)))
+        return store,plan,g,[]
+
+    def test_sent_attention_applied_proof_finishes_delivery_without_reprompt(self):
+        from advance import advance_run,action_readback
+        from itertools import product
+        from unittest.mock import patch
+        import time
+        for source,delivery in product(("herdr","codex"),("attention","timeout")):
+            with self.subTest(source=source,delivery=delivery),tempfile.TemporaryDirectory() as t:
+                store,plan,g,calls=self.setup_round(Path(t))
+                with actual_dispatch_bridge(calls,blocked_after_send=delivery=="attention",prompt_timeout=delivery=="timeout"):
+                    first=advance_run(store,"task-12",g,"first",True)
+                if delivery=="timeout":
+                    with patch("runtime.time.time",return_value=time.time()+1000):store.recover()
+                old=store.load()["actions"]["task-13.dispatch"]
+                self.assertEqual(first["status"],"blocked")
+                rejected=(("applied","runtime"),)+((("not_applied","herdr"),) if delivery=="attention" else ())
+                for outcome,origin in rejected:
+                    with self.assertRaises(ValueError):
+                        if outcome=="applied":store.reconcile(old["id"],outcome,action_readback(old,origin,outcome))
+                        else:
+                            store.register_task("not-sent-replacement",dict(issue=13,status="ready"))
+                            store.supersede_action(old["id"],"not-sent-replacement",action_readback(old,origin,outcome))
+                store.reconcile(old["id"],"applied",action_readback(old,source,"applied"))
+                with actual_dispatch_bridge(calls):
+                    import dispatch
+                    receipt=dispatch.execute_dispatch(old["payload"],store,"already-delivered")
+                    self.assertEqual(receipt["state"],"started")
+                    second=advance_run(store,"task-12",g,"readback",True)
+                    third=advance_run(store,"task-12",g,"restart",True)
+                self.assertEqual(second["status"],"completed");self.assertEqual(third["status"],"completed")
+                self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
+                self.assertEqual(store.load()["actions"][old["id"]]["status"],"completed")
+
+    def test_unknown_delivery_new_round_requires_fresh_remote_proof_matrix(self):
+        from advance import advance_run,action_readback
+        from unittest.mock import patch
+        import time
+        for obstruction in ("queued_listener","terminal_changed"):
+            with self.subTest(obstruction=obstruction),tempfile.TemporaryDirectory() as t:
+                root=Path(t);store,plan,g,calls=self.setup_round(root)
+                with actual_dispatch_bridge(calls,prompt_timeout=True):advance_run(store,"task-12",g,"timeout",True)
+                with patch("runtime.time.time",return_value=time.time()+1000):store.recover()
+                old=store.load()["actions"]["task-13.dispatch"]
+                store.register_task("task-13-r2",dict(issue=13,status="ready",dispatch=dispatch_config(root,"task-13-r2","task13-r2")))
+                with self.assertRaises(ValueError):store.supersede_action(old["id"],"task-13-r2",action_readback(old,"runtime"))
+                readback=action_readback(old,"herdr")
+                store.reconcile(old["id"],"not_applied",readback)
+                with self.assertRaises(ValueError):
+                    store.supersede_action(old["id"],"task-13-r2",readback)
+                options={"listener_state":"queued"} if obstruction=="queued_listener" else {"terminal":"replacement"}
+                with actual_dispatch_bridge(calls,**options):result=advance_run(store,"task-12",g,"obstructed",True)
+                self.assertEqual(result["status"],"blocked")
+                current=store.load()["actions"][old["id"]]
+                if current["status"]=="running":
+                    with patch("runtime.time.time",return_value=time.time()+1000):store.recover()
+                    current=store.load()["actions"][old["id"]]
+                store.supersede_action(old["id"],"task-13-r2",action_readback(current,"herdr"))
+                with actual_dispatch_bridge(calls):
+                    done=advance_run(store,"task-12",g,"replacement",True)
+                    again=advance_run(store,"task-12",g,"restart",True)
+                self.assertEqual(done["status"],"completed");self.assertEqual(again["status"],"completed")
+                self.assertEqual(sum(k=="prompt" for k,_ in calls),2)
+                self.assertEqual(store.load()["actions"][old["id"]]["status"],"superseded")
+                self.assertTrue(store.load()["actions"][old["id"]]["history"])
+
+    def test_unexpected_collection_failure_isolated_and_never_replayed(self):
+        from advance import advance_run
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);store,plan,g,calls=self.setup_round(root,(12,13,14))
+            store.register_task("task-14",dict(issue=14,status="ready",dispatch=dispatch_config(root,"task-14","task14-r1")))
+            with actual_dispatch_bridge(calls,collection_error=True):
+                first=advance_run(store,"task-12",g,"first",True)
+            self.assertEqual(first["status"],"blocked")
+            self.assertEqual(store.load()["actions"]["task-14.dispatch"]["status"],"completed")
+            self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
+            self.assertEqual(store.load()["actions"]["task-13.dispatch"]["status"],"blocked")
+
+    def test_bad_schema_and_missing_brief_isolated_from_healthy_sibling_matrix(self):
+        from advance import advance_run
+        corruptions=("required_tools","session","other_writes","thread","brief")
+        for field in corruptions:
+            for legacy_action in (False,True):
+                with self.subTest(field=field,legacy_action=legacy_action),tempfile.TemporaryDirectory() as t:
+                    root=Path(t);store,plan,g,calls=self.setup_round(root,(12,13,14))
+                    bad=dispatch_config(root)
+                    if field=="other_writes":bad[field]={"T9":None}
+                    elif field=="thread":bad[field]=7
+                    elif field!="brief":bad[field]=None
+                    store.update_task("task-13",dict(dispatch=bad))
+                    store.register_task("task-14",dict(issue=14,status="ready",dispatch=dispatch_config(root,"task-14","task14-r1")))
+                    if legacy_action:
+                        payload=dict(bad,action_id="task-13.dispatch",origin_schedule=plan[-1]["id"])
+                        store.accept_event(dict(id="legacy-bad",task_id="task-13"),[dict(id="task-13.dispatch",task_id="task-13",kind="dispatch",payload=payload)])
+                    if field=="brief":Path(bad["brief_file"]).unlink()
+                    with actual_dispatch_bridge(calls):result=advance_run(store,"task-12",g,"first",True)
+                    self.assertEqual(result["status"],"blocked")
+                    self.assertEqual(store.load()["actions"]["task-14.dispatch"]["status"],"completed")
+                    self.assertEqual(sum(k=="prompt" for k,_ in calls),1)
+                    new="task-13-r2";store.register_task(new,dict(issue=13,status="ready",dispatch=dispatch_config(root,new,"task13-r2")))
+                    if legacy_action:
+                        from advance import action_readback
+                        old=store.load()["actions"]["task-13.dispatch"]
+                        store.supersede_action(old["id"],new,action_readback(old))
+                    else:
+                        from runtime import definition_digest
+                        import time
+                        old=store.load()["tasks"]["task-13"]
+                        proof=dict(evidence=dict(task_id="task-13",outcome="not_started",source="runtime",observed_at=time.time(),task_sha256=definition_digest(old)))
+                        store.supersede_unstarted_task("task-13",new,proof)
+                    with actual_dispatch_bridge(calls):
+                        done=advance_run(store,"task-12",g,"replacement",True)
+                        again=advance_run(store,"task-12",g,"restart",True)
+                    self.assertEqual(done["status"],"completed");self.assertEqual(again["status"],"completed")
+                    self.assertEqual(sum(k=="prompt" for k,_ in calls),2)
 
 if __name__=="__main__":unittest.main()

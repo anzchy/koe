@@ -394,7 +394,7 @@ def enqueue_successors(store, action, result):
         payload = dispatch_payload(child_id, child, action)
         try:
             validate_payload(payload)
-        except (ValueError, OSError, KeyError, TypeError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
             failures[str(issue)] = "SUCCESSOR_DISPATCH_INVALID"
             continue
         prior = current["actions"].get(payload["action_id"])
@@ -430,7 +430,7 @@ def enqueue_successors(store, action, result):
             event.update({k: child[k] for k in ("attempt", "source", "base", "head") if k in child})
             store.accept_event(event, [next_action])
             enqueued.append(next_action["id"])
-        except (ValueError, OSError, KeyError, TypeError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
             if issue_has_dispatch(store.load(), issue):
                 skipped[str(issue)] = "ISSUE_ALREADY_RESERVED"
             else:
@@ -553,7 +553,7 @@ def advance_run(store, task_id, gh, owner, execute=False):
             try:
                 from dispatch import validate_payload
                 validate_payload(wanted)
-            except (ValueError, OSError, KeyError, TypeError):
+            except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 continue
         try:
             resume_local_action(store, action)
@@ -595,7 +595,20 @@ def advance_run(store, task_id, gh, owner, execute=False):
                     "blocked_issues": blocked_issues, "skipped_issues": skipped_issues,
                     "blocked_actions": reasons}
         action = pending[0]
-        result = advance_once(store, action["id"], bounded_id(owner, uuid.uuid4().hex), gh, execute=True)
+        instance = bounded_id(owner, uuid.uuid4().hex)
+        try:
+            result = advance_once(store, action["id"], instance, gh, execute=True)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            if action["kind"] not in {"dispatch", "audit"}:
+                raise
+            # An invalid legacy payload must not strand healthy siblings. A
+            # claimed external action remains unresolved for evidence-based
+            # recovery; an unclaimed failure has not reached the send boundary.
+            failed = store.load()["actions"][action["id"]]
+            if failed["status"] == "pending":
+                store.claim(action["id"], instance)
+                store.block(action["id"], instance, "DISPATCH_EXECUTION_EXCEPTION")
+            result = {"state": "blocked", "reason": "DISPATCH_EXECUTION_EXCEPTION"}
         if action["payload"].get("stage") == "schedule_successors":
             allowed.update(result.get("dispatch_actions", []))
             blocked_issues.update(result.get("blocked_issues", {}))
