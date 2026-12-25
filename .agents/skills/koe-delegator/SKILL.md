@@ -9,7 +9,7 @@ Delegator 管调度、集成、真实验证和 GitHub。Implementor 写实现及
 
 ## 读取与初始化
 
-1. 读取 AGENTS.md、docs/agents、术语与相关 ADR，以及选中 Spec、票面和最新决定。只处理本次范围。读取[运行契约](references/autonomy.md)，创建或恢复结构化 run；先核对现有 PR、工作树、任务与事件，接管在途工作。
+1. 读取 AGENTS.md、docs/agents、术语与相关 ADR，以及选中 Spec、票面和最新决定。只处理本次范围。读取[运行契约](references/autonomy.md)，首次生成JSON时读[输入形状](references/inputs.md)，创建或恢复结构化 run；先核对现有 PR、工作树、任务与事件，接管在途工作。
 2. 保存当次已有授权、默认与集成分支、任务、验收编号、设备模式和检查入口。复用已有授权。普通实现取舍由代理按 Spec/ADR 自决，契约冲突或缺少必要外部条件时记录具体阻塞。
 3. 用[预检与交接](references/operations.md)检查实际工作树、身份、版本、包依赖、共享文件所有者和构建能力。预检失败不发送简报。无权构建的实施者交结构化构建请求给 delegator，不反复尝试同一失败入口。
 

@@ -25,7 +25,7 @@ class UnattendedRecovery(unittest.TestCase):
         store.register_task("task27", dict(issue=27, attempt="r1", head="a"*40))
         return store
 
-    def test_report_event_enters_review_without_human_continue(self):
+    def test_report_event_persists_next_review_action(self):
         from listen import observe
         with tempfile.TemporaryDirectory() as temporary:
             store = self.make_store(Path(temporary)/"state")
@@ -51,23 +51,33 @@ class UnattendedRecovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)/"state"
             self.make_store(root)
+            listener = Path(temporary)/"listener"
+            listener.mkdir()
+            thread = "00000000-0000-4000-8000-000000000001"
+            (listener/"config.json").write_text(json.dumps(dict(
+                event="done-r1", task="task27", thread=thread, run_store=str(root))))
+            (listener/"receipt.json").write_text(json.dumps(dict(thread=thread)))
+            (listener/"status.json").write_text(json.dumps(dict(state="queued")))
             child = """
 import os,sys
 from pathlib import Path
 from runtime import RunStore
+from listen import acknowledge
 store=RunStore(Path(sys.argv[1]))
 answer=store.accept_event(
  dict(id="done-r1",task_id="task27",attempt="r1",head="a"*40),
  [dict(id="inspect-head",task_id="task27",kind="inspect",payload={"head":"a"*40})])
 if answer["ack_ready"]:
+ acknowledge(Path(sys.argv[2]),sys.argv[3])
  print("ACK_READY",flush=True)
 os._exit(73)
 """
             env = dict(os.environ, PYTHONPATH=str(SCRIPTS), PYTHONDONTWRITEBYTECODE="1")
-            exited = subprocess.run([sys.executable, "-B", "-c", child, str(root)],
+            exited = subprocess.run([sys.executable, "-B", "-c", child, str(root), str(listener), thread],
                                     env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(exited.returncode, 73)
-            self.assertEqual(exited.stdout.strip(), "ACK_READY")
+            self.assertEqual(exited.stdout.splitlines(), ["acknowledged", "ACK_READY"])
+            self.assertEqual(json.loads((listener/"status.json").read_text())["state"], "acknowledged")
             restarted = RunStore(root)
             pending = restarted.pending_actions()
             self.assertEqual([a["id"] for a in pending], ["inspect-head"])
