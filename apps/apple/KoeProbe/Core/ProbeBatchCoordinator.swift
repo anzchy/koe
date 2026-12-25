@@ -29,6 +29,7 @@ public actor ProbeBatchCoordinator {
     private var cancelled = false
     private var controlling = false
     private var selectionInvalid = false
+    private var identityInvalid = false
     private var beganAt: Duration?
     private var endedAt: Duration?
     private var terminalSettled = false
@@ -68,7 +69,19 @@ public actor ProbeBatchCoordinator {
             currentItemID: ledger.items.indices.contains(currentIndex) ? ledger.items[currentIndex].id : nil,
             reports: reports(), beganAt: beganAt, endedAt: endedAt)
     }
-    public func waitUntilSettled() async { let task = worker; await task?.value }
+    public func waitUntilSettled() async {
+        // Cancellation or a new worker can start while an earlier join suspends.
+        // Recheck actor-owned barriers after every join, not just the entry task.
+        // Worker/control/cleanup implementations must use their direct joins,
+        // never this public aggregate join (which would wait on themselves).
+        while true {
+            let task = worker
+            await task?.value
+            await waitForControl()
+            if let cleanup = cancellationTask { await cleanup.value }
+            if worker == nil, !controlling { return }
+        }
+    }
     private func now() async throws -> Duration {
         sampleSequence &+= 1; let sequence = sampleSequence
         let value = await clock.elapsed()
@@ -168,8 +181,11 @@ public actor ProbeBatchCoordinator {
         } else if case .paused = state {
             // Preserve the existing provisional snapshot endpoint, but never
             // publish it as a terminal batch wall. Launch clears it on recovery.
-            endedAt = try? await now(); pausedAt = endedAt
-            if ledger.items.indices.contains(currentIndex) { pausedItem = ledger.items[currentIndex].id; pausedItems.insert(pausedItem!) }
+            let paused = try? await now()
+            if !cancelled, !terminalSettled, !Task.isCancelled, case .paused = state {
+                endedAt = paused; pausedAt = paused
+                if ledger.items.indices.contains(currentIndex) { pausedItem = ledger.items[currentIndex].id; pausedItems.insert(pausedItem!) }
+            }
         }
         await progress(force: true)
     }
@@ -261,6 +277,7 @@ public actor ProbeBatchCoordinator {
         }
     }
     private func invalidateSelectionIfNeeded(_ issue: ProbeBatchIssue) {
+        if issue == .identityChanged { identityInvalid = true }
         if [.identityChanged, .catalogChanged, .ambiguousOriginal, .invalidSelection, .reselectRequired].contains(issue) { selectionInvalid = true }
     }
     private func reliable(_ observation: ProbeAuditObservation) -> Set<ProbeOriginalKey>? {
@@ -288,7 +305,10 @@ public actor ProbeBatchCoordinator {
         else if let key, let b = reliable(after), let reconnected, let c = reliable(reconnected) {
             status = b.contains(key) && !c.contains(key) ? .anomalous : (c.contains(key) ? .present : .absent)
         } else { status = .unknown }
-        let issue = after.issue ?? reconnected?.issue ?? (status == .present ? nil : .auditUnavailable)
+        // A later identity conflict must never be hidden by an earlier temporary
+        // or catalog error. This latch belongs to the coordinator independently
+        // of any native Runtime/transport identity barrier.
+        let issue: ProbeBatchIssue? = identityInvalid ? .identityChanged : (after.issue ?? reconnected?.issue ?? (status == .present ? nil : .auditUnavailable))
         let download = DownloadReport(download: old.report.download, retention: RetentionResult(status: status, observations: observations.compactMap(\.snapshot)))
         saveReport(item: item, download: download, observations: observations, issue: issue)
         let auditEnded: Duration? = reconnected?.at ?? after.at
@@ -328,6 +348,7 @@ public actor ProbeBatchCoordinator {
         try await record(.manualPause, item: item, from: began, to: time)
     }
     public func recheckRetention(for id: UUID) async throws {
+        guard !identityInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard worker == nil, !controlling, case .paused = state,
               ledger.items.indices.contains(currentIndex), ledger.items[currentIndex].id == id else { throw ProbeBatchIssue.busy }
         guard let report = itemReports[id], case .saved = report.report.download else { throw ProbeBatchIssue.invalidSelection }
@@ -336,10 +357,12 @@ public actor ProbeBatchCoordinator {
         let pauseEnded = try await now(); try await endManualPause(at: pauseEnded)
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
         await auditSaved(item: id)
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
         if !cancelled, !selectionInvalid, let result = itemReports[id], result.issue == nil, result.report.retention.status == .present {
             setState(.paused(.awaitingUserResume))
         }
         let settled = try? await now()
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
         // Existing readers use this provisional retention endpoint when the
         // last item awaits acknowledgement. No terminal interval is recorded.
         if !cancelled, !terminalSettled {
@@ -347,8 +370,10 @@ public actor ProbeBatchCoordinator {
         }
         if !cancelled { pausedAt = settled; pausedItem = id; pausedItems.insert(id) }
         await progress(force: true)
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
     }
     public func resumeAfterAudit() async throws {
+        guard !identityInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard worker == nil, !controlling, case .paused = state else { throw ProbeBatchIssue.busy }
         guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard let current = ledger.items.indices.contains(currentIndex) ? itemReports[ledger.items[currentIndex].id] : nil,
