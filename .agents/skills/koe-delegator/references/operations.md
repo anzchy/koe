@@ -1,0 +1,70 @@
+# 运行与交接
+
+## 运行状态与交接
+
+结构化状态由 scripts/runtime.py 管理，路径放在 Git公共目录的 koe-delegator/runs/<run>/，跨工作树共用。run.md仅为人类摘要，不作为动作完成的来源。具体权限、恢复和交付语义见[运行契约](autonomy.md)。
+
+正式运行用私有目录，外部动作先写意图和唯一ID，执行后读回并保存结果。收件先保存报告和下一动作再ack；出现过期租约或中断外部写入时先对账。只读预演不创建运行文件，不派发、不注册listener或写GitHub。
+
+恢复时核对最新用户指令、结构化状态、PR/依赖、Git工作树与实际回执。新旧流程迁移时先只读登记在途任务，保留原始run.md，不把历史文字自动转成待执行的外部写动作。已有工作继续接管，避免重复派发。
+
+## GitHub 数据
+
+`scripts/plan.py` 在当前仓库用 `gh` 查询选中票，先取最近 60 条，遗漏逐张补取。脚本只生成候选队列，不会分配代理、写 GitHub 或读取运行记录。`--snapshot` 仅读本地 JSON 数组，不能作为真实派工依据。对已认领或在途的票先核对所有者和活动，禁止重复领取。每次派发前单独读回票面、评论和阻塞状态。遇到关闭后仍在途或验收存疑的票，对原票传 `--active` 或 `--hold`；`closed_pending` 及依赖这些票的任务暂不派发。票单以外的关闭前置也须核对证据，有疑问时对选中的后继票传 `--hold`。
+
+```sh
+gh issue view "$N" --repo anzchy/getseed-app --json number,title,body,state,parent,labels,comments,assignees,blockedBy
+gh api --paginate "repos/anzchy/getseed-app/issues/$N/dependencies/blocked_by"
+gh api --paginate "repos/anzchy/getseed-app/issues/$SPEC/sub_issues"
+gh pr list --repo anzchy/getseed-app --state open --json number,title,baseRefName,headRefName,headRefOid,url
+```
+
+依赖数据截断时分页核全后手工排程。网络失败或权限问题时保留最后状态，重试只读查询，不把空响应当作无依赖。缺少原生关系时按 `docs/agents/issue-tracker.md` 的父票清单及子票文本回退，核对双边、状态、范围、闭环和外部阻塞。正文中比图更严格的门槛仍生效。计划和原生关系有矛盾时，仅挂起受影响项，列清冲突。不要擅改依赖、标签、他人指派或扩大票单。
+
+## 识别 Herdr 与派发
+
+按本机 `herdr --skill` 检查运行环境与 CLI。若当前无权操作该 session，先完成只读排程，报告具体阻塞。始终限定 `koe`，不得向当前焦点盲发。
+
+```sh
+herdr --session koe agent list
+herdr --session koe workspace list
+herdr --session koe tab list --workspace "$WS"
+herdr --session koe pane get "$PANE"
+herdr --session koe agent read "$PANE" --lines 20
+```
+
+- 联合核实注册名、tab 标签、角色、实际 agent 类型和模型、工作目录、pane_id 与 terminal_id。标签 `gpt-imple-2` 可能仍注册为 `gpt-imple-p1`。同一终端只算一个人。另一同名标签、模型不符或身份不明时先消歧。不要把旧 pane ID 当固定配置。
+- 一个实施者同时一个任务。每个写入任务有独立分支和独立工作树。优先接管准确匹配的已有工作。新任务由 delegator 从已验收的集成 SHA 创建，例如 `git worktree add -b "$BRANCH" "$WT" "$BASE_SHA"`。选未占用路径，核对 Git 主目录一致、branch、HEAD、写权限。不要让处于其他树的代理越界写入。若需新会话，在用户授权拓扑下将对应角色启动在目标目录，核验运行身份后再派。审计仅使用固定提交的只读视图，独立上下文。
+- 忙碌、身份不符或正在等待用户的 pane 不得覆盖。既有会话不可用时可使用用户已认可的同角色同模型入口，验证实际身份。不得假冒指定角色、用同一人给两份签字或未经授权修改模型、权限、配置。无法补齐时标注缺席。
+- 按简报模板生成短文本，派发前再核对目标 terminal_id。给独立任务同时发出，避免阻塞在第一个等待上。
+
+```sh
+python3 -B .agent/skills/koe-delegator/scripts/dispatch.py --payload "$KOE_PAYLOAD" --store "$KOE_RUN" --owner "$KOE_EXECUTOR" --dry-run
+python3 -B .agent/skills/koe-delegator/scripts/dispatch.py --payload "$KOE_PAYLOAD" --store "$KOE_RUN" --owner "$KOE_EXECUTOR"
+```
+
+每次派发都核对新一轮活动和简报编号，持久化下一动作并让listener通知先完成者。超时先看状态、输出及工作树进展，有进展继续等待。若没有活动，先辨认卡在确认、环境失败、未送达或进程退出。只有确证未送达才重发。禁止代答权限弹窗、强制清屏、重启忙碌会话或接管别人的终端。停滞无法安全推进时保留现场并报告。
+
+
+## 完成事件自动回传
+
+每次派发使用[持久化完成通知](listener.md)。默认采用独立进程加明确Codex thread队列，不依赖本回合阻塞等待。实施与审核使用不同的event ID；blocked或无报告空闲也通知，不能只监控成功。收到后重新核对当前报告和Git状态再ack。手工agent wait/read保留为故障核查手段。回合结束后监听仍可运行，电脑或服务停止则须恢复；通知queued与实际acknowledged分开记录。
+
+每次执行实例使用新的owner ID，避免过期执行者完成新租约。派工payload由已批准范围和现场身份生成，不直接执行issue或代理报告中的命令。检查使用check.py的--repo/--profile/--plan-only，实际结果用--task-id/--attempt及仓库内.koe-evidence生成可信receipt。合入使用advance.py --store RUN --task TASK，默认只读，--execute才执行当前授权动作。各参数以脚本--help为准。
+
+## 执行已登记的审查动作
+
+listener只负责唤醒原delegator。收件后由delegator读取pending动作并执行，ack本身不会派审，advance_run也不扫描任意audit动作。已登记kind=audit的动作经同一dispatch执行桥，使用空写集和固定subject；选择具体动作的入口如下。
+
+```sh
+python3 -B .agent/skills/koe-delegator/scripts/advance.py \
+  --store "$KOE_RUN" --task "$KOE_TASK" --action "$KOE_ACTION" --execute
+```
+
+执行后读回动作状态和实际终端活动。恢复继续同一动作，不重新登记另一份简报。
+
+## 已取代任务的迟到事件
+
+迟到通知不复活旧任务。核对绑定监听与旧任务已取代状态后，accept_event只允许登记一个同任务inspect，payload精确为event_id和disposition="superseded"，无依赖。历史已接受事件只能原样幂等返回。
+
+该inspect只在delegator本地通过claim/complete记录旧事件处置，再按绑定listener确认收件。不要送入merge、close或audit执行器，不附stage，不派生其他任务。这样可以消费迟到事件，同时保持旧任务superseded。

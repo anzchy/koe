@@ -1,0 +1,30 @@
+{
+  "name": "Koe delegator autonomy",
+  "on": {"pull_request": {}, "push": {"branches": ["master"]}, "workflow_dispatch": {}},
+  "permissions": {"contents": "read"},
+  "concurrency": {"group": "koe-delegator-${{ github.ref }}", "cancel-in-progress": true},
+  "jobs": {
+    "inspect": {
+      "runs-on": "ubuntu-latest",
+      "outputs": {"apple": "${{ steps.sources.outputs.apple }}"},
+      "steps": [
+        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
+        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+        {"id": "sources", "run": "python3 -c \"from pathlib import Path; import os; present=Path('apps/apple').is_dir(); open(os.environ['GITHUB_OUTPUT'],'a').write('apple='+str(present).lower()+'\\n'); print('Apple checks applicable' if present else 'Apple checks not_applicable: source absent on this branch')\""},
+        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile skills --output .koe-evidence/ci-skills.json"}
+      ]
+    },
+    "apple-probe": {
+      "needs": ["inspect"],
+      "if": "needs.inspect.outputs.apple == 'true'",
+      "runs-on": "macos-26",
+      "timeout-minutes": 30,
+      "steps": [
+        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
+        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+        {"run": "command -v xcodegen >/dev/null || brew install xcodegen"},
+        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"}
+      ]
+    }
+  }
+}
