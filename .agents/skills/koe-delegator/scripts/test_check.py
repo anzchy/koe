@@ -98,6 +98,20 @@ class Checks(unittest.TestCase):
             (p/"Package.swift").write_text('let x = .product(name: "KoeSession", package: "KoeKit")')
             (p/"Core/Foo.swift").write_text("import KoeDownload\n")
             self.assertEqual(package_requirements(Path(t))[0]["missing"],["KoeDownload"])
+    def test_swift_mixed_passed_and_skipped_fails_required(self):
+        output="↷ Test disabledExample() skipped: fixture disabled\n✔ Test run with 2 tests in 1 suite passed after 0.1 seconds."
+        self.assertFalse(checked_count("swift",output))
+        from check import counts
+        self.assertEqual(counts("swift",output),(1,1))
+        self.assertFalse(checked_count("swift","✔ Test run with 2 tests in 1 suite passed\n1 test disabled"))
+
+    def test_actual_swift_testing_disabled_output_is_blocked(self):
+        from check import counts
+        output='➜ Test skipped() skipped: "synthetic fixture"\n◇ Test good() started.\n✔ Test good() passed after 0.001 seconds.\n✔ Test run with 2 tests in 0 suites passed after 0.001 seconds.'
+        self.assertEqual(counts("swift",output),(1,1))
+        self.assertFalse(checked_count("swift",output))
+        self.assertEqual(counts("python","Ran 2 tests in 0.1s\nOK (skipped=1)"),(1,1))
+
     def test_zero_filtered_tests_and_skips_fail(self):
         self.assertFalse(checked_count("swift","Test run with 0 tests in 1 suite passed"))
         self.assertFalse(checked_count("python","Ran 2 tests in 1s\nOK (skipped=1)"))

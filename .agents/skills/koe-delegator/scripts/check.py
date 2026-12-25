@@ -40,8 +40,8 @@ def invoke(argv,*,cwd,timeout=900,env=None):
 
 def checked_count(kind,output):
     if kind=="swift":
-        values=re.findall(r"Test run with (\d+) tests? in .*passed",output)
-        return bool(values) and int(values[-1])>0
+        executed,skipped=counts(kind,output)
+        return executed>0 and skipped==0
     if kind=="python":
         match=re.search(r"Ran (\d+) tests? in",output)
         return bool(match) and int(match.group(1))>0 and not re.search(r"\bskipped=[1-9]",output)
@@ -52,11 +52,17 @@ def checked_count(kind,output):
 
 def counts(kind,output):
     if kind=="swift":
-        matches=re.findall(r"Test run with (\d+) tests? in .*passed",output)
-        return (int(matches[-1]) if matches else 0,0)
+        clean=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",output)
+        matches=re.findall(r"Test run with (\d+) tests? in .*passed",clean)
+        summaries=[int(n) for n in re.findall(r"(?i)\b(\d+)\s+(?:tests?\s+)?(?:skipped|disabled)\b",clean)]
+        lines={line.strip() for line in clean.splitlines() if
+            re.search(r"(?i)^\s*(?:[➜↷◇✔✘✓-]\s*)?Test(?: Case)?\s+.+\s+(?:was\s+)?(?:skipped|disabled)(?=[:.\s]|$)",line)}
+        suites=any(re.search(r"(?i)^\s*(?:[➜↷◇✔✘✓-]\s*)?Suite\s+.+\s+(?:skipped|disabled)(?=[:.\s]|$)",line) for line in clean.splitlines())
+        skipped=max([len(lines),int(suites),*summaries])
+        return (max(0,int(matches[-1])-skipped) if matches else 0,skipped)
     if kind=="python":
         match=re.search(r"Ran (\d+) tests? in",output);skip=re.search(r"skipped=(\d+)",output)
-        return (int(match.group(1)) if match else 0,int(skip.group(1)) if skip else 0)
+        return (max(0,int(match.group(1))-(int(skip.group(1)) if skip else 0)) if match else 0,int(skip.group(1)) if skip else 0)
     if kind=="replay":
         match=re.search(r"Lists: (\d+)/(\d+) matched\.",output)
         return (int(match.group(1)) if match and match.group(1)==match.group(2) else 0,0)
@@ -119,7 +125,7 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
                 file=logs/(name+".log");file.write_text(output);file.chmod(0o600)
                 good=not p.returncode and checked_count(item.get("count"),output)
                 executed,skipped=counts(item.get("count"),output)
-                row=dict(name=name,status="passed" if good else "failed",exit_code=p.returncode,duration=time.monotonic()-started,evidence=str(file.relative_to(repo)),command=argv,executed=executed,test_count=executed,skipped=skipped,kind=item.get("count") or "static",sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+                row=dict(name=name,status="passed" if good else "failed",exit_code=p.returncode,duration=time.monotonic()-started,evidence=str(file.relative_to(repo)),command=argv,executed=executed,test_count=executed+skipped,skipped=skipped,kind=item.get("count") or "static",sha256=hashlib.sha256(file.read_bytes()).hexdigest())
         except (OSError,ValueError,subprocess.SubprocessError):
             row=dict(name=name,status="blocked",reason="check_execution_failed",duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
         out["checks"].append(row)

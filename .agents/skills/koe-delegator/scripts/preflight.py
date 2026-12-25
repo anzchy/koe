@@ -24,6 +24,7 @@ def in_scope(path, patterns):
 
 
 def needs_app_build(plan):
+    if plan.get("read_only") is True:return False
     return bool(plan.get("requires_app_build")) or any(
         isinstance(p,str) and p.startswith("apps/apple/") and
         (p.endswith((".swift",".plist",".yml",".yaml")) or "*" in p)
@@ -33,6 +34,7 @@ def ownership_issues(plan):
     issues=[]
     if not isinstance(plan.get("write_set"),list) or not isinstance(plan.get("owners",{}),dict) or not isinstance(plan.get("shared_files",[]),list) or not isinstance(plan.get("other_writes",{}),dict):
         return ["invalid_ownership_plan"]
+    if plan.get("read_only") is True and plan["write_set"]==[]:return []
     shared=set(plan.get("shared_files",[]))
     for path in plan.get("write_set",[]):
         if not safe_path(path):issues.append("unsafe_write_path");continue
@@ -61,7 +63,22 @@ def validate_snapshot(plan, snapshot):
     if any(k not in plan for k in required) or not IDENT.fullmatch(str(plan.get("task_id",""))):
         issues.append("invalid_plan")
     if not SHA.fullmatch(str(plan.get("head",""))):issues.append("invalid_head")
-    if not isinstance(plan.get("write_set"),list) or not plan.get("write_set"):
+    read_only=plan.get("read_only") is True
+    if "read_only" in plan and type(plan["read_only"]) is not bool:issues.append("invalid_read_only")
+    if read_only:
+        if plan.get("write_set")!=[]:issues.append("read_only_has_writes")
+        if plan.get("read_strategy")!="git_objects":issues.append("read_only_requires_git_objects")
+        subject=plan.get("subject",{})
+        observed=snapshot.get("subject",{})
+        if (not isinstance(subject,dict) or not isinstance(subject.get("cwd"),str)
+                or not Path(subject["cwd"]).is_absolute()
+                or not all(SHA.fullmatch(str(subject.get(k,""))) for k in ("base","head"))):
+            issues.append("invalid_audit_subject")
+        elif (observed.get("cwd")!=str(Path(subject["cwd"]).resolve())
+                or any(observed.get(k)!=subject[k] for k in ("base","head"))
+                or any(observed.get(k) is not True for k in ("base_exists","head_exists","is_ancestor"))):
+            issues.append("audit_subject_objects_unavailable")
+    elif not isinstance(plan.get("write_set"),list) or not plan.get("write_set"):
         issues.append("empty_write_set")
     agent=snapshot.get("agent",{});git=snapshot.get("git",{})
     for actual,expected,label in [
@@ -76,11 +93,11 @@ def validate_snapshot(plan, snapshot):
         issues.append("agent_not_ready")
     dirty=git.get("dirty",[])
     if not isinstance(dirty,list):issues.append("invalid_dirty_snapshot")
-    elif any(not in_scope(p,plan.get("allowed_dirty",[])) for p in dirty):
+    elif not read_only and any(not in_scope(p,plan.get("allowed_dirty",[])) for p in dirty):
         issues.append("unapproved_dirty_files")
     for tool in plan.get("required_tools",[]):
         if snapshot.get("tools",{}).get(tool) is not True:issues.append("missing_tool:"+tool)
-    for package in snapshot.get("packages",[]):
+    for package in ([] if read_only else snapshot.get("packages",[])):
         if package.get("missing"):issues.append("missing_package_dependency:"+package["path"])
         if package.get("error"):issues.append("package_check_unavailable:"+package["path"])
     if needs_app_build(plan):
@@ -94,7 +111,8 @@ def validate_snapshot(plan, snapshot):
     issues.extend(snapshot.get("collection_issues",[]))
     return dict(schema=1,task_id=plan.get("task_id"),status="blocked" if issues else "ready",
                 issues=sorted(set(issues)),build_executor=plan.get("build_executor"),
-                source_head=git.get("head"))
+                source_head=git.get("head"),read_only=read_only,
+                preserved_dirty_count=len(dirty) if read_only and isinstance(dirty,list) else 0)
 
 
 def invoke(argv, **kwargs):
@@ -147,6 +165,22 @@ def collect(plan, run=invoke, which=shutil.which):
     needed=set(plan.get("required_tools",[]))
     if needs_app_build(plan):needed.update(("swift","xcodegen","xcodebuild"))
     snap["tools"]={tool:which(tool) is not None for tool in needed}
+    if plan.get("read_only") is True:
+        subject=plan.get("subject",{})
+        try:
+            target=Path(subject["cwd"]).resolve()
+            base,head=subject["base"],subject["head"]
+            if not all(SHA.fullmatch(str(v)) for v in (base,head)):raise ValueError("invalid_objects")
+            def query(*argv):
+                return run(["git","-C",str(target),*argv],env=env).returncode==0
+            snap["subject"]=dict(cwd=str(target),base=base,head=head,
+                base_exists=query("cat-file","-e",base+"^{commit}"),
+                head_exists=query("cat-file","-e",head+"^{commit}"),
+                is_ancestor=query("merge-base","--is-ancestor",base,head))
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
+            snap["collection_issues"].append("audit_subject_unavailable")
+        snap["capabilities"]["app_build"]="not_required_read_only"
+        return snap
     try:
         snap["packages"]=package_requirements(repo)
         products=plan.get("required_products",[])

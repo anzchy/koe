@@ -39,13 +39,20 @@ def validate_payload(payload):
 def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.monotonic,sleep=time.sleep,dry_run=False):
     brief=validate_payload(payload)
     plan=dict(payload,session=payload.get("session","koe"))
+    if plan.get("read_only") is True:
+        subject=plan.get("subject",{})
+        brief=("[read_only git_objects audit boundary] No writes, builds, device operations or permission answers. "
+               "Read the fixed subject Git objects, not dirty working-tree contents. "
+               "subject="+str(subject.get("cwd"))+" base="+str(subject.get("base"))+" head="+str(subject.get("head"))+"\n"+brief)
     kwargs={"run":run}
     if which is not None:kwargs["which"]=which
     snapshot=collect(plan,**kwargs);preflight=validate_snapshot(plan,snapshot)
     if dry_run:return dict(state="ready" if preflight["status"]=="ready" else "blocked",preflight=preflight)
     if store is None:raise DispatchError("durable_store_required")
     state=store.load();action=state["actions"].get(payload["action_id"])
-    if not action or action["kind"]!="dispatch" or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
+    if not action or action["kind"] not in {"dispatch","audit"} or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
+    if action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
+        raise DispatchError("audit_requires_read_only_empty_writes")
     expected=dict(payload);expected.pop("action_id",None)
     actual=dict(action["payload"]);actual.pop("action_id",None)
     if actual!=expected:raise DispatchError("action_payload_changed")
@@ -61,11 +68,21 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
             prior=json.loads(journal.read_text())
             if prior["phase"] in {"sending","sent"}:
                 proof=(action.get("result") or {}).get("evidence",{})
-                expected_proof={"action_id":payload["action_id"],"kind":"dispatch","outcome":"not_applied"}
+                expected_proof={"action_id":payload["action_id"],"kind":action["kind"],"outcome":"not_applied"}
                 if not isinstance(proof,dict) or any(proof.get(k)!=v for k,v in expected_proof.items()) or proof.get("source") not in {"gh","herdr","git","codex"} or not proof.get("observed_at"):
                     return dict(state="uncertain",reason="prior_send_must_be_reconciled")
                 atomic(journal,dict(phase="reconciled_not_applied",event=payload["event_id"]))
-            if prior["phase"]=="started":return prior["result"]
+            if prior["phase"]=="started":
+                result=prior.get("result",{})
+                lease=action.get("lease_until")
+                if (action["status"]!="running" or action.get("owner")!=owner
+                        or type(lease) not in (int,float) or lease<=time.time()
+                        or result.get("state")!="started" or result.get("event_id")!=payload["event_id"]
+                        or result.get("task_id")!=payload["task_id"]):
+                    return dict(state="uncertain",reason="started_journal_requires_live_owner_reconciliation")
+                try:store.complete(payload["action_id"],owner,result)
+                except ValueError:return dict(state="uncertain",reason="started_journal_owner_expired")
+                return result
         if preflight["status"]!="ready":
             store.block(payload["action_id"],owner,"preflight_failed")
             return dict(state="blocked",preflight=preflight)
@@ -77,7 +94,10 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
                   "--cwd",payload["cwd"],"--branch",payload["branch"],"--marker",payload["marker"]]
         try:
             armed=run(listener)
-            if armed.returncode:raise DispatchError("listener_registration_failed")
+            registration=json.loads(armed.stdout) if armed.returncode==0 else {}
+            if (not isinstance(registration,dict) or registration.get("event")!=payload["event_id"]
+                    or registration.get("state") not in {"started","running"}):
+                raise DispatchError("listener_registration_failed")
             second=validate_snapshot(plan,collect(plan,**kwargs))
             if second["status"]!="ready":raise DispatchError("pre_send_source_changed")
         except (OSError,ValueError,subprocess.SubprocessError):
