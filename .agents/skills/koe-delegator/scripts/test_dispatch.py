@@ -1,4 +1,4 @@
-import copy,json
+import copy,json,time,hashlib
 from pathlib import Path
 import subprocess,tempfile,unittest
 from unittest.mock import patch
@@ -10,9 +10,17 @@ class Store:
     def __init__(self,root,payload):
         self.root=Path(root)
         p=dict(payload);p.pop("action_id",None)
-        self.action=dict(id="dispatch1",task_id="T1",kind="dispatch",payload=p,status="pending",owner=None,result=None)
+        definition=dict(id="dispatch1",task_id="T1",kind="dispatch",payload=p,depends_on=[])
+        self.action=dict(definition,definition=definition,status="pending",owner=None,result=None)
     def load(self):return dict(actions={"dispatch1":copy.deepcopy(self.action)})
-    def claim(self,id,owner):self.action.update(status="running",owner=owner)
+    def claim(self,id,owner):
+        number=self.action.get("attempt_number",0)+1
+        digest=hashlib.sha256(json.dumps(self.action["definition"],sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+        permission=self.action.pop("replay_authorization",None)
+        self.action.update(status="running",owner=owner,attempt_number=number,
+            definition_sha256=digest,claimed_at=time.time(),lease_until=time.time()+300,
+            attempt_authorization=permission,result=None)
+        return copy.deepcopy(self.action)
     def complete(self,id,owner,result):self.action.update(status="completed",result=result)
     def block(self,id,owner,reason):self.action.update(status="blocked",result=reason)
 
@@ -98,7 +106,10 @@ class Dispatch(unittest.TestCase):
             p,s=self.setup_task(t);order=[]
             with patch("dispatch.collect",return_value=SNAP):
                 execute_dispatch(p,s,"old-owner",run=self.runner(order,True))
-                s.action.update(status="pending",owner=None,result={"evidence":{"action_id":"dispatch1","kind":"dispatch","outcome":"not_applied","source":"herdr","observed_at":"2026-12-25T00:00:00Z"}})
+                evidence=dict(action_id="dispatch1",kind="dispatch",outcome="not_applied",source="herdr",
+                    observed_at=time.time(),attempt_number=1,definition_sha256=s.action["definition_sha256"])
+                s.action.update(status="pending",owner=None,replay_authorization=dict(action_id="dispatch1",
+                    definition_sha256=s.action["definition_sha256"],from_attempt=1,for_attempt=2,evidence=evidence))
                 out=execute_dispatch(p,s,"new-owner",run=self.runner(order))
             self.assertEqual(out["state"],"started");self.assertEqual(order.count("prompt"),2)
 
@@ -177,5 +188,105 @@ class ActualAudit(unittest.TestCase):
                 with patch("dispatch.collect",return_value=snap):out=execute_dispatch(p,s,"owner1",run=run)
                 self.assertEqual(out["state"],"blocked")
                 self.assertFalse(any("prompt" in a for a in calls))
+
+class ReplayRecovery(unittest.TestCase):
+    setup_audit=ActualAudit.setup_audit
+    def evidence(self,store):
+        a=store.load()["actions"]["dispatch1"]
+        return {"evidence":dict(action_id=a["id"],kind=a["kind"],outcome="not_applied",
+            source="herdr",observed_at=time.time(),attempt_number=a["attempt_number"],
+            definition_sha256=a["definition_sha256"])}
+    def expire(self,store):
+        a=store.load()["actions"]["dispatch1"]
+        with patch("runtime.time.time",return_value=a["lease_until"]+1):store.recover()
+    def test_each_uncertain_send_needs_a_new_attempt_readback(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s,snap=self.setup_audit(t);calls=[]
+            with patch("dispatch.collect",return_value=snap):
+                self.assertEqual(execute_dispatch(p,s,"A",run=Dispatch().runner(calls,True))["state"],"uncertain")
+                self.expire(s);old=self.evidence(s);s.reconcile("dispatch1","not_applied",old)
+                self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls,True))["state"],"uncertain")
+                self.assertEqual(calls.count("prompt"),2)
+                self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls))["state"],"uncertain")
+                with self.assertRaises(ValueError):execute_dispatch(p,s,"C",run=Dispatch().runner(calls))
+                self.expire(s)
+                self.assertEqual(execute_dispatch(p,s,"C",run=Dispatch().runner(calls))["state"],"uncertain")
+                with self.assertRaises(ValueError):s.reconcile("dispatch1","not_applied",old)
+                self.assertEqual(calls.count("prompt"),2)
+                s.reconcile("dispatch1","not_applied",self.evidence(s))
+                self.assertEqual(execute_dispatch(p,s,"C",run=Dispatch().runner(calls))["state"],"started")
+                self.assertEqual(calls.count("prompt"),3)
+    def test_crash_around_replay_intent_requires_fresh_readback(self):
+        import dispatch
+        class Crash(BaseException):pass
+        for when in ("before","after"):
+            with tempfile.TemporaryDirectory() as t:
+                p,s,snap=self.setup_audit(t);calls=[]
+                with patch("dispatch.collect",return_value=snap):
+                    execute_dispatch(p,s,"A",run=Dispatch().runner(calls,True))
+                    self.expire(s);s.reconcile("dispatch1","not_applied",self.evidence(s))
+                    real_atomic=dispatch.atomic
+                    def interrupted(path,value):
+                        target=value.get("phase")=="sending" and value.get("attempt_number")==2
+                        if target and when=="before":raise Crash()
+                        real_atomic(path,value)
+                        if target and when=="after":raise Crash()
+                    with patch("dispatch.atomic",side_effect=interrupted),self.assertRaises(Crash):
+                        execute_dispatch(p,s,"B",run=Dispatch().runner(calls))
+                    self.assertEqual(calls.count("prompt"),1)
+                    self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls))["state"],"uncertain")
+                    self.expire(s)
+                    self.assertEqual(execute_dispatch(p,s,"C",run=Dispatch().runner(calls))["state"],"uncertain")
+                    s.reconcile("dispatch1","not_applied",self.evidence(s))
+                    self.assertEqual(execute_dispatch(p,s,"C",run=Dispatch().runner(calls))["state"],"started")
+                    self.assertEqual(calls.count("prompt"),2)
+
+    def test_listener_presend_failure_can_resume_once(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s,snap=self.setup_audit(t);calls=[];bad=copy.deepcopy(snap);bad["git"]["branch"]="wrong"
+            with patch("dispatch.collect",side_effect=[snap,bad]):
+                self.assertEqual(execute_dispatch(p,s,"A",run=Dispatch().runner(calls))["state"],"blocked")
+            self.assertNotIn("prompt",calls)
+            s.resume_blocked("dispatch1",self.evidence(s))
+            with patch("dispatch.collect",return_value=snap):
+                self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls))["state"],"started")
+            self.assertEqual(calls.count("prompt"),1)
+
+    def test_sent_attention_cannot_be_reset_as_local_preflight(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s,snap=self.setup_audit(t);calls=[]
+            delegate=Dispatch().runner(calls)
+            def run(argv,**kwargs):
+                if argv[0]=="herdr" and "get" in argv:
+                    calls.append("get")
+                    return subprocess.CompletedProcess(argv,0,json.dumps({"result":{"agent":dict(SNAP["agent"],agent_status="blocked")}}),"")
+                return delegate(argv,**kwargs)
+            with patch("dispatch.collect",return_value=snap):
+                self.assertEqual(execute_dispatch(p,s,"A",run=run)["state"],"blocked")
+                with self.assertRaises(ValueError):s.resume_blocked("dispatch1",self.evidence(s))
+                self.assertEqual(execute_dispatch(p,s,"B",run=run)["state"],"blocked")
+            self.assertEqual(calls.count("prompt"),1)
+
+    def test_invalid_payload_rejected_before_source_collection(self):
+        for key,value in (("pane","wrong"),("branch","task/../escape"),("head","short"),("cwd","relative"),("read_only",True)):
+            with tempfile.TemporaryDirectory() as t:
+                p,_=Dispatch().setup_task(t);p[key]=value
+                with patch("dispatch.collect") as collect, self.assertRaises(ValueError):
+                    execute_dispatch(p,None,"owner",dry_run=True)
+                collect.assert_not_called()
+
+    def test_local_preflight_blocker_can_resume_after_evidence(self):
+        for failure in ("busy","wrong_branch"):
+            with tempfile.TemporaryDirectory() as t:
+                p,s,snap=self.setup_audit(t);calls=[];bad=copy.deepcopy(snap)
+                if failure=="busy":bad["agent"]["agent_status"]="working"
+                else:bad["git"]["branch"]="wrong"
+                with patch("dispatch.collect",return_value=bad):
+                    self.assertEqual(execute_dispatch(p,s,"A",run=Dispatch().runner(calls))["state"],"blocked")
+                self.assertEqual(calls,[]);s.resume_blocked("dispatch1",self.evidence(s))
+                with patch("dispatch.collect",return_value=snap):
+                    self.assertEqual(execute_dispatch(p,s,"B",run=Dispatch().runner(calls))["state"],"started")
+                    execute_dispatch(p,s,"B",run=Dispatch().runner(calls))
+                self.assertEqual(calls.count("prompt"),1)
 
 if __name__=="__main__":unittest.main()
