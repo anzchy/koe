@@ -1,0 +1,351 @@
+import Foundation
+import KoeProtocol
+import KoeDownload
+import KoeSession
+
+// One coordinator instance owns one explicitly selected batch. Native integration
+// must declare the KoeDownload product on KoeProbeCore (manifest owned elsewhere).
+// Timings, when supplied, must use the SAME clock as this coordinator/source.
+// All timings are raw monotonic boundaries; no filename/SN/key is logged and no
+// P0 throughput threshold, decoder result or performance adoption is fabricated.
+// One queue contains ONLY the current authorized item. Future requests are not
+// enqueued until A/B/C audit barriers pass, so DownloadQueue's normal advance()
+// cannot accidentally start the next recording before retention verification.
+public actor ProbeBatchCoordinator {
+    public let timings: ProbeTimingRecorder
+    private let source: any DownloadSource
+    private let auditor: any ProbeCardAuditing
+    private let directory: DownloadDirectory
+    private let clock: any DownloadClock
+    private var baseline: ListSnapshot?
+    private var ledger = DownloadBatchLedger()
+    private var state: ProbeBatchState = .idle
+    private var currentIndex = 0
+    private var itemReports: [UUID: ProbeBatchItemReport] = [:]
+    private var reportHistory: [UUID: [ProbeBatchItemReport]] = [:]
+    private var worker: Task<Void, Never>?
+    private var queue: DownloadQueue?
+    private var auditTask: Task<ListSnapshot, any Error>?
+    private var cancelled = false
+    private var controlling = false
+    private var selectionInvalid = false
+    private var beganAt: Duration?
+    private var endedAt: Duration?
+    private var lastTime: Duration = .zero
+    private var sampleSequence: UInt64 = 0
+    private var latestSequence: UInt64 = 0
+    private var queuedAt: [UUID: Duration] = [:]
+    private var lastProgress: Duration?
+    private var observers: [UUID: AsyncStream<ProbeBatchEvent>.Continuation] = [:]
+
+    public init(source: any DownloadSource, auditor: any ProbeCardAuditing, directory: DownloadDirectory,
+                clock: any DownloadClock, timings: ProbeTimingRecorder? = nil) {
+        self.source = source; self.auditor = auditor; self.directory = directory; self.clock = clock
+        self.timings = timings ?? ProbeTimingRecorder(clock: clock)
+    }
+    deinit { worker?.cancel(); auditTask?.cancel(); for observer in observers.values { observer.finish() } }
+    public func updates() -> AsyncStream<ProbeBatchEvent> {
+        let id = UUID(), stream = AsyncStream<ProbeBatchEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
+        observers[id] = stream.continuation
+        stream.continuation.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
+        return stream.stream
+    }
+    private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
+    private func emit(_ event: ProbeBatchEvent) { for observer in observers.values { observer.yield(event) } }
+    private func setState(_ value: ProbeBatchState) { state = value; emit(.state(value)) }
+    public func reports() -> [ProbeBatchItemReport] { ledger.items.compactMap { itemReports[$0.id] } }
+    public func history(for id: UUID) -> [ProbeBatchItemReport] { reportHistory[id] ?? [] }
+    public func snapshot() -> ProbeBatchSnapshot {
+        ProbeBatchSnapshot(state: state, progress: ledger.snapshot,
+            currentItemID: ledger.items.indices.contains(currentIndex) ? ledger.items[currentIndex].id : nil,
+            reports: reports(), beganAt: beganAt, endedAt: endedAt)
+    }
+    public func waitUntilSettled() async { let task = worker; await task?.value }
+    private func now() async throws -> Duration {
+        sampleSequence &+= 1; let sequence = sampleSequence
+        let value = await clock.elapsed()
+        guard value >= .zero else { throw ProbeBatchIssue.invalidTiming }
+        // Reentrant callers may resume out of order; an older sample is not
+        // evidence that the shared monotonic clock moved backwards.
+        if sequence > latestSequence {
+            guard value >= lastTime else { throw ProbeBatchIssue.invalidTiming }
+            latestSequence = sequence; lastTime = value
+        }
+        return value
+    }
+    private func record(_ phase: ProbeTimingPhase, item: UUID?, from: Duration, to: Duration) async throws {
+        try await timings.record(ProbeTimingInterval(scope: item.map(ProbeTimingScope.item) ?? .batch, phase: phase, began: from, ended: to))
+    }
+    private func progress(force: Bool = false) async {
+        guard let time = try? await now() else { return }
+        if force || lastProgress == nil || time - lastProgress! >= .milliseconds(200) {
+            lastProgress = time; emit(.progress(snapshot()))
+        }
+    }
+    public func start(requests: [DownloadRequest], baseline: ListSnapshot) async throws {
+        guard state == .idle, worker == nil, !controlling else { throw ProbeBatchIssue.busy }
+        let catalog = try ProbeAuditRules.catalog(baseline)
+        guard !requests.isEmpty, requests.count <= catalog.count else { throw ProbeBatchIssue.invalidSelection }
+        var selected: Set<ProbeOriginalKey> = [], prepared = DownloadBatchLedger()
+        for request in requests {
+            guard request.session == baseline.session else { throw ProbeBatchIssue.identityChanged }
+            let key = try ProbeOriginalKey(request.entry)
+            guard catalog.contains(key), selected.insert(key).inserted else { throw ProbeBatchIssue.invalidSelection }
+            _ = try prepared.append(request)
+        }
+        self.baseline = baseline; ledger = prepared; currentIndex = 0; setState(.running)
+        do { beganAt = try await now() } catch { setState(.paused(.invalidTiming)); throw error }
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
+        for item in ledger.items { queuedAt[item.id] = beganAt }
+        launch()
+    }
+    private func launch() {
+        endedAt = nil; setState(.running)
+        worker = Task { [weak self] in guard let self else { return }; await self.run() }
+    }
+    private func run() async {
+        defer { queue = nil; worker = nil }
+        while currentIndex < ledger.items.count, !cancelled, !Task.isCancelled {
+            let item = ledger.items[currentIndex]
+            do {
+                let started = try await now()
+                if let queued = queuedAt[item.id] { try await record(.queued, item: item.id, from: queued, to: started) }
+                let before = await observe(.before)
+                guard !cancelled, !Task.isCancelled else { break }
+                guard before.issue == nil, let fresh = before.snapshot, let baseline else {
+                    let issue = before.issue ?? ProbeBatchIssue.auditUnavailable
+                    saveReport(item: item.id, download: DownloadReport(download: .failed(.interrupted), retention: RetentionResult(status: .unknown)), observations: [before], issue: issue)
+                    throw issue
+                }
+                try ProbeAuditRules.check(fresh, against: baseline)
+                let key = try ProbeOriginalKey(item.request.entry)
+                let matches = try fresh.entries.filter { try ProbeOriginalKey($0) == key }
+                guard matches.count == 1, let original = matches.first else { throw ProbeBatchIssue.ambiguousOriginal }
+                let request = DownloadRequest(session: fresh.session, entry: original, candidate: item.request.candidate, forceDownload: item.request.forceDownload)
+                let download = try await download(request, item: item.id, before: before)
+                if case .saved = download.download {
+                    if cancelled || Task.isCancelled { break }
+                    await auditSaved(item: item.id)
+                    guard !cancelled, let report = itemReports[item.id], report.issue == nil,
+                          report.report.retention.status == .present, !selectionInvalid else { break }
+                    currentIndex += 1
+                } else {
+                    if !cancelled { setState(.paused(selectionInvalid ? .reselectRequired : .downloadFailed)) }; break
+                }
+            } catch {
+                let issue = error as? ProbeBatchIssue ?? .downloadFailed
+                if cancelled || Task.isCancelled { break }
+                invalidateSelectionIfNeeded(issue)
+                if let old = itemReports[item.id], case .saved = old.report.download {
+                    saveReport(item: item.id, download: old.report, observations: old.observations, issue: issue)
+                } else { try? ledger.update(item.id, state: .failed) }
+                if itemReports[item.id] == nil {
+                    saveReport(item: item.id, download: DownloadReport(download: .failed(.interrupted), retention: RetentionResult(status: .unknown)), observations: [], issue: issue)
+                }
+                setState(.paused(issue)); break
+            }
+        }
+        if cancelled || Task.isCancelled { setState(.cancelled) }
+        else if currentIndex == ledger.items.count {
+            setState(ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial)
+        }
+        endedAt = try? await now()
+        if let beganAt, let endedAt { try? await record(.batchEndToEnd, item: nil, from: beganAt, to: endedAt) }
+        await progress(force: true)
+    }
+    private func download(_ request: DownloadRequest, item: UUID, before: ProbeAuditObservation) async throws -> DownloadReport {
+        let observed = ProbeBatchSource(source: source, item: item, timings: timings)
+        let current = DownloadQueue(source: observed, directory: directory, clock: clock)
+        queue = current
+        let queueID = try await current.enqueue(request), stream = await current.events(for: queueID)
+        try ledger.update(item, state: .connecting); emit(.itemState(item, .connecting)); await progress(force: true)
+        var first: Duration?, last: Duration?, validation: Duration?, effective: UInt64 = 0
+        do {
+            try await current.start()
+            for try await event in stream {
+                switch event {
+                case .effectiveBytes(let received, _):
+                    guard !cancelled, received > effective else { continue }
+                    let time = try await now(); first = first ?? time; last = time; effective = received
+                    try ledger.update(item, state: .receiving, received: received); await progress()
+                case .validating:
+                    validation = try await now(); try ledger.update(item, state: .validating)
+                    emit(.itemState(item, .validating)); await progress(force: true)
+                case .finished: break
+                }
+            }
+        } catch { await current.cancel() }
+        if cancelled || Task.isCancelled { await current.cancel() }
+        // A core close barrier may publish a saved copy even if cancellation
+        // races with cleanup. Never replace that report by a guessed failure.
+        guard let result = await current.report(for: queueID) else { await current.shutdown(); throw ProbeBatchIssue.downloadFailed }
+        // Publish the authoritative saved outcome before any fallible timing
+        // work. Later audit/clock failures cannot erase its local-copy reference.
+        saveReport(item: item, download: result, observations: [before], issue: nil)
+        if case .saved = result.download {
+            effective = request.entry.byteCount // authoritative even if cancellation detached byte observations
+            try ledger.update(item, state: .saved, received: request.entry.byteCount)
+        } else {
+            try ledger.update(item, state: cancelled ? .cancelled : .failed, received: effective)
+            if await current.failureHistory(for: queueID).contains(.reselectRequired) { selectionInvalid = true }
+        }
+        let time: Duration
+        do { time = try await now() } catch { await current.shutdown(); queue = nil; throw error }
+        let requested = await observed.requestedAt()
+        do { if let requested {
+            let saved: Duration? = { if case .saved = result.download { return time }; return nil }()
+            await timings.append(ProbeTransferTiming(itemID: item, requestedAt: requested,
+                firstEffectiveByteAt: first, lastEffectiveByteAt: last, savedAt: saved, endedAt: time, effectiveBytes: effective))
+            if let first { try await record(.firstByteWait, item: item, from: requested, to: first) }
+            if let first, let last { try await record(.receiving, item: item, from: first, to: last) }
+            if let validation, let saved { try await record(.validationAndSave, item: item, from: validation, to: saved) }
+            if let saved { try await record(.requestToSaved, item: item, from: requested, to: saved) }
+        } } catch { await current.shutdown(); queue = nil; throw error }
+        await current.shutdown(); queue = nil
+        emit(.itemState(item, { if case .saved = result.download { return .saved }; return cancelled ? .cancelled : .failed }()))
+        await progress(force: true)
+        return result
+    }
+    private func observe(_ point: ProbeAuditPoint) async -> ProbeAuditObservation {
+        let began = (try? await now()) ?? lastTime
+        guard !cancelled, !Task.isCancelled else {
+            return ProbeAuditObservation(point: point, at: began, snapshot: nil, issue: .cancelled)
+        }
+        if ledger.items.indices.contains(currentIndex) { emit(.auditing(ledger.items[currentIndex].id, point)) }
+        do {
+            let auditor = self.auditor
+            let scope: ProbeTimingScope = ledger.items.indices.contains(currentIndex) ? .item(ledger.items[currentIndex].id) : .batch
+            let work = Task {
+                if let timed = auditor as? any ProbeTimingContext { await timed.useTimingScope(scope) }
+                try Task.checkCancellation()
+                return try await (point == .reconnected ? auditor.reconnectAndSnapshot() : auditor.snapshot())
+            }
+            auditTask = work
+            defer { auditTask = nil }
+            let value = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            let ended = try await now()
+            try await record(point == .reconnected ? .reconnect : .listRead,
+                             item: ledger.items.indices.contains(currentIndex) ? ledger.items[currentIndex].id : nil, from: began, to: ended)
+            var issue: ProbeBatchIssue?
+            do {
+                guard let baseline else { throw ProbeBatchIssue.invalidSelection }
+                try ProbeAuditRules.check(value, against: baseline)
+            } catch { issue = error as? ProbeBatchIssue ?? .auditUnavailable }
+            if let issue { invalidateSelectionIfNeeded(issue) }
+            return ProbeAuditObservation(point: point, at: ended, snapshot: value, issue: issue)
+        } catch {
+            return ProbeAuditObservation(point: point, at: (try? await now()) ?? lastTime, snapshot: nil,
+                                         issue: cancelled ? .cancelled : .auditUnavailable)
+        }
+    }
+    private func invalidateSelectionIfNeeded(_ issue: ProbeBatchIssue) {
+        if [.identityChanged, .catalogChanged, .ambiguousOriginal, .invalidSelection, .reselectRequired].contains(issue) { selectionInvalid = true }
+    }
+    private func reliable(_ observation: ProbeAuditObservation) -> Set<ProbeOriginalKey>? {
+        guard let snapshot = observation.snapshot, let baseline,
+              snapshot.session.identity == baseline.session.identity else { return nil }
+        return try? ProbeAuditRules.catalog(snapshot)
+    }
+    private func saveReport(item: UUID, download: DownloadReport, observations: [ProbeAuditObservation], issue: ProbeBatchIssue?) {
+        let value = ProbeBatchItemReport(id: item, ordinal: (ledger.items.firstIndex { $0.id == item } ?? 0) + 1,
+            report: download, observations: observations, issue: issue)
+        itemReports[item] = value; reportHistory[item, default: []].append(value); emit(.report(value))
+    }
+    private func auditSaved(item: UUID) async {
+        guard let old = itemReports[item], case .saved = old.report.download else { return }
+        let began = (try? await now()) ?? lastTime
+        var observations = old.observations
+        let after = await observe(.after); observations.append(after)
+        var reconnected: ProbeAuditObservation?
+        if after.issue != .identityChanged, !cancelled, !Task.isCancelled {
+            reconnected = await observe(.reconnected); observations.append(reconnected!)
+        }
+        let key = try? ProbeOriginalKey(ledger.items[currentIndex].request.entry)
+        let status: RetentionStatus
+        if old.report.retention.status == .anomalous { status = .anomalous }
+        else if let key, let b = reliable(after), let reconnected, let c = reliable(reconnected) {
+            status = b.contains(key) && !c.contains(key) ? .anomalous : (c.contains(key) ? .present : .absent)
+        } else { status = .unknown }
+        let issue = after.issue ?? reconnected?.issue ?? (status == .present ? nil : .auditUnavailable)
+        let download = DownloadReport(download: old.report.download, retention: RetentionResult(status: status, observations: observations.compactMap(\.snapshot)))
+        saveReport(item: item, download: download, observations: observations, issue: issue)
+        if let ended = try? await now() { try? await record(.retentionReview, item: item, from: began, to: ended) }
+        if !cancelled, status != .present || issue != nil || selectionInvalid { setState(.paused(issue ?? .reselectRequired)) }
+    }
+    public func recheckRetention(for id: UUID) async throws {
+        guard worker == nil, !controlling, case .paused = state,
+              ledger.items.indices.contains(currentIndex), ledger.items[currentIndex].id == id else { throw ProbeBatchIssue.busy }
+        guard let report = itemReports[id], case .saved = report.report.download else { throw ProbeBatchIssue.invalidSelection }
+        guard report.issue != .identityChanged else { throw ProbeBatchIssue.reselectRequired }
+        controlling = true; defer { controlling = false }
+        await auditSaved(item: id)
+        if !cancelled, !selectionInvalid, let result = itemReports[id], result.issue == nil, result.report.retention.status == .present {
+            setState(.paused(.awaitingUserResume))
+        }
+        endedAt = try? await now(); await progress(force: true)
+    }
+    public func resumeAfterAudit() async throws {
+        guard worker == nil, !controlling, case .paused = state else { throw ProbeBatchIssue.busy }
+        guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        guard let current = ledger.items.indices.contains(currentIndex) ? itemReports[ledger.items[currentIndex].id] : nil,
+              current.issue == nil, current.report.retention.status == .present else { throw ProbeBatchIssue.auditUnavailable }
+        currentIndex += 1; launch()
+    }
+    public func retryCurrentDownload() async throws {
+        guard worker == nil, !controlling, case .paused = state else { throw ProbeBatchIssue.busy }
+        guard ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.invalidSelection }
+        let id = ledger.items[currentIndex].id
+        if let report = itemReports[id], case .saved = report.report.download { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        controlling = true; defer { controlling = false }
+        queuedAt[id] = try await now()
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
+        try ledger.retry(id); itemReports.removeValue(forKey: id); launch()
+    }
+    public func skipFailedAndContinue() async throws {
+        guard worker == nil, !controlling, case .paused = state else { throw ProbeBatchIssue.busy }
+        guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        guard ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.invalidSelection }
+        let id = ledger.items[currentIndex].id
+        guard ledger.items[currentIndex].state == .failed else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        controlling = true; defer { controlling = false }
+        let observed = await observe(.before)
+        guard !cancelled else { throw ProbeBatchIssue.cancelled }
+        guard observed.issue == nil else { throw observed.issue! }
+        try ledger.skip(id); currentIndex += 1; launch()
+    }
+    public func cancel() async {
+        cancelled = true; setState(.cancelled)
+        let task = worker, audit = auditTask; task?.cancel(); audit?.cancel()
+        await queue?.cancel(); await task?.value
+        _ = await audit?.result
+        for item in ledger.items where item.state != .saved && item.state != .skipped {
+            try? ledger.cancel(item.id)
+            let old = itemReports[item.id]
+            saveReport(item: item.id, download: DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown)),
+                       observations: old?.observations ?? [], issue: .cancelled)
+        }
+        setState(.cancelled); endedAt = try? await now(); await progress(force: true)
+    }
+}
+
+private actor ProbeBatchSource: DownloadSource {
+    let source: any DownloadSource
+    let item: UUID
+    let timings: ProbeTimingRecorder
+    var requested: Duration?
+    init(source: any DownloadSource, item: UUID, timings: ProbeTimingRecorder) { self.source = source; self.item = item; self.timings = timings }
+    func verify(_ request: DownloadRequest) async throws -> DownloadVerification {
+        if let timed = source as? any ProbeTimingContext { await timed.useTimingScope(.item(item)) }
+        try Task.checkCancellation()
+        return try await source.verify(request)
+    }
+    func begin(_ request: DownloadRequest, attempt: UUID) async throws -> DownloadTransferStart {
+        requested = await timings.now(); await timings.associate(attempt: attempt, item: item)
+        if let timed = source as? any ProbeTimingContext { await timed.useTimingScope(.attempt(attempt)) }
+        try Task.checkCancellation()
+        return try await source.begin(request, attempt: attempt)
+    }
+    func end(attempt: UUID) async { await source.end(attempt: attempt) }
+    func requestedAt() -> Duration? { requested }
+}
