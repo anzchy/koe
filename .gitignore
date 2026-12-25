@@ -1,2 +1,5 @@
 /__pycache__
 /.claude/worktrees
+
+# Private local verification artifacts
+.koe-evidence/

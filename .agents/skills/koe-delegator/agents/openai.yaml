@@ -1,0 +1,4 @@
+interface:
+  display_name: "Koe Delegator"
+  short_description: "按 GitHub 依赖调度 Koe 实施、验证、双审并交付最终 PR"
+  default_prompt: "使用 $koe-delegator 接管指定的 Koe Spec 和 Tickets，按依赖并行实施、验证并双审，交付待我合并的最终 PR。"
