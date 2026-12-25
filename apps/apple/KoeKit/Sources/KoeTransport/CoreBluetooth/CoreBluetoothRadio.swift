@@ -29,6 +29,10 @@ private final class NativeConnection: BluetoothConnection, Sendable {
     func writeAuthentication(_ bytes: Data) async throws -> SendOutcome { try await driver.writeAuthentication(generation, bytes) }
     func readAuthentication() async throws -> BluetoothPacket { try await driver.readAuthentication(generation) }
     func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data] { try await driver.readWindow(generation, command: command, body: body) }
+    func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart {
+        guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
+        return try await driver.download(generation, request: request)
+    }
     func notices() async -> AsyncStream<BluetoothNotice> { stream }
     func close() async { await driver.close(generation) }
 }
@@ -55,6 +59,7 @@ private final class NativeState: BluetoothOwnedConnection {
     var channels: [String: CBCharacteristic] = [:]
     var subscribed: Set<String> = []
     var awaitingAuthentication = false
+    var authenticationReplies = 0
     var authentication: Data?
     var reader: CheckedContinuation<BluetoothPacket, any Error>? {
         get { pending.reader } set { pending.reader = newValue }
@@ -64,6 +69,8 @@ private final class NativeState: BluetoothOwnedConnection {
         get { pending.window } set { pending.window = newValue }
     }
     var usedWindow = false
+    var downloadReceiver: BluetoothDownloadReceiver?
+    var downloadClosing = false
     var closing = false
     var closers: [CheckedContinuation<Void, Never>] {
         get { pending.closers } set { pending.closers = newValue }
@@ -275,8 +282,15 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
         guard let state, state.peripheral === peripheral else { return }
         state.delegate.driver = nil; peripheral.delegate = nil
         let error: any Error
-        do { try state.control.finishStream(); error = BluetoothFailure.disconnected }
-        catch let failure { error = failure }
+        do {
+            if var download = state.downloadReceiver {
+                try download.finishAtPhysicalBarrier()
+                guard state.downloadClosing else { throw BluetoothFailure.incompleteWindow }
+                state.pending.download?.yield(.windowEnded(generation: state.generation, attempt: download.request.attempt))
+                state.pending.download?.finish(); state.pending.download = nil
+            } else { try state.control.finishStream() }
+            error = BluetoothFailure.disconnected
+        } catch let failure { error = failure }
         lifecycle.disconnected(generation: state.generation, error: error)
         startWaitingConnectIfReady()
     }
@@ -364,17 +378,73 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
     }
+    func download(_ generation: UUID, request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart {
+        try Task.checkCancellation()
+        guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
+        let encoded = try request.encoded(), cancellation = NativeCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { c in queue.async {
+                guard !cancellation.isCancelled else { c.resume(throwing: CancellationError()); return }
+                guard let state = self.current(generation), let char = state.channels["9101"], state.acquisition == nil,
+                      state.channels.count == 4, state.subscribed == ["9002", "9102"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
+                guard state.authenticationReplies == 4 else { c.resume(throwing: BluetoothFailure.invalidAuthentication); return }
+                guard !state.usedWindow, !state.awaitingAuthentication, state.authentication == nil, state.reader == nil,
+                      state.windowReply == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
+                guard state.peripheral.canSendWriteWithoutResponse else { c.resume(throwing: BluetoothFailure.unconfirmedWrite); return }
+                do { state.downloadReceiver = try state.control.takeDownload(request) }
+                catch { c.resume(throwing: error); return }
+                let pair = AsyncThrowingStream<BluetoothDownloadEvent, Error>.makeStream()
+                state.pending.download = pair.continuation; state.usedWindow = true
+                state.peripheral.writeValue(encoded, for: char, type: .withoutResponse)
+                c.resume(returning: BluetoothDownloadStart(outcome: .sent, events: pair.stream))
+            } }
+        } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
+    }
+    private func finishDownloadClose(_ state: NativeState) {
+        guard !state.closing else { return }
+        state.closing = true; state.downloadClosing = true
+        central?.cancelPeripheralConnection(state.peripheral)
+        let generation = state.generation
+        queue.asyncAfter(deadline: .now() + 5) {
+            guard let state = self.state, state.generation == generation else { return }
+            // No callback: quarantine manager/peer ownership BEFORE completing the
+            // stream. This is a disconnect fallback, never an audio time limit.
+            let continuation = state.pending.download; state.pending.download = nil
+            let result: Result<Void, any Error>
+            do {
+                guard var receiver = state.downloadReceiver else { throw BluetoothFailure.incompleteWindow }
+                try receiver.finishAtPhysicalBarrier(); result = .success(())
+            } catch { result = .failure(error) }
+            self.cleanup(self.lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true))
+            switch result {
+            case .success:
+                if let receiver = state.downloadReceiver {
+                    continuation?.yield(.windowEnded(generation: state.generation, attempt: receiver.request.attempt))
+                    continuation?.finish()
+                }
+            case .failure(let error): continuation?.finish(throwing: error)
+            }
+            self.startWaitingConnectIfReady()
+        }
+    }
     func notification(_ generation: UUID, _ char: CBCharacteristic, _ error: (any Error)?) {
-        guard let state = current(generation) else { return }
+        guard let state = self.state, state.generation == generation,
+              !state.closing || state.downloadReceiver != nil else { return }
         guard error == nil, let bytes = char.value else { fail(state, BluetoothFailure.disconnected); return }
         if state.channels["9002"] === char {
             guard bytes.count == 16, state.awaitingAuthentication, state.authentication == nil else { fail(state, BluetoothFailure.invalidAuthentication); return }
-            state.awaitingAuthentication = false
+            state.awaitingAuthentication = false; state.authenticationReplies += 1
             if let reader = state.reader { state.reader = nil; reader.resume(returning: BluetoothPacket(generation: generation, bytes: bytes)) }
             else { state.authentication = bytes }
         } else if state.channels["9102"] === char {
-            do { try state.control.append(BluetoothPacket(generation: generation, bytes: bytes)) }
-            catch { fail(state, error) }
+            do {
+                if var receiver = state.downloadReceiver {
+                    let frames = try receiver.append(BluetoothPacket(generation: generation, bytes: bytes))
+                    state.downloadReceiver = receiver
+                    for frame in frames { state.pending.download?.yield(.packet(generation: generation, attempt: receiver.request.attempt, bytes: frame)) }
+                    if receiver.completed { self.finishDownloadClose(state) }
+                } else { try state.control.append(BluetoothPacket(generation: generation, bytes: bytes)) }
+            } catch { fail(state, error) }
         } else { fail(state, BluetoothFailure.staleGeneration) }
     }
     private func drain(_ state: NativeState, _ error: any Error) { state.pending.failOperations(error) }

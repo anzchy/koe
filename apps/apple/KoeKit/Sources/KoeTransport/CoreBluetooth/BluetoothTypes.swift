@@ -32,8 +32,12 @@ public protocol BluetoothConnection: Sendable {
     // One control response window per physical connection. No protocol terminal
     // marker is known: collect the entire fixed window, never a silence timeout.
     func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data]
+    func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart
     func notices() async -> AsyncStream<BluetoothNotice>
     func close() async
+}
+public extension BluetoothConnection {
+    func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart { throw TransportFailure.forbiddenCommand }
 }
 public protocol BluetoothRadio: Sendable {
     func availability() async -> BluetoothAvailability
@@ -63,6 +67,13 @@ struct BluetoothControlReceiver: Sendable {
         usedWindow = true; self.command = command
         // Keep the decoder and budgets: an idle push fragmented across this
         // boundary must still be checked, never dropped or relabelled.
+    }
+    mutating func takeDownload(_ request: BluetoothDownloadRequest) throws -> BluetoothDownloadReceiver {
+        if let failure { throw failure }
+        guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
+        guard !usedWindow, command == nil else { throw BluetoothFailure.busy }
+        usedWindow = true
+        return BluetoothDownloadReceiver(request: request, decoder: decoder, pushFrames: frameCount, pushBodyBytes: bodyCount)
     }
     mutating func append(_ packet: BluetoothPacket) throws {
         if let failure { throw failure }
@@ -115,10 +126,12 @@ final class BluetoothConnectionWaiters {
     var reader: CheckedContinuation<BluetoothPacket, any Error>?
     var window: CheckedContinuation<[Data], any Error>?
     var closers: [CheckedContinuation<Void, Never>] = []
+    var download: AsyncThrowingStream<BluetoothDownloadEvent, Error>.Continuation?
     func failOperations(_ error: any Error) {
         let acquisition = acquisition; self.acquisition = nil; acquisition?.resume(throwing: error)
         let reader = reader; self.reader = nil; reader?.resume(throwing: error)
         let window = window; self.window = nil; window?.resume(throwing: error)
+        let download = download; self.download = nil; download?.finish(throwing: error)
     }
     func finish(_ error: any Error, notice: BluetoothNotice = .disconnected) {
         failOperations(error)

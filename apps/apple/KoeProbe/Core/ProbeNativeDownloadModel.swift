@@ -1,0 +1,170 @@
+import Foundation
+import Observation
+import KoeSession
+import KoeDownload
+
+@MainActor @Observable public final class ProbeNativeDownloadModel {
+    public private(set) var available: ListSnapshot?
+    public var selected: Set<Int> = [] { didSet { targetsConfirmed = false } }
+    public var outputDirectory: URL? { didSet { outputConfirmed = false } }
+    public var targetsConfirmed = false
+    public var outputConfirmed = false
+    public private(set) var active = false
+    public private(set) var busy = false
+    public private(set) var status = "未授权下载；先读取完整清单并明确选择目标。"
+    public private(set) var batchState: ProbeBatchState = .idle
+    public private(set) var progress: DownloadBatchSnapshot?
+    public private(set) var itemStates: [UUID: DownloadItemState] = [:]
+    public private(set) var reports: [ProbeBatchItemReport] = []
+    public private(set) var currentItemID: UUID?
+    private let runtime: (any ProbeNativeDownloadRunning)?
+    private var token = UUID()
+    private var lastProgressAt: ContinuousClock.Instant?
+    @ObservationIgnored private var pendingProgress: DownloadBatchSnapshot?
+    @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var flush: Task<Void, Never>?
+    @ObservationIgnored private var cancellation: Task<Void, Never>?
+    public init(runtime: (any ProbeNativeDownloadRunning)?) { self.runtime = runtime }
+    deinit { task?.cancel(); flush?.cancel(); cancellation?.cancel() }
+    public var supported: Bool { runtime != nil }
+    public var canStart: Bool { supported && !active && !busy && available != nil && !selected.isEmpty && outputDirectory != nil && targetsConfirmed && outputConfirmed }
+    public func present(_ snapshot: ListSnapshot) {
+        guard !active else { return }
+        token = UUID(); flush?.cancel(); flush = nil
+        available = snapshot.completeness == .complete ? snapshot : nil
+        selected = []; targetsConfirmed = false; outputConfirmed = false
+    }
+    public func invalidateView() {
+        guard !active else { return }
+        available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
+    }
+    public func start() {
+        guard canStart, let runtime, let available, let outputDirectory else { return }
+        do {
+            let rows = selected.sorted().compactMap { available.entries.indices.contains($0) ? available.entries[$0] : nil }
+            guard rows.count == selected.count else { throw ProbeNativeDownloadFailure.invalidTarget }
+            let grant = try ProbeNativeDownloadAuthorization(snapshot: available, targets: rows, outputDirectory: outputDirectory,
+                confirmedTargets: targetsConfirmed, confirmedOutput: outputConfirmed)
+            token = UUID(); let operation = token
+            active = true; busy = true; batchState = .running; reports = []; progress = nil; itemStates = [:]
+            status = "已显式授权所选目标和输出目录；串行下载，逐条核对并重连。"
+            task = Task { [weak self] in
+                do {
+                    let result = try await runtime.runNativeBatch(grant) { [weak self] event in await self?.consume(event, operation: operation) }
+                    self?.settled(result, operation: operation)
+                } catch { self?.failed(error, operation: operation) }
+            }
+        } catch { status = "授权条件未满足；未发送下载。请重新核对目标和目录。" }
+    }
+    public func control(_ action: ProbeNativeDownloadAction) {
+        guard active, !busy, let runtime, case .paused = batchState else { return }
+        busy = true; let operation = token
+        task = Task { [weak self] in
+            do {
+                let result = try await runtime.controlNativeBatch(action) { [weak self] event in await self?.consume(event, operation: operation) }
+                self?.settled(result, operation: operation)
+            } catch { self?.failed(error, operation: operation) }
+        }
+    }
+    public func cancel() async {
+        if let cancellation { await cancellation.value; return }
+        let previous = task
+        token = UUID(); busy = true; previous?.cancel(); flush?.cancel(); flush = nil
+        let cleanup = Task { [self] in
+            await runtime?.cancelNativeBatch(); await previous?.value
+            active = false; busy = false; task = nil; batchState = .cancelled
+            targetsConfirmed = false; outputConfirmed = false; available = nil; selected = []
+            status = "已取消并等待连接安全关闭；已完整保存的副本保留。"
+            cancellation = nil
+        }
+        cancellation = cleanup
+        await cleanup.value
+    }
+    func waitUntilSettled() async { await task?.value }
+    private func consume(_ event: ProbeBatchEvent, operation: UUID) {
+        guard operation == token else { return }
+        switch event {
+        case .state(let state): batchState = state; status = Self.batchText(state)
+        case .itemState(let id, let state): itemStates[id] = state
+        case .auditing(let id, let point):
+            currentItemID = id
+            switch point {
+            case .before: status = "正在逐条核对下载前完整清单；未核对通过不发下载请求"
+            case .after: status = "本机副本已保存，正在核对下载后卡上留存"
+            case .reconnected: status = "正在再次重连并核对同卡完整清单；通过后才继续下一条"
+            }
+        case .report(let report):
+            reports.removeAll { $0.id == report.id }; reports.append(report); reports.sort { $0.ordinal < $1.ordinal }
+        case .progress(let snapshot):
+            currentItemID = snapshot.currentItemID
+            for item in snapshot.progress.items { itemStates[item.id] = item.state }
+            updateProgress(snapshot.progress, operation: operation)
+        }
+    }
+    private func updateProgress(_ value: DownloadBatchSnapshot, operation: UUID) {
+        pendingProgress = value
+        let now = ContinuousClock.now
+        if lastProgressAt == nil || lastProgressAt!.duration(to: now) >= .milliseconds(200) {
+            progress = value; lastProgressAt = now; pendingProgress = nil
+        } else if flush == nil, let previous = lastProgressAt {
+            flush = Task { [weak self] in
+                do { try await ContinuousClock().sleep(until: previous.advanced(by: .milliseconds(200))) } catch { return }
+                guard let self, operation == token else { return }
+                flush = nil
+                if let pendingProgress { progress = pendingProgress; self.pendingProgress = nil; lastProgressAt = .now }
+            }
+        }
+    }
+    private func settled(_ snapshot: ProbeBatchSnapshot, operation: UUID) {
+        guard operation == token else { return }
+        busy = false; task = nil; batchState = snapshot.state; currentItemID = snapshot.currentItemID
+        reports = snapshot.reports
+        for item in snapshot.progress.items { itemStates[item.id] = item.state }
+        updateProgress(snapshot.progress, operation: operation)
+        switch snapshot.state {
+        case .completed, .partial, .cancelled:
+            active = false; available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
+        default: break
+        }
+        status = Self.batchText(snapshot.state)
+    }
+    private func failed(_ error: any Error, operation: UUID) {
+        guard operation == token else { return }
+        busy = false; task = nil
+        if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
+        else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
+    }
+    public static func stateText(_ state: DownloadItemState) -> String {
+        switch state {
+        case .waiting: "等待下载"
+        case .connecting: "正在连接并核对同一设备"
+        case .receiving: "正在接收有效字节"
+        case .awaitingCompletion: "字节收齐，等待完成信号"
+        case .awaitingWindowEnd: "完成信号已到，等待物理连接隔离"
+        case .validating: "正在完整性校验与落盘"
+        case .saved: "已保存到本机"
+        case .failed: "下载失败，可手动重试"
+        case .cancelled: "已取消"
+        case .skipped: "已跳过（保留失败历史）"
+        }
+    }
+    public static func reportText(_ value: ProbeBatchItemReport) -> String {
+        switch value.outcome {
+        case .downloadSucceeded: "下载成功，卡上留存核对通过"
+        case .savedRetentionUnknown: "下载成功，卡上状态待确认"
+        case .savedOriginalAbsent: "下载成功，卡上已找不到原录音"
+        case .savedRetentionAnomalous: "下载成功，卡上原件状态异常；请重新检查录音卡"
+        case .downloadFailed: "下载失败，可重新下载"
+        }
+    }
+    private static func batchText(_ state: ProbeBatchState) -> String {
+        switch state {
+        case .idle: "尚未开始；无下载授权"
+        case .running: "串行下载及逐条留存核对中；核对通过前不发下一条"
+        case .paused: "已暂停；先核对设备与清单，再手动决定重试、跳过或重查留存"
+        case .completed: "所选批次及逐条留存核对通过；不代表长录音或其他固件验收"
+        case .partial: "部分完成；失败、跳过或取消不计为全部成功"
+        case .cancelled: "已取消；完整本机副本保留"
+        }
+    }
+}

@@ -1,11 +1,24 @@
 import Foundation
 import KoeSession
 import KoeTransport
+import KoeDownload
 
 public actor ProbeRuntime {
     public let sessions: SessionCoordinator
     public let listing: RecordingListing
     private let credentials: ProbeCredentials
+    private let radio: any BluetoothRadio
+    private var knownCards: [UUID: AdvertisedCard] = [:]
+    private var selectedNativeCard: AdvertisedCard?
+    private var nativeContext: ProbeNativeDownloadContext?
+    private var nativeOperation: UUID?
+    private var nativePhysical: (any BluetoothConnection)?
+    private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
+    private var nativeBatch: ProbeBatchCoordinator?
+    private var nativeBatchWorking = false
+    private var nativeLogicalDrained = false
+    private var nativeTimings: ProbeTimingRecorder?
+    private var nativeTimingScope: ProbeTimingScope = .batch
     private var observation: Task<Void, Never>?
     private var observing = false
     private var connecting = false
@@ -15,7 +28,7 @@ public actor ProbeRuntime {
     public init(radio: any BluetoothRadio, credentials: ProbeCredentials = ProbeCredentials()) throws {
         let adapter = ProbeConnectionAdapter(radio: radio, credentials: credentials)
         let sessions = try SessionCoordinator(adapter: adapter)
-        self.credentials = credentials; self.sessions = sessions
+        self.credentials = credentials; self.sessions = sessions; self.radio = radio
         // A page includes a fresh 30s connection guard, 10s authentication guard
         // and a 3s full response window. This is a fault guard, NOT a longer scan.
         listing = RecordingListing(sessions: sessions, adapter: ProbeListingAdapter(sessions: sessions, connections: adapter),
@@ -36,6 +49,7 @@ public actor ProbeRuntime {
         }
     }
     private func clearEndedCredentials() async {
+        if nativeContext != nil { return } // explicitly authorized in-memory batch owns its keys
         if connecting { pendingTerminalCheck = true; return }
         guard cleanupCount == 0 else { return }
         cleanupCount += 1; defer { cleanupCount -= 1 }
@@ -47,10 +61,14 @@ public actor ProbeRuntime {
         }
     }
     public func discover() async throws -> [AdvertisedCard] {
-        await observeSession(); return try await sessions.discover()
+        guard nativeContext == nil else { throw ConnectionIssue.busy }
+        await observeSession()
+        let cards = try await sessions.discover()
+        knownCards = Dictionary(uniqueKeysWithValues: cards.map { ($0.id, $0) })
+        return cards
     }
     public func connect(_ id: UUID, device: String, transport: String) async throws {
-        guard !connecting, cleanupCount == 0 else { throw ConnectionIssue.busy }
+        guard !connecting, cleanupCount == 0, nativeContext == nil else { throw ConnectionIssue.busy }
         let intent = UUID(); connectIntent = intent; connecting = true
         defer {
             if connectIntent == intent { connectIntent = nil }
@@ -67,11 +85,160 @@ public actor ProbeRuntime {
             try Task.checkCancellation()
             guard connectIntent == intent else { throw ConnectionIssue.cancelled }
             _ = try await sessions.connect(to: id, keys: credentials.keys())
-        } catch { await credentials.clear(); throw error }
+            selectedNativeCard = knownCards[id]
+        } catch { selectedNativeCard = nil; await credentials.clear(); throw error }
     }
     public func refresh() async throws -> ListingReadResult { try await listing.refresh() }
     public func disconnect() async {
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
+        nativeContext = nil; nativeOperation = nil; selectedNativeCard = nil
+        let opening = nativeOpening; nativeOpening = nil; opening?.cancel()
+        let physical = nativePhysical; nativePhysical = nil; await physical?.close()
+        if let late = try? await opening?.value { await late.connection.close() }
         await listing.invalidate(); await sessions.disconnect(); await credentials.clear()
     }
+    public func makeNativeDownloadSource(_ authorization: ProbeNativeDownloadAuthorization) async throws -> ProbeNativeDownloadSource {
+        guard nativeContext == nil, nativeOperation == nil, let card = selectedNativeCard else { throw ProbeNativeDownloadFailure.busy }
+        try await sessions.verify(authorization.snapshot.session)
+        guard await listing.currentResult()?.snapshot == authorization.snapshot else { throw ProbeNativeDownloadFailure.incompleteList }
+        let keys = try await credentials.keys()
+        try Task.checkCancellation()
+        try await sessions.verify(authorization.snapshot.session)
+        guard nativeContext == nil, nativeOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeContext = ProbeNativeDownloadContext(authorization: authorization, card: card, keys: keys,
+            verifiedViews: [authorization.snapshot.session.generation: authorization.snapshot.session])
+        nativeLogicalDrained = false // first audited acquisition performs the barrier inside batch timing
+        try Task.checkCancellation()
+        guard nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        return ProbeNativeDownloadSource(authorization: authorization, connector: ProbeNativeDownloadRuntimeConnector(runtime: self))
+    }
+    func validateNativeAudit(_ authorization: ProbeNativeDownloadAuthorization) throws {
+        guard nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+    }
+    func validateNativeDownload(_ authorization: ProbeNativeDownloadAuthorization, session: SessionContext) throws {
+        try validateNativeAudit(authorization)
+        guard nativeContext?.revokedForDownload == false, nativeContext?.verifiedViews[session.generation] == session else { throw ProbeNativeDownloadFailure.revoked }
+    }
+    func acquireNativeDownload(_ authorization: ProbeNativeDownloadAuthorization, attempt: UUID? = nil) async throws -> ProbeNativeDownloadLease {
+        try validateNativeAudit(authorization)
+        guard nativeOperation == nil, let context = nativeContext else { throw ProbeNativeDownloadFailure.busy }
+        let operation = UUID(); nativeOperation = operation
+        if !nativeLogicalDrained {
+            nativeLogicalDrained = true
+            await sessions.disconnect()
+        }
+        guard nativeOperation == operation, nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        let radio = self.radio, timings = self.nativeTimings
+        let scope = attempt.map(ProbeTimingScope.attempt) ?? nativeTimingScope
+        let work = Task { try await probeOpenNative(radio: radio, context: context, timings: timings, scope: scope) }
+        nativeOpening = work
+        do {
+            let value = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            nativeOpening = nil
+            guard nativeOperation == operation, nativeContext?.authorization.id == authorization.id else { await value.connection.close(); throw CancellationError() }
+            nativePhysical = value.connection
+            return value
+        } catch {
+            if let issue = error as? ConnectionIssue, [.identityChanged, .firmwareConflict, .identityConflict, .unverifiedFirmware].contains(issue) { nativeContext?.revokedForDownload = true }
+            if nativeOperation == operation { nativeOperation = nil; nativeOpening = nil }
+            throw error
+        }
+    }
+    func releaseNativeDownload(_ authorization: ProbeNativeDownloadAuthorization, generation: UUID) {
+        guard nativeContext?.authorization.id == authorization.id, nativePhysical?.generation == generation else { return }
+        nativePhysical = nil; nativeOperation = nil
+    }
+    func nativeRead(_ authorization: ProbeNativeDownloadAuthorization, command: UInt16, body: Data) async throws -> [Data] {
+        try ReadOnlyCommandPolicy.validate(command: command, body: body)
+        let lease = try await acquireNativeDownload(authorization)
+        do {
+            let result = try await lease.connection.readOnlyWindow(command: command, body: body)
+            await lease.connection.close(); releaseNativeDownload(authorization, generation: lease.connection.generation)
+            return result
+        } catch {
+            await lease.connection.close(); releaseNativeDownload(authorization, generation: lease.connection.generation)
+            throw error
+        }
+    }
+    public func snapshot() async throws -> ListSnapshot {
+        guard let context = nativeContext else { return try await listing.snapshot() }
+        guard nativeOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        let reader = RecordingListing(sessions: ProbeNativeAuditSession(runtime: self, authorization: context.authorization),
+            adapter: ProbeNativeAuditListing(runtime: self, authorization: context.authorization), configuration: ListingConfiguration(responseTimeout: .seconds(60)))
+        let result = try await reader.snapshot()
+        guard nativeContext?.authorization.id == context.authorization.id else { throw ProbeNativeDownloadFailure.revoked }
+        let original = Set(try context.authorization.snapshot.entries.map(ProbeNativeDownloadKey.init))
+        if Set(try result.entries.map(ProbeNativeDownloadKey.init)) != original { nativeContext?.revokedForDownload = true }
+        else { nativeContext?.verifiedViews[result.session.generation] = result.session }
+        return result
+    }
+    public func reconnectAndSnapshot() async throws -> ListSnapshot {
+        // Every native audit request already acquires/authenticates/closes a fresh
+        // physical epoch. A separate call necessarily performs another reconnect.
+        try await snapshot()
+    }
+
+    public func runNativeBatch(_ authorization: ProbeNativeDownloadAuthorization,
+                              update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        guard !nativeBatchWorking, nativeContext == nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeBatchWorking = true; defer { nativeBatchWorking = false }
+        do {
+            let clock = MonotonicDownloadClock()
+            // All phase timestamps must share one origin.
+            let recorder = ProbeTimingRecorder(clock: clock)
+            nativeTimings = recorder
+            let source = try await makeNativeDownloadSource(authorization)
+            let batch = ProbeBatchCoordinator(source: source, auditor: self, directory: try DownloadDirectory(root: authorization.outputDirectory), clock: clock, timings: recorder)
+            nativeBatch = batch
+            let requests = authorization.targets.map { DownloadRequest(session: authorization.snapshot.session, entry: $0, candidate: .none) }
+            return try await monitorNativeBatch(batch, update: update) { try await batch.start(requests: requests, baseline: authorization.snapshot) }
+        } catch {
+            if nativeContext?.authorization.id == authorization.id { await disconnect() }
+            throw error
+        }
+    }
+    public func controlNativeBatch(_ action: ProbeNativeDownloadAction,
+                                  update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        guard !nativeBatchWorking, let batch = nativeBatch, nativeContext != nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeBatchWorking = true; defer { nativeBatchWorking = false }
+        return try await monitorNativeBatch(batch, update: update) {
+            switch action {
+            case .retry: try await batch.retryCurrentDownload()
+            case .skip: try await batch.skipFailedAndContinue()
+            case .recheck(let id): try await batch.recheckRetention(for: id)
+            case .resume: try await batch.resumeAfterAudit()
+            }
+        }
+    }
+    private func monitorNativeBatch(_ batch: ProbeBatchCoordinator,
+                                    update: @escaping @Sendable (ProbeBatchEvent) async -> Void,
+                                    action: @escaping @Sendable () async throws -> Void) async throws -> ProbeBatchSnapshot {
+        let stream = await batch.updates()
+        let observer = Task {
+            for await event in stream {
+                await update(event)
+                if case .progress(let value) = event, value.endedAt != nil { return }
+            }
+        }
+        do { try await action(); await batch.waitUntilSettled() }
+        catch { observer.cancel(); throw error }
+        let value = await batch.snapshot()
+        // Final value is authoritative even if cancellation stops a buffered UI observation.
+        observer.cancel(); await observer.value
+        switch value.state {
+        case .completed, .partial, .cancelled:
+            nativeContext = nil; nativeBatch = nil; await credentials.clear()
+        default: break
+        }
+        return value
+    }
+    public func cancelNativeBatch() async {
+        await nativeBatch?.cancel()
+        await disconnect(); nativeBatch = nil
+    }
+
+    public func useTimingScope(_ scope: ProbeTimingScope) { nativeTimingScope = scope }
+    public func nativeTimingIntervals() async -> [ProbeTimingInterval] { await nativeTimings?.records() ?? [] }
+    public func nativeTransferTimings() async -> [ProbeTransferTiming] { await nativeTimings?.transferRecords() ?? [] }
+
 }
