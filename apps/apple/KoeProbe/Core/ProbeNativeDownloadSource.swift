@@ -55,9 +55,16 @@ public protocol ProbeNativeDownloadConnecting: Sendable {
     func release(_ authorization: ProbeNativeDownloadAuthorization, generation: UUID) async
 }
 
-public actor ProbeNativeDownloadSource: DownloadSource {
+public actor ProbeNativeDownloadSource: DownloadSource, ProbeCommandTimingProviding {
     public let authorization: ProbeNativeDownloadAuthorization
     private let connector: any ProbeNativeDownloadConnecting
+    private let timings: ProbeTimingRecorder?
+    private var submissions: [UUID: Duration] = [:]
+    public func commandSubmissionTime(for attempt: UUID) -> Duration? { submissions[attempt] }
+    private func didSubmit(_ attempt: UUID, at moment: ContinuousClock.Instant) async {
+        guard let timings, active == attempt else { return }
+        if let value = await timings.submissionTime(at: moment) { submissions[attempt] = value }
+    }
     private var active: UUID?
     private var used: Set<UUID> = []
     private var lease: ProbeNativeDownloadLease?
@@ -67,8 +74,8 @@ public actor ProbeNativeDownloadSource: DownloadSource {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var reader: Task<Void, Never>?
     private var output: AsyncThrowingStream<DownloadInput, Error>.Continuation?
-    public init(authorization: ProbeNativeDownloadAuthorization, connector: any ProbeNativeDownloadConnecting) {
-        self.authorization = authorization; self.connector = connector
+    public init(authorization: ProbeNativeDownloadAuthorization, connector: any ProbeNativeDownloadConnecting, timings: ProbeTimingRecorder? = nil) {
+        self.authorization = authorization; self.connector = connector; self.timings = timings
     }
     public func verify(_ request: DownloadRequest) async -> DownloadVerification {
         guard authorization.allows(request) else { return .changed }
@@ -93,7 +100,7 @@ public actor ProbeNativeDownloadSource: DownloadSource {
             guard !ending else { throw CancellationError() }
             let command = try BluetoothDownloadRequest(generation: acquired.connection.generation, attempt: attempt,
                 verifiedSerial: serial, originalName: request.entry.originalName, byteCount: request.entry.byteCount)
-            let start = try await acquired.connection.download(command)
+            let start = try await acquired.connection.download(command, onSubmitted: { [weak self] moment in await self?.didSubmit(attempt, at: moment) })
             guard !ending, active == attempt else { throw CancellationError() }
             let pair = AsyncThrowingStream<DownloadInput, Error>.makeStream()
             output = pair.continuation; opening = false

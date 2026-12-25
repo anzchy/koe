@@ -136,3 +136,36 @@ private struct OldTimingRunner: ProbeNativeDownloadRunning {
         #expect(report.batch.rates.receivingBytesPerSecond == nil && report.batch.rates.requestToSavedBytesPerSecond == nil)
     }
 }
+
+@Suite struct ProbeTimingAttemptMappingTests {
+    @Test func missingMappingStaysUnknownAndNeverUsesArrayOrder() throws {
+        let item = UUID(), attempt = UUID()
+        let transfer = ProbeTransferTiming(itemID: item, requestedAt: .zero, firstEffectiveByteAt: .seconds(1), lastEffectiveByteAt: .seconds(2), savedAt: .seconds(3), endedAt: .seconds(3), effectiveBytes: 73)
+        let stage = ProbeTimingInterval(scope: .attempt(attempt), phase: .connection, began: .zero, ended: .seconds(1), succeeded: true)
+        let report = ProbeTimingReport(intervals: [stage], transfers: [transfer])
+        #expect(report.attemptItems.isEmpty)
+        #expect(report.attemptItems[attempt] == nil)
+        #expect(report.items.first?.connectionCount == nil)
+        #expect(report.stages.first?.scope == .attempt(attempt))
+    }
+    @Test func unorderedRetryAttemptsPreserveTheExactExplicitItemMapping() throws {
+        let session = probeBatchSession()
+        var ledger = DownloadBatchLedger()
+        let first = try ledger.append(.init(session: session, entry: probeBatchEntry(1), candidate: .none))
+        let second = try ledger.append(.init(session: session, entry: probeBatchEntry(2), candidate: .none))
+        let a = UUID(), retryA = UUID(), b = UUID(), unused = UUID()
+        let mapping = [a:first,retryA:first,b:second,unused:second]
+        let intervals = [ProbeTimingInterval(scope: .attempt(b), phase: .connection, began: .seconds(4), ended: .seconds(5), succeeded: true),
+                         .init(scope: .attempt(retryA), phase: .connection, began: .seconds(2), ended: .seconds(3), succeeded: true),
+                         .init(scope: .attempt(a), phase: .connection, began: .zero, ended: .seconds(1), succeeded: false)]
+        let snapshot = ProbeBatchSnapshot(state: .paused(.downloadFailed), progress: ledger.snapshot, currentItemID: first, reports: [], beganAt: .zero, endedAt: .seconds(5))
+        let report = ProbeTimingReport(intervals: intervals, transfers: [], snapshot: snapshot, attemptItems: mapping)
+        #expect(report.attemptItems == mapping)
+        let one = try #require(report.items.first { $0.scope == .item(first) })
+        let two = try #require(report.items.first { $0.scope == .item(second) })
+        #expect(one.ordinal == 1 && one.connectionCount == 2 && one.failedConnectionCount == 1)
+        #expect(two.ordinal == 2 && two.connectionCount == 1 && two.failedConnectionCount == 0)
+        #expect(report.batch.connectionCount == 3)
+        #expect(report.stages.map(\.scope) == [.attempt(b),.attempt(retryA),.attempt(a)])
+    }
+}

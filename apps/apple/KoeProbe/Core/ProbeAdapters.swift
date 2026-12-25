@@ -24,14 +24,38 @@ public actor ProbeConnectionAdapter: ConnectionAdapter {
     public nonisolated let kind = ConnectionAdapterKind.device
     private let radio: any BluetoothRadio
     private let credentials: ProbeCredentials
+    private let timings: ProbeTimingRecorder?
+    private var preparationScope: ProbeTimingScope = .batch
+    func usePreparationScope(_ id: UUID) { preparationScope = .attempt(id) }
     private var links: [UUID: ProbeLink] = [:]
-    public init(radio: any BluetoothRadio, credentials: ProbeCredentials) { self.radio = radio; self.credentials = credentials }
-    public func availability() async -> RadioAvailability { map(await radio.availability()) }
-    public func waitForAuthorization() async throws -> RadioAvailability { map(try await radio.waitForAuthorization()) }
+    public init(radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder? = nil) {
+        self.radio = radio; self.credentials = credentials; self.timings = timings
+    }
+    public func availability() async -> RadioAvailability {
+        let scope = preparationScope, value = await radio.availability()
+        if value != .pending, let timings {
+            let point = await timings.now()
+            try? await timings.record(.init(scope: scope, phase: .authorizationWait, began: point, ended: point, observation: .notOccurred))
+        }
+        return map(value)
+    }
+    public func waitForAuthorization() async throws -> RadioAvailability {
+        let scope = preparationScope, began = await timings?.now()
+        do {
+            let value = try await radio.waitForAuthorization()
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .authorizationWait, began: began, ended: await timings.now(), succeeded: value == .available)) }
+            return map(value)
+        } catch {
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .authorizationWait, began: began, ended: await timings.now(), succeeded: false)) }
+            throw error
+        }
+    }
+    func finishAuthentication(generation: UUID, succeeded: Bool) async { await links[generation]?.finishAuthenticationTiming(succeeded: succeeded) }
     private func map(_ value: BluetoothAvailability) -> RadioAvailability {
         switch value { case .available: .available; case .pending: .authorizationPending; case .denied: .denied; case .poweredOff: .poweredOff }
     }
     public func scan(window: Duration, generation: UUID, report: @escaping @Sendable (ConnectionScanEvent) -> Void) async throws {
+        let scope = preparationScope, began = await timings?.now()
         do {
             try await radio.scan(generation: generation) { event in
                 switch event {
@@ -40,26 +64,37 @@ public actor ProbeConnectionAdapter: ConnectionAdapter {
                     report(.discovered(generation: epoch, card: AdvertisedCard(id: card.id, name: card.name, companyID: card.companyID, manufacturerData: card.manufacturerData)))
                 }
             }
-        } catch is CancellationError { throw CancellationError() }
-        catch BluetoothFailure.denied { throw ConnectionIssue.permissionDenied }
-        catch BluetoothFailure.poweredOff { throw ConnectionIssue.bluetoothOff }
-        catch { throw ConnectionIssue.interrupted }
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .discovery, began: began, ended: await timings.now(), succeeded: true)) }
+        } catch {
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .discovery, began: began, ended: await timings.now(), succeeded: error is CancellationError ? nil : false)) }
+            if error is CancellationError { throw CancellationError() }
+            if let value = error as? BluetoothFailure, value == .denied { throw ConnectionIssue.permissionDenied }
+            if let value = error as? BluetoothFailure, value == .poweredOff { throw ConnectionIssue.bluetoothOff }
+            throw ConnectionIssue.interrupted
+        }
     }
     public func connect(to card: AdvertisedCard, generation: UUID) async throws -> any SessionLink {
+        let scope = preparationScope, began = await timings?.now()
         do {
             let epoch = UUID()
             let native = try await radio.connect(id: card.id, generation: epoch)
             guard native.generation == epoch else { await native.close(); throw ConnectionIssue.staleReply }
-            let link = ProbeLink(generation: generation, physical: native, card: card, radio: radio, credentials: credentials)
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .connection, began: began, ended: await timings.now(), succeeded: true)) }
+            let link = ProbeLink(generation: generation, physical: native, card: card, radio: radio, credentials: credentials, timings: timings, timingScope: scope)
             links[generation] = link
             await link.observe()
             return link
-        } catch is CancellationError { throw CancellationError() }
-        catch let issue as ConnectionIssue { throw issue }
-        catch BluetoothFailure.denied { throw ConnectionIssue.permissionDenied }
-        catch BluetoothFailure.poweredOff { throw ConnectionIssue.bluetoothOff }
-        catch BluetoothFailure.staleGeneration { throw ConnectionIssue.staleReply }
-        catch { throw ConnectionIssue.connectionFailed }
+        } catch {
+            if let timings, let began { try? await timings.record(.init(scope: scope, phase: .connection, began: began, ended: await timings.now(), succeeded: false)) }
+            if error is CancellationError { throw CancellationError() }
+            if let issue = error as? ConnectionIssue { throw issue }
+            if let issue = error as? BluetoothFailure {
+                if issue == .denied { throw ConnectionIssue.permissionDenied }
+                if issue == .poweredOff { throw ConnectionIssue.bluetoothOff }
+                if issue == .staleGeneration { throw ConnectionIssue.staleReply }
+            }
+            throw ConnectionIssue.connectionFailed
+        }
     }
     public func link(for session: SessionContext) throws -> ProbeLink {
         guard let link = links[session.generation] else { throw ConnectionIssue.notReady }; return link
@@ -75,13 +110,18 @@ public actor ProbeLink: SessionLink {
     private let card: AdvertisedCard
     private let radio: any BluetoothRadio
     private let credentials: ProbeCredentials
+    private let timings: ProbeTimingRecorder?
+    private let timingScope: ProbeTimingScope
+    private var authBegan: Duration?
+    private var authFinished = false
     private var physical: (any BluetoothConnection)?
     private var observer: Task<Void, Never>?
     private var closed = false
     private var reading = false
     private let events = AsyncStream<ConnectionNotice>.makeStream(bufferingPolicy: .bufferingNewest(8))
-    init(generation: UUID, physical: any BluetoothConnection, card: AdvertisedCard, radio: any BluetoothRadio, credentials: ProbeCredentials) {
+    init(generation: UUID, physical: any BluetoothConnection, card: AdvertisedCard, radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder? = nil, timingScope: ProbeTimingScope = .batch) {
         self.generation = generation; self.physical = physical; self.card = card; self.radio = radio; self.credentials = credentials
+        self.timings = timings; self.timingScope = timingScope
     }
     public func observe() {
         guard let physical else { return }
@@ -101,7 +141,13 @@ public actor ProbeLink: SessionLink {
     }
     public func writeAuthentication(_ encryptedBlock: Data, request: UUID) async throws -> SendOutcome {
         guard !closed, !reading, let physical else { throw ConnectionIssue.notReady }
+        if !authFinished, authBegan == nil { authBegan = await timings?.now() }
         return try await physical.writeAuthentication(encryptedBlock)
+    }
+    func finishAuthenticationTiming(succeeded: Bool) async {
+        guard !authFinished else { return }; authFinished = true
+        if let timings, let authBegan { try? await timings.record(.init(scope: timingScope, phase: .authentication, began: authBegan, ended: await timings.now(), succeeded: succeeded)) }
+        authBegan = nil
     }
     public func readAuthentication() async throws -> GenerationPacket {
         try Task.checkCancellation()
@@ -119,6 +165,7 @@ public actor ProbeLink: SessionLink {
     public func close() async {
         guard !closed else { return }
         closed = true; observer?.cancel(); observer = nil
+        await finishAuthenticationTiming(succeeded: false)
         let owned = physical; physical = nil
         events.continuation.finish()
         await owned?.close()
@@ -134,14 +181,27 @@ public actor ProbeLink: SessionLink {
         do {
             try Task.checkCancellation()
             let radio = self.radio, id = card.id, epoch = UUID()
-            let next = try await probeDeadline(.seconds(30), discard: { await $0.close() }) { try await radio.connect(id: id, generation: epoch) }
+            let connectionBegan = await timings?.now()
+            let next: any BluetoothConnection
+            do {
+                next = try await probeDeadline(.seconds(30), discard: { await $0.close() }) { try await radio.connect(id: id, generation: epoch) }
+                if let timings, let connectionBegan { try? await timings.record(.init(scope: timingScope, phase: .connection, began: connectionBegan, ended: await timings.now(), succeeded: true)) }
+            } catch {
+                if let timings, let connectionBegan { try? await timings.record(.init(scope: timingScope, phase: .connection, began: connectionBegan, ended: await timings.now(), succeeded: false)) }
+                throw error
+            }
             guard next.generation == epoch else { await next.close(); throw ConnectionIssue.staleReply }
             guard !closed else { await next.close(); throw ConnectionIssue.cancelled }
             physical = next
             let keys = try await credentials.keys(), card = self.card
             let facade = PhysicalAuthenticationLink(connection: next)
-            _ = try await probeDeadline(.seconds(10)) {
-                try await SessionAuthenticator.authenticate(card: card, link: facade, keys: keys, expectedIdentity: session.identity)
+            let authenticationBegan = await timings?.now()
+            do {
+                _ = try await probeDeadline(.seconds(10)) { try await SessionAuthenticator.authenticate(card: card, link: facade, keys: keys, expectedIdentity: session.identity) }
+                if let timings, let authenticationBegan { try? await timings.record(.init(scope: timingScope, phase: .authentication, began: authenticationBegan, ended: await timings.now(), succeeded: true)) }
+            } catch {
+                if let timings, let authenticationBegan { try? await timings.record(.init(scope: timingScope, phase: .authentication, began: authenticationBegan, ended: await timings.now(), succeeded: false)) }
+                throw error
             }
             try Task.checkCancellation()
             guard !closed, physical?.generation == next.generation else { throw ConnectionIssue.staleReply }

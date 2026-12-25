@@ -33,10 +33,15 @@ public protocol BluetoothConnection: Sendable {
     // marker is known: collect the entire fixed window, never a silence timeout.
     func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data]
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart
+    // Called only after the command has actually been submitted by this
+    // transport, never for preflight/authentication/not-sent failures.
+    func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart
     func notices() async -> AsyncStream<BluetoothNotice>
     func close() async
 }
 public extension BluetoothConnection {
+    // Compatibility does NOT invent a marker for an old implementation.
+    func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart { try await download(request) }
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart { throw TransportFailure.forbiddenCommand }
 }
 public protocol BluetoothRadio: Sendable {

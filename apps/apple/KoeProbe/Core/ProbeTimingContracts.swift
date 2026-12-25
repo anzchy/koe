@@ -8,6 +8,26 @@ public protocol ProbeTimingContext: Sendable {
     func useTimingScope(_ scope: ProbeTimingScope) async
 }
 
+// Optional producer evidence. Nil is not a command timestamp. A provider must
+// sample the shared clock at the transport's actual submission confirmation.
+// Mapping is optional for arbitrary injected clocks. Without a mapping from the
+// transport's synchronous submit instant, command timing remains unmeasured.
+public protocol ProbeSubmissionTimeSource: DownloadClock {
+    func submissionTime(at moment: ContinuousClock.Instant) async -> Duration?
+}
+public struct ProbeMonotonicTimingClock: ProbeSubmissionTimeSource {
+    private let origin = ContinuousClock.now
+    public init() {}
+    public func elapsed() async -> Duration { origin.duration(to: .now) }
+    public func sleep(until deadline: Duration) async throws { try await ContinuousClock().sleep(until: origin.advanced(by: deadline)) }
+    public func submissionTime(at moment: ContinuousClock.Instant) async -> Duration? {
+        let value = origin.duration(to: moment); return value >= .zero ? value : nil
+    }
+}
+public protocol ProbeCommandTimingProviding: Sendable {
+    func commandSubmissionTime(for attempt: UUID) async -> Duration?
+}
+
 public enum ProbeTimingObservation: String, Equatable, Sendable { case measured, notOccurred, notMeasured }
 // Legacy begin() can include connection/authentication. Only an explicit
 // commandSubmission marker authorizes command-to-saved / first-byte metrics.
@@ -18,7 +38,7 @@ public enum ProbeTimingPhase: String, CaseIterable, Hashable, Sendable {
     case manualPause, itemEndToEnd
     // These ranges enclose child stages. Never add them to those child ranges.
     public var includesNestedStages: Bool {
-        switch self { case .listRead, .retentionReview, .reconnect, .requestToSaved, .batchEndToEnd, .itemEndToEnd: true; default: false }
+        switch self { case .queued, .listRead, .retentionReview, .reconnect, .requestToSaved, .batchEndToEnd, .itemEndToEnd: true; default: false }
     }
 }
 public enum ProbeTimingScope: Equatable, Hashable, Sendable { case batch, item(UUID), attempt(UUID) }
@@ -93,6 +113,10 @@ public actor ProbeTimingRecorder {
     private var associations: [UUID: UUID] = [:]
     public init(clock: any DownloadClock) { self.clock = clock }
     public func now() async -> Duration { await clock.elapsed() }
+    public func submissionTime(at moment: ContinuousClock.Instant) async -> Duration? {
+        guard let mapped = clock as? any ProbeSubmissionTimeSource else { return nil }
+        return await mapped.submissionTime(at: moment)
+    }
     // Feed native discovery/authorization/connection/authentication timestamps
     // explicitly using the same monotonic clock. Missing phases remain missing,
     // not fabricated as zero. A shared stage id can only be recorded once.
@@ -184,7 +208,9 @@ public struct ProbeTimingReport: Equatable, Sendable {
     public let stages: [ProbeTimingStageReport]
     public let transfers: [ProbeTimingTransferReport]
     public let issues: [ProbeTimingReportIssue]
-    // End-to-end is the existing batch wall boundary, including human pauses.
+    public let attemptItems: [UUID: UUID]
+    // End-to-end ends at the last planned retention completion, including earlier
+    // human pauses; a later UI acknowledgement cannot extend that boundary.
     // manualPause remains notMeasured until a collector actually records it.
     public let endToEndIncludesManualPauses = true
     // Inclusive list/reconnect/review/request/wall stages overlap their children.
@@ -194,6 +220,7 @@ public struct ProbeTimingReport: Equatable, Sendable {
 
     public init(intervals: [ProbeTimingInterval], transfers rawTransfers: [ProbeTransferTiming],
                 snapshot: ProbeBatchSnapshot? = nil, attemptItems: [UUID: UUID] = [:]) {
+        self.attemptItems = attemptItems
         var notes: [ProbeTimingReportIssue] = []
         var intervalIDs: [UUID: ProbeTimingInterval] = [:], intervalOrder: [UUID] = []
         var conflicted: Set<UUID> = []
@@ -293,7 +320,7 @@ public struct ProbeTimingReport: Equatable, Sendable {
             // Item end-to-end requires its own explicit interval. No inference
             // from a queue wait, a reconnect point, or another item's wall time.
             let ownStages = stages.filter { belongs($0.scope, to: id) }
-            let wall = ownStages.filter { $0.phase == .itemEndToEnd && $0.observation == .measured }
+            let wall = ownStages.filter { $0.phase == .itemEndToEnd && $0.observation == .measured && $0.succeeded == true }
             let savedBytes = snapshot?.progress.items.first(where: { $0.id == id && $0.state == .saved })?.received
             let itemWall = wall.count == 1 && savedBytes != nil ? ProbeTimingMath.rate(bytes: savedBytes!, began: wall[0].interval!.began, ended: wall[0].interval!.ended) : nil
             return makeScope(.item(id), ordinal: snapshot?.progress.items.firstIndex(where: { $0.id == id }).map { $0 + 1 },

@@ -33,6 +33,9 @@ private final class NativeConnection: BluetoothConnection, Sendable {
         guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
         return try await driver.download(generation, request: request)
     }
+    func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart {
+        try await driver.download(generation, request: request, onSubmitted: onSubmitted)
+    }
     func notices() async -> AsyncStream<BluetoothNotice> { stream }
     func close() async { await driver.close(generation) }
 }
@@ -378,7 +381,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
     }
-    func download(_ generation: UUID, request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart {
+    func download(_ generation: UUID, request: BluetoothDownloadRequest, onSubmitted: (@Sendable (ContinuousClock.Instant) async -> Void)? = nil) async throws -> BluetoothDownloadStart {
         try Task.checkCancellation()
         guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
         let encoded = try request.encoded(), cancellation = NativeCancellation()
@@ -396,7 +399,14 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                 let pair = AsyncThrowingStream<BluetoothDownloadEvent, Error>.makeStream()
                 state.pending.download = pair.continuation; state.usedWindow = true
                 state.peripheral.writeValue(encoded, for: char, type: .withoutResponse)
-                c.resume(returning: BluetoothDownloadStart(outcome: .sent, events: pair.stream))
+                let moment = ContinuousClock.now
+                let start = BluetoothDownloadStart(outcome: .sent, events: pair.stream)
+                if let onSubmitted {
+                    // Capture synchronously at submission, not when an async
+                    // observer eventually runs. The consumer maps this instant
+                    // into its shared clock origin without resampling "now".
+                    Task { await onSubmitted(moment); c.resume(returning: start) }
+                } else { c.resume(returning: start) }
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
     }

@@ -34,6 +34,14 @@ struct ProbeNativePhysicalAuthentication: SessionLink {
 }
 func probeOpenNative(radio: any BluetoothRadio, context: ProbeNativeDownloadContext,
                      timings: ProbeTimingRecorder?, scope: ProbeTimingScope) async throws -> ProbeNativeDownloadLease {
+    if let timings {
+        let point = await timings.now()
+        // Acquiring a known selected peripheral does not scan or wait for a new
+        // OS authorization dialog. These facts are not zero-duration samples.
+        for phase in [ProbeTimingPhase.discovery, .authorizationWait] {
+            try await timings.record(.init(scope: scope, phase: phase, began: point, ended: point, observation: .notOccurred))
+        }
+    }
     switch await radio.availability() {
     case .available: break
     case .poweredOff: throw ConnectionIssue.bluetoothOff

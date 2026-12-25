@@ -27,6 +27,9 @@ func probeBatchList(_ entries: [RecordingEntry], session: SessionContext = probe
     return ListSnapshot(session: session, independentCount: entries.count, entries: entries, coveredRanges: ranges, completeness: complete ? .complete : .partial)
 }
 actor ProbeBatchClock: DownloadClock {
+    var submissionMoments: [ContinuousClock.Instant: Duration] = [:]
+    func markSubmission(_ moment: ContinuousClock.Instant) { submissionMoments[moment] = value }
+    func submissionTime(at moment: ContinuousClock.Instant) -> Duration? { submissionMoments[moment] }
     var value: Duration = .zero
     func elapsed() -> Duration { value }
     var waiting: [UUID: (Duration, CheckedContinuation<Void, any Error>)] = [:]

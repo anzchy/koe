@@ -8,6 +8,16 @@ public actor ProbeRuntime {
     public let listing: RecordingListing
     private let credentials: ProbeCredentials
     private let radio: any BluetoothRadio
+    private let timingClock: any DownloadClock
+    private let preparationTimings: ProbeTimingRecorder
+    private let preparationAdapter: ProbeConnectionAdapter
+    private var discovering = false
+    private var discoveryOperation: UUID?
+    private var connectOperations: [UUID: [UUID]] = [:]
+    private var connectionTimingOperation: UUID?
+    private var mostRecentTimingCard: UUID?
+    private var preparationSelection: (generation: UUID, operations: Set<UUID>)?
+    private var batchPreparationOperations: Set<UUID> = []
     private var knownCards: [UUID: AdvertisedCard] = [:]
     private var selectedNativeCard: AdvertisedCard?
     private var nativeContext: ProbeNativeDownloadContext?
@@ -26,10 +36,11 @@ public actor ProbeRuntime {
     private var connectIntent: UUID?
     private var cleanupCount = 0
     private var pendingTerminalCheck = false
-    public init(radio: any BluetoothRadio, credentials: ProbeCredentials = ProbeCredentials()) throws {
-        let adapter = ProbeConnectionAdapter(radio: radio, credentials: credentials)
+    public init(radio: any BluetoothRadio, credentials: ProbeCredentials = ProbeCredentials(), clock: any DownloadClock = ProbeMonotonicTimingClock()) throws {
+        let preparation = ProbeTimingRecorder(clock: clock)
+        let adapter = ProbeConnectionAdapter(radio: radio, credentials: credentials, timings: preparation)
         let sessions = try SessionCoordinator(adapter: adapter)
-        self.credentials = credentials; self.sessions = sessions; self.radio = radio
+        self.credentials = credentials; self.sessions = sessions; self.radio = radio; self.timingClock = clock; self.preparationTimings = preparation; self.preparationAdapter = adapter
         // A page includes a fresh 30s connection guard, 10s authentication guard
         // and a 3s full response window. This is a fault guard, NOT a longer scan.
         listing = RecordingListing(sessions: sessions, adapter: ProbeListingAdapter(sessions: sessions, connections: adapter),
@@ -62,15 +73,23 @@ public actor ProbeRuntime {
         }
     }
     public func discover() async throws -> [AdvertisedCard] {
-        guard nativeContext == nil else { throw ConnectionIssue.busy }
+        guard nativeContext == nil, !nativeBatchWorking, !connecting, !discovering, cleanupCount == 0 else { throw ConnectionIssue.busy }
+        discovering = true; defer { discovering = false }
+        if (try? await sessions.currentSession()) != nil { throw ConnectionIssue.busy }
+        let operation = UUID(); discoveryOperation = operation
+        connectOperations.removeAll(); mostRecentTimingCard = nil; preparationSelection = nil; batchPreparationOperations.removeAll()
+        knownCards.removeAll(); nativeTimings = nil; nativeLastBatchSnapshot = nil; nativeBatch = nil
+        await preparationAdapter.usePreparationScope(operation)
         await observeSession()
         let cards = try await sessions.discover()
         knownCards = Dictionary(uniqueKeysWithValues: cards.map { ($0.id, $0) })
         return cards
     }
     public func connect(_ id: UUID, device: String, transport: String) async throws {
-        guard !connecting, cleanupCount == 0, nativeContext == nil else { throw ConnectionIssue.busy }
-        let intent = UUID(); connectIntent = intent; connecting = true
+        guard !connecting, !discovering, cleanupCount == 0, nativeContext == nil else { throw ConnectionIssue.busy }
+        let intent = UUID(); connectIntent = intent; connecting = true; connectionTimingOperation = intent
+        if knownCards[id] != nil { mostRecentTimingCard = id; connectOperations[id, default: []].append(intent) }
+        await preparationAdapter.usePreparationScope(intent)
         defer {
             if connectIntent == intent { connectIntent = nil }
             connecting = false
@@ -85,14 +104,33 @@ public actor ProbeRuntime {
             try await credentials.install(device: device, transport: transport)
             try Task.checkCancellation()
             guard connectIntent == intent else { throw ConnectionIssue.cancelled }
-            _ = try await sessions.connect(to: id, keys: credentials.keys())
+            let connected = try await sessions.connect(to: id, keys: credentials.keys())
+            await preparationAdapter.finishAuthentication(generation: connected.generation, succeeded: true)
+            try Task.checkCancellation()
+            guard connectIntent == intent else { throw ConnectionIssue.cancelled }
+            try await sessions.verify(connected)
             selectedNativeCard = knownCards[id]
-        } catch { selectedNativeCard = nil; await credentials.clear(); throw error }
+            var operations = Set(connectOperations[id] ?? [])
+            if let discoveryOperation { operations.insert(discoveryOperation) }
+            preparationSelection = (connected.generation, operations)
+        } catch { selectedNativeCard = nil; preparationSelection = nil; await credentials.clear(); throw error }
     }
-    public func refresh() async throws -> ListingReadResult { try await listing.refresh() }
+    public func refresh() async throws -> ListingReadResult {
+        let scope = connectionTimingOperation.map(ProbeTimingScope.attempt) ?? .batch
+        let began = await preparationTimings.now()
+        do {
+            let value = try await listing.refresh()
+            try? await preparationTimings.record(.init(scope: scope, phase: .listRead, began: began, ended: await preparationTimings.now(), succeeded: value.isDownloadReady))
+            return value
+        } catch {
+            try? await preparationTimings.record(.init(scope: scope, phase: .listRead, began: began, ended: await preparationTimings.now(), succeeded: false))
+            throw error
+        }
+    }
     public func disconnect() async {
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
         nativeContext = nil; nativeOperation = nil; selectedNativeCard = nil
+        preparationSelection = nil
         let opening = nativeOpening; nativeOpening = nil; opening?.cancel()
         let physical = nativePhysical; nativePhysical = nil; await physical?.close()
         if let late = try? await opening?.value { await late.connection.close() }
@@ -111,7 +149,7 @@ public actor ProbeRuntime {
         nativeLogicalDrained = false // first audited acquisition performs the barrier inside batch timing
         try Task.checkCancellation()
         guard nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
-        return ProbeNativeDownloadSource(authorization: authorization, connector: ProbeNativeDownloadRuntimeConnector(runtime: self))
+        return ProbeNativeDownloadSource(authorization: authorization, connector: ProbeNativeDownloadRuntimeConnector(runtime: self), timings: nativeTimings)
     }
     func validateNativeAudit(_ authorization: ProbeNativeDownloadAuthorization) throws {
         guard let context = nativeContext, context.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
@@ -198,11 +236,12 @@ public actor ProbeRuntime {
         nativeBatchWorking = true; defer { nativeBatchWorking = false }
         nativeLastBatchSnapshot = nil
         do {
-            let clock = MonotonicDownloadClock()
+            let clock = timingClock
             // All phase timestamps must share one origin.
             let recorder = ProbeTimingRecorder(clock: clock)
             nativeTimings = recorder
             let source = try await makeNativeDownloadSource(authorization)
+            batchPreparationOperations = preparationSelection?.generation == authorization.snapshot.session.generation ? preparationSelection!.operations : []
             let batch = ProbeBatchCoordinator(source: source, auditor: self, directory: try DownloadDirectory(root: authorization.outputDirectory), clock: clock, timings: recorder)
             nativeBatch = batch
             let requests = authorization.targets.map { DownloadRequest(session: authorization.snapshot.session, entry: $0, candidate: .none) }
@@ -254,13 +293,33 @@ public actor ProbeRuntime {
     }
 
     public func useTimingScope(_ scope: ProbeTimingScope) { nativeTimingScope = scope }
-    public func nativeTimingIntervals() async -> [ProbeTimingInterval] { await nativeTimings?.records() ?? [] }
+    private func currentPreparationOperations() -> Set<UUID> {
+        if let preparationSelection { return preparationSelection.operations }
+        var operations = Set(mostRecentTimingCard.flatMap { connectOperations[$0] } ?? [])
+        if let discoveryOperation { operations.insert(discoveryOperation) }
+        return operations
+    }
+    private func preparationIntervals(_ operations: Set<UUID>) async -> [ProbeTimingInterval] {
+        await preparationTimings.records().compactMap { value in
+            guard case .attempt(let operation) = value.scope, operations.contains(operation) else { return nil }
+            return ProbeTimingInterval(id: value.id, scope: .batch, phase: value.phase, began: value.began, ended: value.ended,
+                succeeded: value.succeeded, observation: value.observation, requestBoundary: value.requestBoundary)
+        }
+    }
+    public func nativeTimingIntervals() async -> [ProbeTimingInterval] {
+        let recorder = nativeTimings
+        let operations = recorder != nil ? batchPreparationOperations : currentPreparationOperations()
+        let native = await recorder?.records() ?? [], preparation = await preparationIntervals(operations)
+        return (native + preparation).sorted { $0.began == $1.began ? $0.ended < $1.ended : $0.began < $1.began }
+    }
     public func nativeTransferTimings() async -> [ProbeTransferTiming] { await nativeTimings?.transferRecords() ?? [] }
     // Capture the recorder/batch pair before awaiting: a later batch must not
     // mix its raw stages with a previous batch's wall snapshot.
     public func nativeTimingReport() async -> ProbeTimingReport {
         let recorder = nativeTimings, active = nativeBatch, last = nativeLastBatchSnapshot
-        let intervals = await recorder?.records() ?? [], transfers = await recorder?.transferRecords() ?? []
+        let operations = recorder != nil ? batchPreparationOperations : currentPreparationOperations()
+        let native = await recorder?.records() ?? [], preparation = await preparationIntervals(operations)
+        let intervals = native + preparation, transfers = await recorder?.transferRecords() ?? []
         let associations = await recorder?.attempts() ?? [:]
         let value = await active?.snapshot() ?? last
         return ProbeTimingReport(intervals: intervals, transfers: transfers, snapshot: value, attemptItems: associations)
