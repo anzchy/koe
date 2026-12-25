@@ -91,7 +91,8 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
         listener=[sys.executable,"-B",str(script),"start","--repo",payload.get("repo_path",payload["cwd"]),
                   "--event",payload["event_id"],"--task",payload["task_id"],"--thread",payload["thread"],
                   "--session",plan["session"],"--pane",payload["pane"],"--terminal",payload["terminal"],
-                  "--cwd",payload["cwd"],"--branch",payload["branch"],"--marker",payload["marker"]]
+                  "--cwd",payload["cwd"],"--branch",payload["branch"],"--marker",payload["marker"],
+                  "--run-store",str(store.root)]
         try:
             armed=run(listener)
             registration=json.loads(armed.stdout) if armed.returncode==0 else {}

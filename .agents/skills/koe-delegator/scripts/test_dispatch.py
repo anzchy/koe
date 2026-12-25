@@ -47,6 +47,20 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(out["state"],"started")
             self.assertEqual(out,again);self.assertEqual(order[:2],["listener","prompt"])
             self.assertEqual(order.count("prompt"),1)
+    def test_listener_is_bound_to_dispatch_run_store(self):
+        with tempfile.TemporaryDirectory() as t:
+            p,s=self.setup_task(t);calls=[];order=[]
+            delegate=self.runner(order)
+            def run(argv,**kw):
+                calls.append(argv)
+                return delegate(argv,**kw)
+            with patch("dispatch.collect",return_value=SNAP):
+                result=execute_dispatch(p,s,"owner",run=run)
+            self.assertEqual(result["state"],"started")
+            listener=next(a for a in calls if "listen.py" in " ".join(a))
+            self.assertIn("--run-store",listener)
+            self.assertEqual(listener[listener.index("--run-store")+1],str(s.root))
+
     def test_missing_tool_prompt_zero(self):
         with tempfile.TemporaryDirectory() as t:
             p,s=self.setup_task(t);snap=copy.deepcopy(SNAP);snap["tools"]={};order=[]
