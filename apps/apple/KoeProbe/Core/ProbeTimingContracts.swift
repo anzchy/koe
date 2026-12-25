@@ -179,6 +179,9 @@ public struct ProbeTimingStageReport: Equatable, Sendable {
 public struct ProbeTimingScopeReport: Equatable, Sendable {
     public let scope: ProbeTimingScope
     public let ordinal: Int?
+    // Receiving/request-to-saved are saved-attempt summaries, not live or
+    // failed-attempt throughput. Raw attempt rates remain in report.transfers.
+    // End-to-end keeps its independent existing wall-clock definition.
     public let rates: ProbeTimingRates
     public let connectionCount: Int?
     public let failedConnectionCount: Int?
@@ -242,7 +245,16 @@ public struct ProbeTimingReport: Equatable, Sendable {
                 observation: state, interval: state == .measured ? range : nil, succeeded: value.succeeded)
         }
         var transferIDs: [UUID: ProbeTransferTiming] = [:], transferOrder: [UUID] = [], badTransfers: Set<UUID> = []
+        // Both scope summaries describe successfully saved transfer attempts.
+        // savedAt is the core validated-save confirmation, not final item state:
+        // a failed attempt and a later saved retry share an item but not a save.
+        // Establish eligibility BEFORE sanitizing conflicts/invalid intervals so
+        // an otherwise eligible bad record cannot disappear from the denominator.
+        var savedTransferIDs: Set<UUID> = []
+        var transferOwners: [UUID: Set<UUID>] = [:]
         for value in rawTransfers {
+            if value.savedAt != nil { savedTransferIDs.insert(value.id) }
+            transferOwners[value.id, default: []].insert(value.itemID)
             if let old = transferIDs[value.id] {
                 if old != value { badTransfers.insert(value.id) }
             } else { transferIDs[value.id] = value; transferOrder.append(value.id) }
@@ -275,10 +287,21 @@ public struct ProbeTimingReport: Equatable, Sendable {
         func belongs(_ scope: ProbeTimingScope, to item: UUID) -> Bool {
             switch scope { case .item(let id): id == item; case .attempt(let id): attemptItems[id] == item; case .batch: false }
         }
-        func aggregate(_ values: [ProbeTimingTransferReport], request: Bool) -> Double? {
-            guard !values.isEmpty else { return nil }
+        let expectedSavedItems = Set(snapshot?.progress.items.filter { $0.state == .saved }.map(\.id) ?? [])
+        func aggregate(_ values: [ProbeTimingTransferReport], request: Bool, expectedItems: Set<UUID>) -> Double? {
+            let eligible = values.filter { savedTransferIDs.contains($0.id) }
+            guard !eligible.isEmpty else { return nil }
+            let evidencedItems = Set(eligible.flatMap { Array(transferOwners[$0.id] ?? []) })
+            // A snapshot-confirmed saved item with no saved-attempt evidence is
+            // missing data, not a failed attempt that may be silently excluded.
+            guard expectedItems.isSubset(of: evidencedItems) else { return nil }
+            // Numerator: validated effective bytes of saved attempts only, once
+            // per attempt id (not disk-content deduplication). Failed receiving
+            // bytes/times remain in report.transfers/stages/counts, not here.
+            // Denominators: sum valid receiving intervals, or sum command-submit
+            // to saved-confirmation intervals. Never average per-attempt rates.
             var bytes: UInt64 = 0, seconds = 0.0
-            for value in values {
+            for value in eligible {
                 guard let effective = value.effectiveBytes else { return nil }
                 let begin = request ? value.commandRequestedAt : value.firstEffectiveByteAt
                 let end = request ? value.savedConfirmationAt : value.lastEffectiveByteAt
@@ -303,14 +326,24 @@ public struct ProbeTimingReport: Equatable, Sendable {
             let measured = connections.filter { $0.observation == .measured }
             let count = uncertain ? nil : measured.count
             let failures = !uncertain && measured.allSatisfy({ $0.succeeded != nil }) ? measured.filter { $0.succeeded == false }.count : nil
+            let expected: Set<UUID>
+            switch scope {
+            case .batch: expected = expectedSavedItems
+            case .item(let id): expected = expectedSavedItems.contains(id) ? [id] : []
+            case .attempt: expected = []
+            }
             return ProbeTimingScopeReport(scope: scope, ordinal: ordinal,
-                rates: ProbeTimingRates(receivingBytesPerSecond: aggregate(transfers, request: false), requestToSavedBytesPerSecond: aggregate(transfers, request: true), endToEndBytesPerSecond: wallRate),
+                rates: ProbeTimingRates(receivingBytesPerSecond: aggregate(transfers, request: false, expectedItems: expected), requestToSavedBytesPerSecond: aggregate(transfers, request: true, expectedItems: expected), endToEndBytesPerSecond: wallRate),
                 connectionCount: count, failedConnectionCount: failures, phases: phases)
         }
         self.batchState = snapshot?.state
         self.batch = makeScope(.batch, ordinal: nil, stages: stages, transfers: cleanTransfers, wallRate: snapshot?.endToEndBytesPerSecond)
         var itemIDs = snapshot?.progress.items.map(\.id) ?? []
         for value in cleanTransfers where !itemIDs.contains(value.itemID) { itemIDs.append(value.itemID) }
+        // Conflicting ids may claim multiple item owners. Keep every affected
+        // saved claimant visible and fail its summary closed, rather than using
+        // whichever duplicate happened to appear first.
+        for value in rawTransfers where savedTransferIDs.contains(value.id) && !itemIDs.contains(value.itemID) { itemIDs.append(value.itemID) }
         for value in stages {
             let item: UUID?
             switch value.scope { case .item(let id): item = id; case .attempt(let id): item = attemptItems[id]; case .batch: item = nil }
@@ -324,7 +357,9 @@ public struct ProbeTimingReport: Equatable, Sendable {
             let savedBytes = snapshot?.progress.items.first(where: { $0.id == id && $0.state == .saved })?.received
             let itemWall = wall.count == 1 && savedBytes != nil ? ProbeTimingMath.rate(bytes: savedBytes!, began: wall[0].interval!.began, ended: wall[0].interval!.ended) : nil
             return makeScope(.item(id), ordinal: snapshot?.progress.items.firstIndex(where: { $0.id == id }).map { $0 + 1 },
-                stages: ownStages, transfers: cleanTransfers.filter { $0.itemID == id }, wallRate: itemWall)
+                stages: ownStages, transfers: cleanTransfers.filter {
+                    $0.itemID == id || (savedTransferIDs.contains($0.id) && transferOwners[$0.id]?.contains(id) == true)
+                }, wallRate: itemWall)
         }
         self.stages = stages; self.transfers = cleanTransfers; self.issues = notes.reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
     }
