@@ -66,6 +66,7 @@ import KoeDownload
                         Text("条目 \(report.ordinal)：\(ProbeNativeDownloadModel.reportText(report))")
                             .foregroundStyle(report.requiresCardInspection ? .orange : .primary)
                     }
+                    ProbeTimingReportView(presentation: model.download.timingPresentation)
                     HStack {
                         Button("手动重试失败下载") { model.download.control(.retry) }
                         Button("跳过失败项继续") { model.download.control(.skip) }
@@ -84,5 +85,34 @@ import KoeDownload
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
         if panel.runModal() == .OK { model.download.outputDirectory = panel.url }
+    }
+}
+
+// Only strings from the timing whitelist reach this validation-window report.
+private struct ProbeTimingReportView: View {
+    let presentation: ProbeTimingPresentation
+    var body: some View {
+        GroupBox("授权批次计时报告") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(presentation.state)
+                ForEach(Array(presentation.sections.enumerated()), id: \.offset) { _, section in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(section.title).font(.headline)
+                        ForEach(Array(section.rateLines.enumerated()), id: \.offset) { _, line in Text(line).monospacedDigit() }
+                        Text(section.countLine).monospacedDigit()
+                        DisclosureGroup("阶段观测") {
+                            ForEach(Array(section.phaseLines.enumerated()), id: \.offset) { _, line in Text(line) }
+                        }
+                    }
+                }
+                DisclosureGroup("逐段时长与结果（嵌套不可相加）") {
+                    if presentation.stageLines.isEmpty { Text("未测（notMeasured）：尚无阶段区间。") }
+                    ForEach(Array(presentation.stageLines.enumerated()), id: \.offset) { _, line in Text(line).monospacedDigit() }
+                }
+                ForEach(Array(presentation.notes.enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.accessibilityIdentifier("probeTimingReport")
     }
 }

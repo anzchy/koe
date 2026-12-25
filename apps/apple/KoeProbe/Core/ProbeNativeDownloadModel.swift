@@ -17,16 +17,19 @@ import KoeDownload
     public private(set) var itemStates: [UUID: DownloadItemState] = [:]
     public private(set) var reports: [ProbeBatchItemReport] = []
     public private(set) var currentItemID: UUID?
+    public private(set) var timingPresentation = ProbeTimingPresentation(report: .notMeasured)
     private let runtime: (any ProbeNativeDownloadRunning)?
     private var token = UUID()
     private var lastProgressAt: ContinuousClock.Instant?
     @ObservationIgnored private var pendingProgress: DownloadBatchSnapshot?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var flush: Task<Void, Never>?
+    private var timingRevision: UInt64 = 0
+    @ObservationIgnored private var timingTask: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
     @ObservationIgnored var onStartupFailure: (@MainActor () -> Void)?
     public init(runtime: (any ProbeNativeDownloadRunning)?) { self.runtime = runtime }
-    deinit { task?.cancel(); flush?.cancel(); cancellation?.cancel() }
+    deinit { task?.cancel(); flush?.cancel(); timingTask?.cancel(); cancellation?.cancel() }
     public var canControl: Bool {
         guard active, !busy, case .paused = batchState else { return false }
         return true
@@ -35,12 +38,15 @@ import KoeDownload
     public var canStart: Bool { supported && !active && !busy && available != nil && !selected.isEmpty && outputDirectory != nil && targetsConfirmed && outputConfirmed }
     public func present(_ snapshot: ListSnapshot) {
         guard !active else { return }
-        token = UUID(); flush?.cancel(); flush = nil
+        token = UUID(); flush?.cancel(); flush = nil; resetTiming()
         available = snapshot.completeness == .complete ? snapshot : nil
         selected = []; targetsConfirmed = false; outputConfirmed = false
     }
     public func invalidateView() {
         guard !active else { return }
+        // Revoking a read-only selection must not erase the last authorized
+        // batch's final timing (notably App's parent cancellation path).
+        // present/start establish the next display generation and reset it.
         available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
     }
     public func start() {
@@ -50,7 +56,7 @@ import KoeDownload
             guard rows.count == selected.count else { throw ProbeNativeDownloadFailure.invalidTarget }
             let grant = try ProbeNativeDownloadAuthorization(snapshot: available, targets: rows, outputDirectory: outputDirectory,
                 confirmedTargets: targetsConfirmed, confirmedOutput: outputConfirmed)
-            token = UUID(); let operation = token
+            token = UUID(); let operation = token; resetTiming()
             active = true; busy = true; batchState = .running; reports = []; progress = nil; itemStates = [:]
             status = "已显式授权所选目标和输出目录；串行下载，逐条核对并重连。"
             task = Task { [weak self] in
@@ -72,6 +78,7 @@ import KoeDownload
     public func control(_ action: ProbeNativeDownloadAction) {
         guard canControl, let runtime else { return }
         busy = true; let operation = token
+        timingRevision &+= 1; timingTask?.cancel()
         task = Task { [weak self] in
             do {
                 let result = try await runtime.controlNativeBatch(action) { [weak self] event in await self?.consume(event, operation: operation) }
@@ -89,16 +96,32 @@ import KoeDownload
             targetsConfirmed = false; outputConfirmed = false; available = nil; selected = []
             status = "已取消并等待连接安全关闭；已完整保存的副本保留。"
             cancellation = nil
+            requestTiming(operation: token)
         }
         cancellation = cleanup
         await cleanup.value
     }
     func waitUntilSettled() async { await task?.value }
+    func waitForTiming() async { await timingTask?.value }
+    private func resetTiming() {
+        timingRevision &+= 1; timingTask?.cancel(); timingTask = nil
+        timingPresentation = ProbeTimingPresentation(report: .notMeasured)
+    }
+    private func requestTiming(operation: UUID) {
+        guard operation == token, let runtime else { return }
+        timingRevision &+= 1; let revision = timingRevision
+        timingTask?.cancel()
+        timingTask = Task { [weak self] in
+            let report = await runtime.nativeTimingReport()
+            guard !Task.isCancelled, let self, operation == token, revision == timingRevision else { return }
+            timingPresentation = ProbeTimingPresentation(report: report)
+        }
+    }
     private func consume(_ event: ProbeBatchEvent, operation: UUID) {
         guard operation == token else { return }
         switch event {
         case .state(let state): batchState = state; status = Self.batchText(state)
-        case .itemState(let id, let state): itemStates[id] = state
+        case .itemState(let id, let state): itemStates[id] = state; return
         case .auditing(let id, let point):
             currentItemID = id
             switch point {
@@ -113,6 +136,7 @@ import KoeDownload
             for item in snapshot.progress.items { itemStates[item.id] = item.state }
             updateProgress(snapshot.progress, operation: operation)
         }
+        requestTiming(operation: operation)
     }
     private func updateProgress(_ value: DownloadBatchSnapshot, operation: UUID) {
         pendingProgress = value
@@ -140,6 +164,7 @@ import KoeDownload
         default: break
         }
         status = Self.batchText(snapshot.state)
+        requestTiming(operation: operation)
     }
     private func failed(_ error: any Error, operation: UUID, duringStart: Bool = false) {
         guard operation == token else { return }
@@ -154,10 +179,12 @@ import KoeDownload
             progress = nil; itemStates = [:]; currentItemID = nil
             onStartupFailure?()
             status = "启动未成功，旧授权已撤销。请重新只读连卡并读取清单后再授权；没有自动重发。已保存副本保留。"
+            requestTiming(operation: token)
             return
         }
         if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
         else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
+        requestTiming(operation: operation)
     }
     public static func stateText(_ state: DownloadItemState) -> String {
         switch state {
