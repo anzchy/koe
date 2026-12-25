@@ -27,13 +27,27 @@ public struct ProbeTimingPresentation: Equatable, Sendable {
             ], countLine: "建连次数：\(Self.count(value.connectionCount))；建连失败次数：\(Self.count(value.failedConnectionCount))",
             phaseLines: ProbeTimingPhase.allCases.map { "\(Self.phase($0))：\(Self.observation(value.observation(for: $0)))" })
         }
+        let walls = report.stages.filter { $0.scope == .batch && $0.phase == .batchEndToEnd && $0.observation == .measured }.compactMap(\.interval)
+        let wall = walls.count == 1 ? walls.first : nil
+        func period(_ stage: ProbeTimingStageReport) -> String {
+            guard let wall, let interval = stage.interval else { return "时段归属未测" }
+            if stage.scope == .batch && stage.phase == .batchEndToEnd { return "批内墙钟" }
+            if interval.ended <= wall.began && interval.began < wall.began { return "批前准备" }
+            if interval.began >= wall.began && interval.ended <= wall.ended { return "批内" }
+            return "跨墙钟边界，独立展示"
+        }
         stageLines = report.stages.map { stage in
             let owner: String
             switch stage.scope {
             case .batch: owner = "整批／共享"
             case .item:
                 owner = report.items.first(where: { $0.scope == stage.scope }).map(title) ?? "条目（序号未提供）"
-            case .attempt: owner = "传输尝试（条目归属未提供）"
+            case .attempt(let attempt):
+                if let item = report.attemptItems[attempt],
+                   let value = report.items.first(where: { $0.scope == .item(item) }),
+                   let ordinal = value.ordinal, ordinal > 0 {
+                    owner = "条目 \(ordinal) · 传输尝试"
+                } else { owner = "传输尝试（条目归属未提供）" }
             }
             let duration = stage.observation == .measured ? " · \(Self.duration(stage.interval?.duration))" : ""
             let nested = stage.includesNestedStages ? " · 含嵌套阶段，不能相加" : ""
@@ -41,18 +55,25 @@ public struct ProbeTimingPresentation: Equatable, Sendable {
             if stage.observation == .measured {
                 result = stage.succeeded.map { $0 ? " · 成功" : " · 失败" } ?? " · 结果未测"
             } else { result = "" }
-            return "\(owner) · \(Self.phase(stage.phase))：\(Self.observation(stage.observation))\(duration)\(result)\(nested)"
+            return "\(owner) · \(period(stage)) · \(Self.phase(stage.phase))：\(Self.observation(stage.observation))\(duration)\(result)\(nested)"
         }
         var guidance = [
             "单调时钟；去重有效字节；速度单位 B/s（字节/秒），时长单位 s（秒）。",
             "接收期间：首次至末次有效字节记账；不是蓝牙空口时间。",
             "请求至落盘：已验证命令提交至隔离屏障后的已保存确认，包含校验与落盘确认。",
-            "端到端：共享报告给出的条目或整批起止；整批包含正常重连和人工暂停，未剔除开销。",
+            "端到端：共享报告给出的条目或整批起止；批内包含正常重连和人工暂停，结束于最后计划留存复查完成。前置准备不加入批内速度分母。",
             "阶段存在嵌套，不能相加作为总耗时；共享阶段仅展示一次。",
             "失败次数仅指建连失败；其他下载或留存失败查看逐条结果。缺测不代表未发生。"
         ]
-        if report.stages.contains(where: { if case .attempt = $0.scope { return true }; return false }) {
-            guidance.append("尝试阶段未提供条目归属映射，单列展示；每条阶段观测与速度按共享报告显示。")
+        if let wall {
+            guidance.append("批内墙钟区间：\(Self.duration(wall.began)) → \(Self.duration(wall.ended))（单调时间轴）；准备阶段独立展示，不相加。")
+        } else { guidance.append("批内墙钟边界未测；阶段时段归属未测，不推算批次分母。") }
+        if report.stages.contains(where: { stage in
+            guard case .attempt(let attempt) = stage.scope else { return false }
+            guard let item = report.attemptItems[attempt], let ordinal = report.items.first(where: { $0.scope == .item(item) })?.ordinal else { return true }
+            return ordinal <= 0
+        }) {
+            guidance.append("部分尝试阶段缺少映射或序号，条目归属未测；不按数组位置、传输标识或当前项推断。")
         }
         if !report.issues.isEmpty { guidance.append("计时报告存在冲突或非法区间；受影响数值未测或不可计算。") }
         notes = guidance

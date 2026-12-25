@@ -3,6 +3,19 @@ import Observation
 import KoeSession
 import KoeDownload
 
+// Local UI scheduling seam, independent of the producer's measurement clock.
+// It never supplies timestamps or rates to ProbeTimingReport.
+struct ProbeDownloadDisplayClock: Sendable {
+    let now: @MainActor @Sendable () -> Duration
+    let sleepUntil: @Sendable (Duration) async throws -> Void
+    static func continuous() -> Self {
+        let origin = ContinuousClock.now
+        return Self(now: { origin.duration(to: .now) }, sleepUntil: { deadline in
+            try await ContinuousClock().sleep(until: origin.advanced(by: deadline))
+        })
+    }
+}
+
 @MainActor @Observable public final class ProbeNativeDownloadModel {
     public private(set) var available: ListSnapshot?
     public var selected: Set<Int> = [] { didSet { targetsConfirmed = false } }
@@ -19,17 +32,25 @@ import KoeDownload
     public private(set) var currentItemID: UUID?
     public private(set) var timingPresentation = ProbeTimingPresentation(report: .notMeasured)
     private let runtime: (any ProbeNativeDownloadRunning)?
+    private let displayClock: ProbeDownloadDisplayClock
     private var token = UUID()
-    private var lastProgressAt: ContinuousClock.Instant?
+    private var lastNumbersAt: Duration?
     @ObservationIgnored private var pendingProgress: DownloadBatchSnapshot?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var flush: Task<Void, Never>?
+    private var lastTimingAt: Duration?
+    @ObservationIgnored private var timingFlush: Task<Void, Never>?
     private var timingRevision: UInt64 = 0
     @ObservationIgnored private var timingTask: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
     @ObservationIgnored var onStartupFailure: (@MainActor () -> Void)?
-    public init(runtime: (any ProbeNativeDownloadRunning)?) { self.runtime = runtime }
-    deinit { task?.cancel(); flush?.cancel(); timingTask?.cancel(); cancellation?.cancel() }
+    public convenience init(runtime: (any ProbeNativeDownloadRunning)?) {
+        self.init(runtime: runtime, displayClock: .continuous())
+    }
+    init(runtime: (any ProbeNativeDownloadRunning)?, displayClock: ProbeDownloadDisplayClock) {
+        self.runtime = runtime; self.displayClock = displayClock
+    }
+    deinit { task?.cancel(); flush?.cancel(); timingTask?.cancel(); timingFlush?.cancel(); cancellation?.cancel() }
     public var canControl: Bool {
         guard active, !busy, case .paused = batchState else { return false }
         return true
@@ -78,7 +99,7 @@ import KoeDownload
     public func control(_ action: ProbeNativeDownloadAction) {
         guard canControl, let runtime else { return }
         busy = true; let operation = token
-        timingRevision &+= 1; timingTask?.cancel()
+        timingRevision &+= 1; timingTask?.cancel(); timingFlush?.cancel(); timingFlush = nil
         task = Task { [weak self] in
             do {
                 let result = try await runtime.controlNativeBatch(action) { [weak self] event in await self?.consume(event, operation: operation) }
@@ -96,7 +117,7 @@ import KoeDownload
             targetsConfirmed = false; outputConfirmed = false; available = nil; selected = []
             status = "已取消并等待连接安全关闭；已完整保存的副本保留。"
             cancellation = nil
-            requestTiming(operation: token)
+            finishNumbers(operation: token)
         }
         cancellation = cleanup
         await cleanup.value
@@ -105,22 +126,41 @@ import KoeDownload
     func waitForTiming() async { await timingTask?.value }
     private func resetTiming() {
         timingRevision &+= 1; timingTask?.cancel(); timingTask = nil
+        timingFlush?.cancel(); timingFlush = nil; lastTimingAt = nil
+        flush?.cancel(); flush = nil; pendingProgress = nil; lastNumbersAt = nil
         timingPresentation = ProbeTimingPresentation(report: .notMeasured)
     }
-    private func requestTiming(operation: UUID) {
+    private func requestTiming(operation: UUID, immediate: Bool = true) {
         guard operation == token, let runtime else { return }
         timingRevision &+= 1; let revision = timingRevision
-        timingTask?.cancel()
+        timingTask?.cancel(); timingFlush?.cancel(); timingFlush = nil
         timingTask = Task { [weak self] in
             let report = await runtime.nativeTimingReport()
             guard !Task.isCancelled, let self, operation == token, revision == timingRevision else { return }
-            timingPresentation = ProbeTimingPresentation(report: report)
+            let value = ProbeTimingPresentation(report: report)
+            let now = displayClock.now()
+            if !immediate, let previous = lastTimingAt, now - previous < .milliseconds(200) {
+                // Query scheduling is gated with progress. Also gate publication:
+                // a delayed getter must not make two numeric renders adjacent.
+                timingFlush = Task { [weak self, displayClock] in
+                    do { try await displayClock.sleepUntil(previous + .milliseconds(200)) } catch { return }
+                    guard !Task.isCancelled, let self, operation == token, revision == timingRevision else { return }
+                    timingFlush = nil; timingPresentation = value; lastTimingAt = displayClock.now()
+                }
+            } else { timingPresentation = value; lastTimingAt = now }
         }
     }
     private func consume(_ event: ProbeBatchEvent, operation: UUID) {
         guard operation == token else { return }
         switch event {
-        case .state(let state): batchState = state; status = Self.batchText(state)
+        case .state(let state):
+            guard batchState != state else { return }
+            batchState = state; status = Self.batchText(state)
+            switch state {
+            case .idle, .running: scheduleNumbers(operation: operation)
+            default: finishNumbers(operation: operation)
+            }
+            return
         case .itemState(let id, let state): itemStates[id] = state; return
         case .auditing(let id, let point):
             currentItemID = id
@@ -129,42 +169,62 @@ import KoeDownload
             case .after: status = "本机副本已保存，正在核对下载后卡上留存"
             case .reconnected: status = "正在再次重连并核对同卡完整清单；通过后才继续下一条"
             }
+            scheduleNumbers(operation: operation)
+            return // phase/status is immediate; ordinary numbers remain gated
         case .report(let report):
             reports.removeAll { $0.id == report.id }; reports.append(report); reports.sort { $0.ordinal < $1.ordinal }
         case .progress(let snapshot):
             currentItemID = snapshot.currentItemID
             for item in snapshot.progress.items { itemStates[item.id] = item.state }
             updateProgress(snapshot.progress, operation: operation)
+            return // periodic numeric reads share the progress gate below
         }
-        requestTiming(operation: operation)
+        finishNumbers(operation: operation)
     }
-    private func updateProgress(_ value: DownloadBatchSnapshot, operation: UUID) {
+    private func updateProgress(_ value: DownloadBatchSnapshot, operation: UUID, immediate: Bool = false) {
         pendingProgress = value
-        let now = ContinuousClock.now
-        if lastProgressAt == nil || lastProgressAt!.duration(to: now) >= .milliseconds(200) {
-            progress = value; lastProgressAt = now; pendingProgress = nil
-        } else if flush == nil, let previous = lastProgressAt {
-            flush = Task { [weak self] in
-                do { try await ContinuousClock().sleep(until: previous.advanced(by: .milliseconds(200))) } catch { return }
-                guard let self, operation == token else { return }
+        scheduleNumbers(operation: operation, immediate: immediate)
+    }
+    private func scheduleNumbers(operation: UUID, immediate: Bool = false) {
+        let now = displayClock.now()
+        if immediate {
+            finishNumbers(operation: operation)
+        } else if lastNumbersAt == nil || now - lastNumbersAt! >= .milliseconds(200) {
+            flush?.cancel(); flush = nil
+            publishNumbers(operation: operation)
+        } else if flush == nil, let previous = lastNumbersAt {
+            flush = Task { [weak self, displayClock] in
+                do { try await displayClock.sleepUntil(previous + .milliseconds(200)) } catch { return }
+                guard !Task.isCancelled, let self, operation == token else { return }
                 flush = nil
-                if let pendingProgress { progress = pendingProgress; self.pendingProgress = nil; lastProgressAt = .now }
+                publishNumbers(operation: operation)
             }
         }
+    }
+    private func publishNumbers(operation: UUID, immediate: Bool = false) {
+        guard operation == token else { return }
+        if let pendingProgress {
+            progress = pendingProgress; self.pendingProgress = nil
+        }
+        lastNumbersAt = displayClock.now()
+        requestTiming(operation: operation, immediate: immediate)
+    }
+    private func finishNumbers(operation: UUID) {
+        flush?.cancel(); flush = nil
+        publishNumbers(operation: operation, immediate: true)
     }
     private func settled(_ snapshot: ProbeBatchSnapshot, operation: UUID) {
         guard operation == token else { return }
         busy = false; task = nil; batchState = snapshot.state; currentItemID = snapshot.currentItemID
         reports = snapshot.reports
         for item in snapshot.progress.items { itemStates[item.id] = item.state }
-        updateProgress(snapshot.progress, operation: operation)
+        updateProgress(snapshot.progress, operation: operation, immediate: true)
         switch snapshot.state {
         case .completed, .partial, .cancelled:
             active = false; available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
         default: break
         }
         status = Self.batchText(snapshot.state)
-        requestTiming(operation: operation)
     }
     private func failed(_ error: any Error, operation: UUID, duringStart: Bool = false) {
         guard operation == token else { return }
@@ -173,7 +233,7 @@ import KoeDownload
             // No recoverable paused batch was returned. Expire its authority and
             // queued presentation callbacks before permitting another read/start.
             token = UUID(); flush?.cancel(); flush = nil
-            pendingProgress = nil; lastProgressAt = nil
+            pendingProgress = nil; lastNumbersAt = nil
             active = false; batchState = .idle
             available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
             progress = nil; itemStates = [:]; currentItemID = nil
@@ -184,7 +244,7 @@ import KoeDownload
         }
         if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
         else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
-        requestTiming(operation: operation)
+        finishNumbers(operation: operation)
     }
     public static func stateText(_ state: DownloadItemState) -> String {
         switch state {

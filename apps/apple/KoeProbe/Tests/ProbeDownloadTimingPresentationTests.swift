@@ -13,7 +13,7 @@ private func timingDisplayFixture(state: ProbeBatchState = .completed) throws ->
     let snapshot = ProbeBatchSnapshot(state: state, progress: ledger.snapshot, currentItemID: item, reports: [], beganAt: .zero, endedAt: .seconds(10))
     let intervals: [ProbeTimingInterval] = [
         .init(scope: .batch, phase: .batchEndToEnd, began: .zero, ended: .seconds(10)),
-        .init(scope: .item(item), phase: .itemEndToEnd, began: .zero, ended: .seconds(10)),
+        .init(scope: .item(item), phase: .itemEndToEnd, began: .zero, ended: .seconds(9), succeeded: true),
         .init(scope: .item(item), phase: .connection, began: .zero, ended: .seconds(2), succeeded: false),
         .init(scope: .batch, phase: .authorizationWait, began: .zero, ended: .zero, observation: .notOccurred)
     ]
@@ -61,12 +61,31 @@ private actor DisplayTimingRuntime: ProbeNativeDownloadRunning, ProbeModelRuntim
         let view = ProbeTimingPresentation(report: report)
         #expect(view.sections.map(\.title) == ["整批", "条目 1"])
         #expect(view.sections.first?.rateLines == ["接收期间：36.50 B/s", "请求至落盘：18.25 B/s", "端到端：7.30 B/s"])
-        #expect(view.sections.last?.rateLines == view.sections.first?.rateLines)
+        #expect(view.sections.last?.rateLines == ["接收期间：36.50 B/s", "请求至落盘：18.25 B/s", "端到端：8.11 B/s"])
+        #expect(report.batch.rates.endToEndBytesPerSecond == 7.3)
+        #expect(report.items.first?.rates.endToEndBytesPerSecond == 73.0 / 9.0)
+        #expect(report.stages.first(where: { $0.phase == .itemEndToEnd })?.interval?.ended == .seconds(9))
+        #expect(report.stages.first(where: { $0.phase == .batchEndToEnd })?.interval?.ended == .seconds(10))
         #expect(view.sections.first?.countLine == "建连次数：1 次；建连失败次数：1 次")
         #expect(view.lines.contains { $0.contains("嵌套") && $0.contains("不能相加") })
         #expect(view.lines.contains { $0.contains("单调时钟") && $0.contains("有效字节") })
         #expect(view.lines.contains { $0.contains("notOccurred") })
         #expect(view.stageLines.contains { $0.contains("10.000 s") })
+    }
+    @Test(arguments: [0, 1, 2])
+    func itemWallWithoutExplicitSuccessfulEvidenceRemainsUnmeasured(evidence: Int) throws {
+        let (_, snapshot) = try timingDisplayFixture()
+        let item = try #require(snapshot.currentItemID)
+        let intervals: [ProbeTimingInterval] = evidence == 0 ? [] : [
+            .init(scope: .item(item), phase: .itemEndToEnd, began: .zero, ended: .seconds(9), succeeded: evidence == 1 ? nil : false)
+        ]
+        let transfer = ProbeTransferTiming(itemID: item, requestedAt: .seconds(1), firstEffectiveByteAt: .seconds(2),
+            lastEffectiveByteAt: .seconds(4), savedAt: .seconds(5), endedAt: .seconds(6), effectiveBytes: 73, requestBoundary: .commandSubmission)
+        let report = ProbeTimingReport(intervals: intervals, transfers: [transfer], snapshot: snapshot)
+        let view = ProbeTimingPresentation(report: report)
+        #expect(view.sections.last?.rateLines == ["接收期间：36.50 B/s", "请求至落盘：18.25 B/s", "端到端：未测或不可计算"])
+        #expect(report.items.first?.rates.endToEndBytesPerSecond == nil)
+        #expect(report.batch.rates.endToEndBytesPerSecond == 7.3)
     }
     @Test func modelConsumesTheSharedReportAfterSettling() async throws {
         let (report, snapshot) = try timingDisplayFixture()
@@ -130,7 +149,7 @@ private struct TimingDisplayTimeout: Error {}
         #expect(view.notes.contains { $0.contains("非法区间") })
         #expect(!view.lines.joined().contains("inf"))
     }
-    @Test func nestedStagesRemainSeparateAndUnownedAttemptsAreNeverAssignedAnOrdinal() throws {
+    @Test func nestedStagesRemainSeparateAndMappedAttemptsUseTheExplicitOrdinal() throws {
         let (fixture, snapshot) = try timingDisplayFixture()
         let attempt = UUID(), item = try #require(snapshot.currentItemID)
         let report = ProbeTimingReport(intervals: [
@@ -140,7 +159,7 @@ private struct TimingDisplayTimeout: Error {}
         let view = ProbeTimingPresentation(report: report)
         #expect(view.stageLines.count == 2)
         #expect(view.stageLines[0].contains("10.000 s") && view.stageLines[0].contains("不能相加"))
-        #expect(view.stageLines[1].contains("条目归属未提供") && view.stageLines[1].contains("2.000 s"))
+        #expect(view.stageLines[1].contains("条目 1 · 传输尝试") && view.stageLines[1].contains("2.000 s"))
         #expect(!view.lines.joined().contains("12.000 s"))
         #expect(view.sections.last?.countLine == "建连次数：1 次；建连失败次数：0 次")
         #expect(!view.lines.joined().contains(attempt.uuidString))
