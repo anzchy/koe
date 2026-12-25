@@ -24,8 +24,13 @@ import KoeDownload
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var flush: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
+    @ObservationIgnored var onStartupFailure: (@MainActor () -> Void)?
     public init(runtime: (any ProbeNativeDownloadRunning)?) { self.runtime = runtime }
     deinit { task?.cancel(); flush?.cancel(); cancellation?.cancel() }
+    public var canControl: Bool {
+        guard active, !busy, case .paused = batchState else { return false }
+        return true
+    }
     public var supported: Bool { runtime != nil }
     public var canStart: Bool { supported && !active && !busy && available != nil && !selected.isEmpty && outputDirectory != nil && targetsConfirmed && outputConfirmed }
     public func present(_ snapshot: ListSnapshot) {
@@ -52,12 +57,20 @@ import KoeDownload
                 do {
                     let result = try await runtime.runNativeBatch(grant) { [weak self] event in await self?.consume(event, operation: operation) }
                     self?.settled(result, operation: operation)
-                } catch { self?.failed(error, operation: operation) }
+                } catch {
+                    // A preflight error can leave the read-only session alive
+                    // (for example when its in-memory keys have expired). Drain
+                    // that session before unlocking scan/connect. A stale task
+                    // must never cancel a newer batch.
+                    guard self?.token == operation else { return }
+                    await runtime.cancelNativeBatch()
+                    self?.failed(error, operation: operation, duringStart: true)
+                }
             }
         } catch { status = "授权条件未满足；未发送下载。请重新核对目标和目录。" }
     }
     public func control(_ action: ProbeNativeDownloadAction) {
-        guard active, !busy, let runtime, case .paused = batchState else { return }
+        guard canControl, let runtime else { return }
         busy = true; let operation = token
         task = Task { [weak self] in
             do {
@@ -128,9 +141,21 @@ import KoeDownload
         }
         status = Self.batchText(snapshot.state)
     }
-    private func failed(_ error: any Error, operation: UUID) {
+    private func failed(_ error: any Error, operation: UUID, duringStart: Bool = false) {
         guard operation == token else { return }
         busy = false; task = nil
+        if duringStart {
+            // No recoverable paused batch was returned. Expire its authority and
+            // queued presentation callbacks before permitting another read/start.
+            token = UUID(); flush?.cancel(); flush = nil
+            pendingProgress = nil; lastProgressAt = nil
+            active = false; batchState = .idle
+            available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
+            progress = nil; itemStates = [:]; currentItemID = nil
+            onStartupFailure?()
+            status = "启动未成功，旧授权已撤销。请重新只读连卡并读取清单后再授权；没有自动重发。已保存副本保留。"
+            return
+        }
         if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
         else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
     }

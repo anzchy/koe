@@ -46,6 +46,9 @@ extension ProbeRuntime: ProbeModelRuntime {
     public init(runtime: (any ProbeModelRuntime)?) {
         self.runtime = runtime
         download = ProbeNativeDownloadModel(runtime: runtime as? any ProbeNativeDownloadRunning)
+        download.onStartupFailure = { [weak self] in
+            self?.endSession("下载启动未成功；旧会话及清单已失效，请重新只读连卡。")
+        }
         if runtime == nil { status = "初始化失败；未访问蓝牙。" }
     }
     deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel() }

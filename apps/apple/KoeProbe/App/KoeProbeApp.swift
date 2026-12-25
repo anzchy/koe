@@ -73,7 +73,7 @@ import KoeDownload
                         if let id = model.download.currentItemID {
                             Button("仅重新核对留存") { model.download.control(.recheck(id)) }
                         }
-                    }.disabled(!model.download.active || model.download.busy)
+                    }.disabled(!model.download.canControl)
                     Text("100% 字节不代表校验通过。每条需下载前、下载后、重连后的完整清单核对；留存异常保留本机副本并停止。剩余时间未可靠估算，不显示。")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(20)
