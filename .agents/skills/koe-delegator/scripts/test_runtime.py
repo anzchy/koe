@@ -141,14 +141,14 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.store.pending_actions(),[])
         with self.assertRaises(m.StateError):self.store.claim('merge','two')
         with self.assertRaises(m.StateError):self.store.reconcile('merge','applied',{})
-        self.store.reconcile('merge','applied',{'evidence':dict(action_id='merge',kind='merge',outcome='applied',source='gh',observed_at=12)})
+        self.store.reconcile('merge','applied',{'evidence':dict(action_id='merge',kind='merge',outcome='applied',source='gh',observed_at=12,attempt_number=1,definition_sha256=m.definition_digest(self.store.load()['actions']['merge']['definition']))})
         self.assertEqual([a['id'] for a in self.store.pending_actions()],['next'])
     def test_crash_before_effect_is_conservatively_uncertain(self):
         self.accept(self.action('dispatch','dispatch'))
         with patch.object(m.time,'time',return_value=10):self.store.claim('dispatch','one',1)
         with patch.object(m.time,'time',return_value=12):self.store.recover()
         self.assertEqual(self.store.load()['actions']['dispatch']['status'],'uncertain')
-        self.store.reconcile('dispatch','not_applied',{'evidence':dict(action_id='dispatch',kind='dispatch',outcome='not_applied',source='herdr',observed_at=12)})
+        self.store.reconcile('dispatch','not_applied',{'evidence':dict(action_id='dispatch',kind='dispatch',outcome='not_applied',source='herdr',observed_at=12,attempt_number=1,definition_sha256=m.definition_digest(self.store.load()['actions']['dispatch']['definition']))})
         self.assertEqual(len(self.store.pending_actions()),1)
     def test_wrong_owner_and_expired_owner_cannot_finish(self):
         self.accept()
@@ -176,5 +176,81 @@ class Runtime(unittest.TestCase):
         self.accept()
         p=subprocess.run([sys.executable,'-B',str(SCRIPT),'--store',str(self.store.root),'pending'],capture_output=True,text=True)
         self.assertEqual(p.returncode,0);self.assertEqual(json.loads(p.stdout)[0]['id'],'verify')
+
+
+
+class RecoveryR2(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.store=m.RunStore(Path(self.temp.name)/'run')
+        self.store.initialize('r2',SCOPE,AUTH);self.store.register_task('t1',dict(issue=27))
+    def action(self,kind='dispatch'):
+        self.store.accept_event(dict(id='e1',task_id='t1'),[dict(id='a1',task_id='t1',kind=kind,payload={})])
+    def proof(self,a,source='herdr'):
+        return dict(evidence=dict(action_id=a['id'],kind=a['kind'],outcome='not_applied',source=source,
+            observed_at=m.time.time(),attempt_number=a.get('attempt_number',0),definition_sha256=m.definition_digest(a['definition'])))
+    def test_closed_task_statuses(self):
+        self.assertEqual(self.store.load()['tasks']['t1']['status'],'pending')
+        for v in ['mystery','',None,True,1]:
+            with self.assertRaises(m.StateError):self.store.register_task('bad',dict(issue=27,status=v))
+            with self.assertRaises(m.StateError):self.store.update_task('t1',dict(status=v))
+    def test_readonly_block_can_resume(self):
+        self.action('schedule');self.store.claim('a1','one');self.store.block('a1','one','missing_config')
+        a=self.store.load()['actions']['a1'];self.store.resume_blocked('a1',self.proof(a,'runtime'))
+        self.store.claim('a1','two');self.store.complete('a1','two',dict(ok=True))
+        self.assertEqual(self.store.load()['actions']['a1']['status'],'completed')
+    def test_external_proof_is_consumed_for_one_attempt(self):
+        self.action()
+        with patch.object(m.time,'time',return_value=10):self.store.claim('a1','one',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover();proof=self.proof(self.store.load()['actions']['a1'])
+        self.store.reconcile('a1','not_applied',proof)
+        with patch.object(m.time,'time',return_value=13):a=self.store.claim('a1','two',1)
+        self.assertIsNone(a['result']);self.assertEqual(a['attempt_authorization']['for_attempt'],2)
+        with patch.object(m.time,'time',return_value=15):self.store.recover()
+        with self.assertRaises(m.StateError):self.store.reconcile('a1','not_applied',proof)
+        self.assertEqual(self.store.pending_actions(),[])
+
+    def test_presend_block_requires_fresh_definition_bound_readback(self):
+        self.action();self.store.claim('a1','one');self.store.block('a1','one','preflight_failed')
+        action=self.store.load()['actions']['a1'];valid=self.proof(action)
+        for key,value in [('attempt_number',0),('definition_sha256','0'*64),('observed_at',1),('source','gh'),('outcome','applied')]:
+            changed=json.loads(json.dumps(valid));changed['evidence'][key]=value
+            with self.subTest(key=key),self.assertRaises(m.StateError):self.store.resume_blocked('a1',changed)
+        revision=self.store.load()['revision']
+        self.store.resume_blocked('a1',valid,expected_revision=revision)
+        with self.assertRaises(m.StateError):self.store.resume_blocked('a1',valid,expected_revision=revision)
+        current=self.store.claim('a1','two')
+        self.assertEqual(current['attempt_number'],2)
+        self.assertEqual(current['attempt_authorization']['definition_sha256'],m.definition_digest(current['definition']))
+        self.assertIsNone(current['result'])
+    def test_sent_and_uncertain_blocks_cannot_be_reset(self):
+        self.action();self.store.claim('a1','one');self.store.block('a1','one','agent_requires_attention')
+        action=self.store.load()['actions']['a1']
+        with self.assertRaises(m.StateError):self.store.resume_blocked('a1',self.proof(action))
+        self.store.register_task('t2',dict(issue=27,attempt='r2',status='ready'))
+        with self.assertRaises(m.StateError):self.store.supersede_blocked('a1','t2',self.proof(action))
+    def test_sending_journal_is_a_hard_replay_barrier(self):
+        self.action();self.store.claim('a1','one');self.store.block('a1','one','preflight_failed')
+        action=self.store.load()['actions']['a1'];proof=self.proof(action)
+        for phase in ['sending','sent','started','unknown']:
+            (self.store.root/'dispatch-a1.json').write_text(json.dumps(dict(phase=phase)))
+            with self.subTest(phase=phase),self.assertRaises(m.StateError):self.store.resume_blocked('a1',proof)
+        self.assertEqual(self.store.load()['actions']['a1']['status'],'blocked')
+    def test_new_round_can_supersede_only_proven_presend_block(self):
+        self.action();self.store.claim('a1','one');self.store.block('a1','one','preflight_failed')
+        self.store.register_task('t2',dict(issue=27,attempt='r2',status='ready'))
+        action=self.store.load()['actions']['a1'];proof=self.proof(action)
+        self.store.supersede_blocked('a1','t2',proof)
+        state=self.store.load()
+        self.assertEqual(state['actions']['a1']['status'],'superseded')
+        self.assertEqual(state['actions']['a1']['superseded_by'],'t2')
+        self.assertEqual(state['tasks']['t1']['status'],'superseded')
+        self.assertEqual(state['actions']['a1']['history'][-1]['result'],dict(reason='preflight_failed'))
+        self.assertEqual(self.store.pending_actions(),[])
+    def test_legacy_unknown_status_is_not_silently_migrated(self):
+        state=self.store.load();state['tasks']['t1']['status']='mystery'
+        self.store.file.write_text(json.dumps(state))
+        self.assertEqual(self.store.load()['tasks']['t1']['status'],'mystery')
+        with self.assertRaises(m.StateError):self.store.register_task('t1',dict(issue=27,status='mystery'))
 
 if __name__=='__main__':unittest.main()
