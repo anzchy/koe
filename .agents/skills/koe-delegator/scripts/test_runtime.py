@@ -1,0 +1,143 @@
+import concurrent.futures
+import contextlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name('runtime.py')
+spec = importlib.util.spec_from_file_location('runtime', SCRIPT)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+SCOPE = dict(repo='anzchy/getseed-app', spec=26, issues=[27], integration_branch='spec/retro', default_branch='master')
+AUTH = dict(merge_spec=True, close_tasks=True, merge_default=False, device=False)
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.store = m.RunStore(Path(self.temp.name)/'state')
+        self.store.initialize('retro', SCOPE, AUTH)
+        self.store.register_task('task27', {'issue':27, 'attempt':'r1', 'head':'a'*40})
+    def action(self, key='verify', kind='verify', **kwargs):
+        return dict(id=key, task_id='task27', kind=kind, payload={}, **kwargs)
+    def event(self, key='done'):
+        return dict(id=key, task_id='task27', attempt='r1', head='a'*40)
+    def accept(self, *actions):
+        return self.store.accept_event(self.event(), list(actions or [self.action()]))
+    def test_task_update_is_cas_and_does_not_change_identity(self):
+        revision=self.store.load()['revision']
+        self.store.update_task('task27',{'pr':24,'status':'ready'},expected_revision=revision)
+        self.assertEqual(self.store.load()['tasks']['task27']['pr'],24)
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'status':'working'},expected_revision=revision)
+        for key in ['head','base','source','issue','attempt']:
+            with self.assertRaises(m.StateError):self.store.update_task('task27',{key:'changed'})
+    def test_sent_dispatch_configuration_cannot_be_rewritten(self):
+        self.store.update_task('task27',{'dispatch':{'pane':'w2:p1'}})
+        self.accept(self.action('send','dispatch'))
+        self.store.claim('send','one')
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'dispatch':{'pane':'w3:p1'}})
+        self.store.complete('send','one',{'queued':True})
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'dispatch':{'pane':'w3:p1'}})
+    def test_dispatch_cannot_override_frozen_head(self):
+        with self.assertRaises(m.StateError):self.store.update_task('task27',{'dispatch':{'head':'b'*40}})
+    def test_completion_retry_is_idempotent_only_for_same_owner_and_result(self):
+        self.accept();self.store.claim('verify','one');first=self.store.complete('verify','one',{'exit_code':0})
+        revision=self.store.load()['revision']
+        self.assertEqual(self.store.complete('verify','one',{'exit_code':0}),first)
+        self.assertEqual(self.store.load()['revision'],revision)
+        with self.assertRaises(m.StateError):self.store.complete('verify','two',{'exit_code':0})
+        with self.assertRaises(m.StateError):self.store.complete('verify','one',{'exit_code':1})
+    def test_empty_next_step_cannot_ack(self):
+        with self.assertRaises(m.StateError):self.store.accept_event(self.event(),[])
+    def test_recovered_action_owner_cannot_be_reused(self):
+        self.accept()
+        with patch.object(m.time,'time',return_value=10):self.store.claim('verify','one',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover()
+        with self.assertRaises(m.StateError):self.store.claim('verify','one')
+        self.store.claim('verify','two')
+        with self.assertRaises(m.StateError):self.store.complete('verify','one',{})
+    def test_ack_has_durable_next_step_after_restart(self):
+        result=self.accept()
+        self.assertTrue(result['ack_ready'])
+        restarted=m.RunStore(self.store.root)
+        self.assertEqual([a['id'] for a in restarted.pending_actions()], ['verify'])
+        self.assertEqual(restarted.load()['events']['done']['identity']['event'], self.event())
+    def test_same_event_and_action_do_not_duplicate(self):
+        self.accept(); revision=self.store.load()['revision']
+        self.assertTrue(self.accept()['duplicate'])
+        self.assertEqual(self.store.load()['revision'], revision)
+        self.assertEqual(len(self.store.pending_actions()),1)
+    def test_event_and_action_identity_are_immutable(self):
+        self.accept()
+        with self.assertRaises(m.StateError): self.accept(self.action(kind='audit'))
+        with self.assertRaises(m.StateError): self.store.accept_event(dict(self.event(), head='b'*40), [])
+        with self.assertRaises(m.StateError): self.store.accept_event(self.event(), [dict(self.action(), status='completed')])
+    def test_atomic_failure_never_returns_ack_or_partial_actions(self):
+        before=self.store.load()
+        with patch.object(m.os,'replace',side_effect=OSError('injected')):
+            with self.assertRaises(OSError): self.accept()
+        self.assertEqual(self.store.load(),before)
+        self.assertEqual(list(self.store.root.glob('.run-*')),[])
+    def test_concurrent_claim_has_one_winner(self):
+        self.accept()
+        def claim(owner):
+            try: return m.RunStore(self.store.root).claim('verify',owner)['owner']
+            except m.StateError:return None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            values=list(pool.map(claim,['one','two']))
+        self.assertEqual(sum(v is not None for v in values),1)
+    def test_read_only_expired_action_can_resume(self):
+        self.accept()
+        with patch.object(m.time,'time',return_value=10): self.store.claim('verify','one',1)
+        with patch.object(m.time,'time',return_value=12): self.assertEqual(self.store.recover(),['verify'])
+        self.assertEqual(self.store.pending_actions()[0]['status'],'pending')
+    def test_external_effect_after_crash_requires_readback(self):
+        self.accept(self.action('merge','merge'),self.action('next','schedule',depends_on=['merge']))
+        marker=Path(self.temp.name)/'external-effect'
+        code='''import importlib.util,os,sys\nfrom pathlib import Path\ns=importlib.util.spec_from_file_location("runtime",sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\nr=m.RunStore(Path(sys.argv[2]));m.time.time=lambda:10;r.claim("merge","worker",1)\nPath(sys.argv[3]).write_text("applied once")\nos._exit(9)'''
+        p=subprocess.run([sys.executable,'-B','-c',code,str(SCRIPT),str(self.store.root),str(marker)],capture_output=True)
+        self.assertEqual(p.returncode,9);self.assertTrue(marker.exists())
+        with patch.object(m.time,'time',return_value=12):self.assertEqual(self.store.recover(),['merge'])
+        self.assertEqual(self.store.pending_actions(),[])
+        with self.assertRaises(m.StateError):self.store.claim('merge','two')
+        with self.assertRaises(m.StateError):self.store.reconcile('merge','applied',{})
+        self.store.reconcile('merge','applied',{'evidence':dict(action_id='merge',kind='merge',outcome='applied',source='gh',observed_at=12)})
+        self.assertEqual([a['id'] for a in self.store.pending_actions()],['next'])
+    def test_crash_before_effect_is_conservatively_uncertain(self):
+        self.accept(self.action('dispatch','dispatch'))
+        with patch.object(m.time,'time',return_value=10):self.store.claim('dispatch','one',1)
+        with patch.object(m.time,'time',return_value=12):self.store.recover()
+        self.assertEqual(self.store.load()['actions']['dispatch']['status'],'uncertain')
+        self.store.reconcile('dispatch','not_applied',{'evidence':dict(action_id='dispatch',kind='dispatch',outcome='not_applied',source='herdr',observed_at=12)})
+        self.assertEqual(len(self.store.pending_actions()),1)
+    def test_wrong_owner_and_expired_owner_cannot_finish(self):
+        self.accept()
+        with patch.object(m.time,'time',return_value=10):self.store.claim('verify','one',1)
+        with self.assertRaises(m.StateError):self.store.complete('verify','two',{})
+        with patch.object(m.time,'time',return_value=12):
+            with self.assertRaises(m.StateError):self.store.complete('verify','one',{})
+    def test_dependencies_cannot_be_skipped_or_cycle(self):
+        with self.assertRaises(m.StateError):self.accept(self.action(depends_on=['absent']))
+        with self.assertRaises(m.StateError):self.accept(self.action('a',depends_on=['b']),self.action('b',depends_on=['a']))
+        self.accept(self.action(),self.action('after',depends_on=['verify']))
+        with self.assertRaises(m.StateError):self.store.claim('after','one')
+        self.store.claim('verify','one');self.store.complete('verify','one',{'exit_code':0})
+        self.assertEqual([a['id'] for a in self.store.pending_actions()],['after'])
+    def test_scope_authorization_and_task_cannot_silently_expand(self):
+        with self.assertRaises(m.StateError):self.store.initialize('retro',SCOPE,dict(AUTH,merge_default=True))
+        with self.assertRaises(m.StateError):self.store.register_task('other',{'issue':99})
+        with self.assertRaises(m.StateError):self.store.register_task('task27',{'issue':27,'head':'b'*40})
+        with self.assertRaises(m.StateError):self.accept(dict(self.action(),kind='shell'))
+    def test_state_is_private_and_no_partial_json(self):
+        self.accept();self.assertEqual(self.store.file.stat().st_mode&0o777,0o600)
+        self.assertEqual(self.store.root.stat().st_mode&0o777,0o700)
+        json.loads(self.store.file.read_text())
+    def test_cli_recovers_pending_action(self):
+        self.accept()
+        p=subprocess.run([sys.executable,'-B',str(SCRIPT),'--store',str(self.store.root),'pending'],capture_output=True,text=True)
+        self.assertEqual(p.returncode,0);self.assertEqual(json.loads(p.stdout)[0]['id'],'verify')
+
+if __name__=='__main__':unittest.main()
