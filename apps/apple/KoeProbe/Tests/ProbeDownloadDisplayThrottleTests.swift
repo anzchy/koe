@@ -28,15 +28,21 @@ import KoeDownload
 private actor DisplayThrottleRuntime: ProbeNativeDownloadRunning {
     let item: UUID
     var ledger = DownloadBatchLedger()
+    let savedTimingItem: UUID
+    var savedTimingLedger = DownloadBatchLedger()
+    let savedTimingEvidence: Bool
     var callback: (@Sendable (ProbeBatchEvent) async -> Void)?
     var run: CheckedContinuation<ProbeBatchSnapshot, any Error>?
     var queries = 0
     var holdNextReport = false
     var heldReport: CheckedContinuation<Void, Never>?
     var state = ProbeBatchState.running
-    init() throws {
+    init(savedTimingEvidence: Bool = true) throws {
         let (list, entry) = probeDownloadFixture()
         item = try ledger.append(.init(session: list.session, entry: entry, candidate: .none))
+        self.savedTimingEvidence = savedTimingEvidence
+        savedTimingItem = try savedTimingLedger.append(.init(session: list.session, entry: entry, candidate: .none))
+        try savedTimingLedger.update(savedTimingItem, state: .saved, received: entry.byteCount)
     }
     func ready() -> Bool { run != nil }
     func queryCount() -> Int { queries }
@@ -67,9 +73,27 @@ private actor DisplayThrottleRuntime: ProbeNativeDownloadRunning {
     func nativeTimingReport() async -> ProbeTimingReport {
         queries += 1
         let bytes = ledger.snapshot.receivedBytes
-        let value = ProbeTimingReport(intervals: [], transfers: [
-            .init(itemID: item, requestedAt: .zero, firstEffectiveByteAt: .seconds(1), lastEffectiveByteAt: .seconds(2), savedAt: nil, endedAt: .seconds(2), effectiveBytes: bytes, requestBoundary: .commandSubmission)
-        ], snapshot: snapshot())
+        let value: ProbeTimingReport
+        if savedTimingEvidence && bytes > 0 {
+            // Independent synthetic saved-report samples exercise numeric publication.
+            // Active progress merely selects the sample's B/s; it is NOT save evidence.
+            // Each sample has its own saved 73-byte item and coherent command/receive/
+            // confirmation timeline. Vary duration, never relabel the active transfer.
+            let last = Duration.seconds(1) + .seconds(73.0 / Double(bytes))
+            let saved = last + .seconds(1)
+            let timingSnapshot = ProbeBatchSnapshot(state: state, progress: savedTimingLedger.snapshot,
+                currentItemID: nil, reports: [], beganAt: .zero, endedAt: state == .running ? nil : saved)
+            value = ProbeTimingReport(intervals: [], transfers: [
+                .init(itemID: savedTimingItem, requestedAt: .zero, firstEffectiveByteAt: .seconds(1),
+                    lastEffectiveByteAt: last, savedAt: saved, endedAt: saved, effectiveBytes: 73,
+                    requestBoundary: .commandSubmission)
+            ], snapshot: timingSnapshot)
+        } else {
+            // Actual active, unsaved progress must never qualify as a saved summary.
+            value = ProbeTimingReport(intervals: [], transfers: [
+                .init(itemID: item, requestedAt: .zero, firstEffectiveByteAt: .seconds(1), lastEffectiveByteAt: .seconds(2), savedAt: nil, endedAt: .seconds(2), effectiveBytes: bytes, requestBoundary: .commandSubmission)
+            ], snapshot: snapshot())
+        }
         if holdNextReport {
             holdNextReport = false
             await withCheckedContinuation { heldReport = $0 }
@@ -92,6 +116,39 @@ private struct DisplayThrottleTimeout: Error {}
     try await displayEventually { await runtime.ready() }
 }
 @Suite @MainActor struct ProbeDownloadDisplayThrottleTests {
+    @Test func savedTimingSampleHasIndependentConsistentEvidence() async throws {
+        let runtime = try DisplayThrottleRuntime()
+        try await runtime.progress(10)
+        let report = await runtime.nativeTimingReport()
+        let active = await runtime.snapshot()
+        let transfer = try #require(report.transfers.first)
+        #expect(report.issues.isEmpty)
+        #expect(report.transfers.count == 1)
+        #expect(transfer.itemID != runtime.item)
+        #expect(transfer.effectiveBytes == 73)
+        #expect(transfer.savedConfirmationAt != nil)
+        #expect(report.batch.rates.receivingBytesPerSecond == 10)
+        #expect(report.batch.rates.requestToSavedBytesPerSecond != nil)
+        #expect(active.progress.items.first?.state == .receiving)
+        #expect(active.progress.receivedBytes == 10)
+    }
+    @Test func unsavedOnlyProgressRemainsUnmeasuredDespiteRawReceivingEvidence() async throws {
+        let runtime = try DisplayThrottleRuntime(savedTimingEvidence: false), clock = DisplayTestClock()
+        let model = ProbeNativeDownloadModel(runtime: runtime, displayClock: clock.clock)
+        try await startDisplayTest(model, runtime: runtime)
+        try await runtime.progress(10); await model.waitForTiming()
+        let report = await runtime.nativeTimingReport()
+        #expect(model.progress?.receivedBytes == 10)
+        #expect(report.transfers.count == 1)
+        #expect(report.transfers.first?.savedConfirmationAt == nil)
+        #expect(report.transfers.first?.rates.receivingBytesPerSecond == 10)
+        #expect(report.batch.rates.receivingBytesPerSecond == nil)
+        #expect(report.batch.rates.requestToSavedBytesPerSecond == nil)
+        #expect(report.items.allSatisfy { $0.rates.receivingBytesPerSecond == nil && $0.rates.requestToSavedBytesPerSecond == nil })
+        #expect(model.timingPresentation.sections[0].rateLines[0] == "接收期间：未测或不可计算")
+        #expect(model.timingPresentation.sections[0].rateLines[1] == "请求至落盘：未测或不可计算")
+        await model.cancel(); await model.waitForTiming()
+    }
     @Test func progressAndTimingShareTheFiveHzGateAndTrailingValueWins() async throws {
         let runtime = try DisplayThrottleRuntime(), clock = DisplayTestClock()
         let model = ProbeNativeDownloadModel(runtime: runtime, displayClock: clock.clock)
