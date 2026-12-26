@@ -6,6 +6,7 @@ import KoeDownload
 public actor ProbeRuntime {
     public let sessions: SessionCoordinator
     public let listing: RecordingListing
+    private let readFailures: ProbeReadFailureCollector
     private let credentials: ProbeCredentials
     private let radio: any BluetoothRadio
     private let timingClock: any DownloadClock
@@ -45,9 +46,10 @@ public actor ProbeRuntime {
     private var pendingTerminalCheck = false
     public init(radio: any BluetoothRadio, credentials: ProbeCredentials = ProbeCredentials(), clock: any DownloadClock = ProbeMonotonicTimingClock()) throws {
         let preparation = ProbeTimingRecorder(clock: clock)
-        let adapter = ProbeConnectionAdapter(radio: radio, credentials: credentials, timings: preparation)
+        let readFailures = ProbeReadFailureCollector()
+        let adapter = ProbeConnectionAdapter(radio: radio, credentials: credentials, timings: preparation, readFailures: readFailures)
         let sessions = try SessionCoordinator(adapter: adapter)
-        self.credentials = credentials; self.sessions = sessions; self.radio = radio; self.timingClock = clock; self.preparationTimings = preparation; self.preparationAdapter = adapter
+        self.readFailures = readFailures; self.credentials = credentials; self.sessions = sessions; self.radio = radio; self.timingClock = clock; self.preparationTimings = preparation; self.preparationAdapter = adapter
         // A page includes a fresh 30s connection guard, 10s authentication guard
         // and a 3s full response window. This is a fault guard, NOT a longer scan.
         listing = RecordingListing(sessions: sessions, adapter: ProbeListingAdapter(sessions: sessions, connections: adapter),
@@ -81,6 +83,7 @@ public actor ProbeRuntime {
     }
     public func discover() async throws -> [AdvertisedCard] {
         guard nativeContext == nil, !nativeBatchWorking, !connecting, !discovering, cleanupCount == 0 else { throw ConnectionIssue.busy }
+        readFailures.reset()
         discovering = true; defer { discovering = false }
         if (try? await sessions.currentSession()) != nil { throw ConnectionIssue.busy }
         let operation = UUID(); discoveryOperation = operation
@@ -94,6 +97,7 @@ public actor ProbeRuntime {
     }
     public func connect(_ id: UUID, device: String, transport: String) async throws {
         guard !connecting, !discovering, cleanupCount == 0, nativeContext == nil else { throw ConnectionIssue.busy }
+        readFailures.reset()
         let intent = UUID(); connectIntent = intent; connecting = true; connectionTimingOperation = intent
         if knownCards[id] != nil { mostRecentTimingCard = id; connectOperations[id, default: []].append(intent) }
         await preparationAdapter.usePreparationScope(intent)
@@ -122,7 +126,9 @@ public actor ProbeRuntime {
             preparationSelection = (connected.generation, operations)
         } catch { selectedNativeCard = nil; preparationSelection = nil; await credentials.clear(); throw error }
     }
+    public func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? { readFailures.snapshot() }
     public func refresh() async throws -> ListingReadResult {
+        readFailures.reset()
         let scope = connectionTimingOperation.map(ProbeTimingScope.attempt) ?? .batch
         let began = await preparationTimings.now()
         do {
@@ -135,6 +141,7 @@ public actor ProbeRuntime {
         }
     }
     public func disconnect() async {
+        readFailures.reset()
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
         nativeContext = nil; nativeOperation = nil; selectedNativeCard = nil
         preparationSelection = nil

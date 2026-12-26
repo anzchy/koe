@@ -10,6 +10,10 @@ public protocol ProbeModelRuntime: Sendable {
     func connect(_ id: UUID, device: String, transport: String) async throws
     func refresh() async throws -> ListingReadResult
     func disconnect() async
+    func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic?
+}
+public extension ProbeModelRuntime {
+    func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? { nil }
 }
 extension ProbeRuntime: ProbeModelRuntime {
     public func states() async -> AsyncStream<ConnectionStatus> { await sessions.states() }
@@ -40,6 +44,8 @@ extension ProbeRuntime: ProbeModelRuntime {
     @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
+    @ObservationIgnored private var readFailureDelivery: Task<Void, Never>?
+    private var readRevision: UInt64?
     private var active: Operation?
     private var revision: UInt64 = 0
     private var lease: SessionContext?
@@ -51,8 +57,9 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
         if runtime == nil { status = "初始化失败；未访问蓝牙。" }
     }
-    deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel() }
+    deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel(); readFailureDelivery?.cancel() }
     func waitForOperation() async { await operation?.value }
+    func waitForReadFailureDiagnostic() async { await readFailureDelivery?.value }
     private func clearClaim() {
         download.invalidateView()
         rows = []; summary = "当前清单未确认；先前结果不可沿用。存储尾字段含义未知；无下载授权。"
@@ -72,6 +79,7 @@ extension ProbeRuntime: ProbeModelRuntime {
     private func begin(_ kind: Kind) -> Operation {
         revision &+= 1
         let token = Operation(revision: revision, kind: kind, session: kind == .list ? lease : nil)
+        readRevision = kind == .list ? revision : nil
         active = token; busy = true; clearClaim()
         switch kind {
         case .scan: lease = nil; ready = false; candidates = []; selected = nil; status = "正在开始只读扫描；当次清单未确认。"
@@ -96,7 +104,23 @@ extension ProbeRuntime: ProbeModelRuntime {
     private func consume(_ state: ConnectionStatus) async {
         if download.active { lease = nil; ready = false; status = "只读会话已移交显式授权批次；逐条同 SN 重认证与核对。"; return }
         switch state {
-        case .failed(let issue): endSession(Self.message(issue))
+        case .failed(let issue):
+            let wasRead = readRevision == revision && active?.kind != .cancel
+            let previous = operation
+            endSession(Self.message(issue)) // stop/invalidate before any diagnostic await
+            readRevision = nil
+            if wasRead, let runtime {
+                let terminalRevision = revision
+                readFailureDelivery = Task { [weak self] in
+                    // A physical notice can arrive before the read catch. Join
+                    // the cancelled read so its original typed failure wins.
+                    await previous?.value
+                    let diagnostic = await runtime.readFailureDiagnostic()
+                    guard let self, self.revision == terminalRevision,
+                          self.active == nil, !self.ready, let diagnostic else { return }
+                    self.status += " " + diagnostic.statusText
+                }
+            }
         case .disconnected: endSession("已断开；先前清单不可沿用。")
         case .ready:
             guard let runtime, active?.kind != .scan, active?.kind != .cancel else { return }

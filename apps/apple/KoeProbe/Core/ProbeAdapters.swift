@@ -3,6 +3,125 @@ import KoeProtocol
 import KoeTransport
 import KoeSession
 
+// Only typed, fixed vocabulary crosses the presentation boundary. No error or
+// transport payload is retained by the diagnostic snapshot.
+public struct ProbeReadFailureDiagnostic: Equatable, Sendable {
+    public enum Phase: String, Sendable {
+        case closeOld = "close_old", reconnect, reauthenticate = "reauth"
+        case readCountWindow = "read_count_window", readListWindow = "read_list_window", readStatusWindow = "read_status_window"
+    }
+    public enum Code: String, Sendable {
+        case cancelled, timeout, unavailable, denied, poweredOff = "powered_off", disconnected, busy
+        case staleGeneration = "stale_generation", invalidGATT = "invalid_gatt", invalidAuthentication = "invalid_authentication"
+        case unexpectedResponse = "unexpected_response", incompleteWindow = "incomplete_window", responseLimit = "response_limit", unconfirmedWrite = "unconfirmed_write"
+        case authenticationRejected = "authentication_rejected", authenticationNotSent = "authentication_not_sent"
+        case missingCredential = "missing_credential", invalidCredential = "invalid_credential", staleReply = "stale_reply"
+        case malformedFrame = "malformed_frame", oversizedBody = "oversized_body", badCRC = "bad_crc", truncated
+        case invalidList = "invalid_list", unknownCount = "unknown_count", incompleteList = "incomplete_list"
+        case identityChanged = "identity_changed", invalidEvidence = "invalid_evidence", forbiddenCommand = "forbidden_command", invalidRequest = "invalid_request", other
+    }
+    public let phase: Phase
+    public let errorCode: Code
+    public let elapsedMilliseconds: Int
+    public var statusText: String { "read_failure stage=\(phase.rawValue) error=\(errorCode.rawValue) elapsed_ms=\(elapsedMilliseconds)" }
+}
+
+// One bounded in-memory slot. A token prevents a late old window from
+// publishing over an explicit reset or a newer successful window.
+final class ProbeReadFailureCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var operation: UUID?
+    private var began = ContinuousClock.now
+    private var value: ProbeReadFailureDiagnostic?
+    private var priority = -1
+    func begin() -> UUID {
+        lock.withLock {
+            let token = UUID(); operation = token; began = .now; value = nil; priority = -1
+            return token
+        }
+    }
+    func reset() { lock.withLock { operation = nil; value = nil; priority = -1 } }
+    func succeeded(_ token: UUID) {
+        lock.withLock {
+            guard operation == token else { return }
+            operation = nil; value = nil; priority = -1
+        }
+    }
+    func failed(_ token: UUID, phase: ProbeReadFailureDiagnostic.Phase, error: any Error) {
+        let code = Self.code(error)
+        record(token, phase: phase, code: code, priority: code == .cancelled ? 0 : 2)
+    }
+    func noticed(_ token: UUID, phase: ProbeReadFailureDiagnostic.Phase, kind: BluetoothNotice) {
+        let code: ProbeReadFailureDiagnostic.Code
+        switch kind { case .disconnected: code = .disconnected; case .permissionLost: code = .denied; case .poweredOff: code = .poweredOff }
+        record(token, phase: phase, code: code, priority: 1)
+    }
+    private func record(_ token: UUID, phase: ProbeReadFailureDiagnostic.Phase, code: ProbeReadFailureDiagnostic.Code, priority: Int) {
+        lock.withLock {
+            guard operation == token, priority > self.priority else { return }
+            let elapsed = began.duration(to: .now).components
+            let milliseconds = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
+            value = ProbeReadFailureDiagnostic(phase: phase, errorCode: code,
+                elapsedMilliseconds: Int(min(86_400_000, max(0, milliseconds))))
+            self.priority = priority
+        }
+    }
+    func snapshot() -> ProbeReadFailureDiagnostic? { lock.withLock { value } }
+    private static func code(_ error: any Error) -> ProbeReadFailureDiagnostic.Code {
+        if error is CancellationError { return .cancelled }
+        if let failure = error as? BluetoothFailure {
+            switch failure {
+            case .unavailable: return .unavailable
+            case .denied: return .denied
+            case .poweredOff: return .poweredOff
+            case .disconnected: return .disconnected
+            case .busy: return .busy
+            case .staleGeneration: return .staleGeneration
+            case .invalidGATT: return .invalidGATT
+            case .invalidAuthentication: return .invalidAuthentication
+            case .unexpectedResponse: return .unexpectedResponse
+            case .incompleteWindow: return .incompleteWindow
+            case .responseLimit: return .responseLimit
+            case .unconfirmedWrite: return .unconfirmedWrite
+            }
+        }
+        if let failure = error as? ConnectionIssue {
+            switch failure {
+            case .cancelled: return .cancelled
+            case .connectionTimeout, .authenticationTimeout, .scanTimeout: return .timeout
+            case .permissionDenied: return .denied
+            case .bluetoothOff: return .poweredOff
+            case .busy: return .busy
+            case .staleReply: return .staleReply
+            case .identityChanged: return .identityChanged
+            case .authenticationRejected: return .authenticationRejected
+            case .authenticationNotSent: return .authenticationNotSent
+            case .sendUnknown: return .unconfirmedWrite
+            case .missingCredential: return .missingCredential
+            case .invalidCredential: return .invalidCredential
+            case .invalidReply, .unverifiedFirmware, .firmwareConflict, .identityConflict, .missingSerial, .invalidSerial, .weakIdentityNotPermitted: return .invalidEvidence
+            default: return .other
+            }
+        }
+        if let failure = error as? ProtocolFailure {
+            switch failure {
+            case .malformedFrame: return .malformedFrame
+            case .oversizedBody: return .oversizedBody
+            case .badCRC: return .badCRC
+            case .truncated: return .truncated
+            case .invalidList: return .invalidList
+            case .unknownCount: return .unknownCount
+            case .incompleteList: return .incompleteList
+            case .timeout: return .timeout
+            }
+        }
+        if let failure = error as? TransportFailure {
+            switch failure { case .forbiddenCommand: return .forbiddenCommand; case .invalidRequest: return .invalidRequest; case .busy: return .busy; default: return .unconfirmedWrite }
+        }
+        return .other
+    }
+}
+
 public actor ProbeCredentials {
     private var material: SessionKeyMaterial?
     public init() {}
@@ -25,11 +144,15 @@ public actor ProbeConnectionAdapter: ConnectionAdapter {
     private let radio: any BluetoothRadio
     private let credentials: ProbeCredentials
     private let timings: ProbeTimingRecorder?
+    private let readFailures: ProbeReadFailureCollector
     private var preparationScope: ProbeTimingScope = .batch
     func usePreparationScope(_ id: UUID) { preparationScope = .attempt(id) }
     private var links: [UUID: ProbeLink] = [:]
     public init(radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder? = nil) {
-        self.radio = radio; self.credentials = credentials; self.timings = timings
+        self.radio = radio; self.credentials = credentials; self.timings = timings; self.readFailures = ProbeReadFailureCollector()
+    }
+    init(radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder?, readFailures: ProbeReadFailureCollector) {
+        self.radio = radio; self.credentials = credentials; self.timings = timings; self.readFailures = readFailures
     }
     public func availability() async -> RadioAvailability {
         let scope = preparationScope, value = await radio.availability()
@@ -80,7 +203,7 @@ public actor ProbeConnectionAdapter: ConnectionAdapter {
             let native = try await radio.connect(id: card.id, generation: epoch)
             guard native.generation == epoch else { await native.close(); throw ConnectionIssue.staleReply }
             if let timings, let began { try? await timings.record(.init(scope: scope, phase: .connection, began: began, ended: await timings.now(), succeeded: true)) }
-            let link = ProbeLink(generation: generation, physical: native, card: card, radio: radio, credentials: credentials, timings: timings, timingScope: scope)
+            let link = ProbeLink(generation: generation, physical: native, card: card, radio: radio, credentials: credentials, timings: timings, timingScope: scope, readFailures: readFailures)
             links[generation] = link
             await link.observe()
             return link
@@ -112,6 +235,9 @@ public actor ProbeLink: SessionLink {
     private let credentials: ProbeCredentials
     private let timings: ProbeTimingRecorder?
     private let timingScope: ProbeTimingScope
+    private let readFailures: ProbeReadFailureCollector
+    private var readDiagnosticOperation: UUID?
+    private var readDiagnosticPhase: ProbeReadFailureDiagnostic.Phase = .closeOld
     private var authBegan: Duration?
     private var authFinished = false
     private var physical: (any BluetoothConnection)?
@@ -119,9 +245,9 @@ public actor ProbeLink: SessionLink {
     private var closed = false
     private var reading = false
     private let events = AsyncStream<ConnectionNotice>.makeStream(bufferingPolicy: .bufferingNewest(8))
-    init(generation: UUID, physical: any BluetoothConnection, card: AdvertisedCard, radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder? = nil, timingScope: ProbeTimingScope = .batch) {
+    init(generation: UUID, physical: any BluetoothConnection, card: AdvertisedCard, radio: any BluetoothRadio, credentials: ProbeCredentials, timings: ProbeTimingRecorder? = nil, timingScope: ProbeTimingScope = .batch, readFailures: ProbeReadFailureCollector = ProbeReadFailureCollector()) {
         self.generation = generation; self.physical = physical; self.card = card; self.radio = radio; self.credentials = credentials
-        self.timings = timings; self.timingScope = timingScope
+        self.timings = timings; self.timingScope = timingScope; self.readFailures = readFailures
     }
     public func observe() {
         guard let physical else { return }
@@ -135,6 +261,9 @@ public actor ProbeLink: SessionLink {
     }
     private func notice(_ notice: BluetoothNotice, epoch: UUID) {
         guard !closed, physical?.generation == epoch else { return }
+        if let operation = readDiagnosticOperation {
+            readFailures.noticed(operation, phase: readDiagnosticPhase, kind: notice)
+        }
         let kind: ConnectionNotice.Kind
         switch notice { case .disconnected: kind = .disconnected; case .permissionLost: kind = .permissionLost; case .poweredOff: kind = .bluetoothOff }
         events.continuation.yield(ConnectionNotice(generation: generation, kind: kind))
@@ -174,12 +303,16 @@ public actor ProbeLink: SessionLink {
         try Task.checkCancellation()
         try ReadOnlyCommandPolicy.validate(command: command, body: body)
         guard session.generation == generation, !closed, !reading else { throw ConnectionIssue.notReady }
-        reading = true; defer { reading = false }
+        let diagnosticOperation = readFailures.begin()
+        readDiagnosticOperation = diagnosticOperation; readDiagnosticPhase = .closeOld
+        reading = true
+        defer { reading = false; readDiagnosticOperation = nil }
         observer?.cancel(); observer = nil
         let old = physical; physical = nil
         await old?.close() // real disconnect barrier; native slot stays sealed on timeout
         do {
             try Task.checkCancellation()
+            readDiagnosticPhase = .reconnect
             let radio = self.radio, id = card.id, epoch = UUID()
             let connectionBegan = await timings?.now()
             let next: any BluetoothConnection
@@ -193,6 +326,7 @@ public actor ProbeLink: SessionLink {
             guard next.generation == epoch else { await next.close(); throw ConnectionIssue.staleReply }
             guard !closed else { await next.close(); throw ConnectionIssue.cancelled }
             physical = next
+            readDiagnosticPhase = .reauthenticate
             let keys = try await credentials.keys(), card = self.card
             let facade = PhysicalAuthenticationLink(connection: next)
             let authenticationBegan = await timings?.now()
@@ -205,12 +339,17 @@ public actor ProbeLink: SessionLink {
             }
             try Task.checkCancellation()
             guard !closed, physical?.generation == next.generation else { throw ConnectionIssue.staleReply }
+            readDiagnosticPhase = command == 0x42 ? .readCountWindow : command == 0x43 ? .readListWindow : .readStatusWindow
             observe()
             let result = try await next.readOnlyWindow(command: command, body: body)
             try Task.checkCancellation()
             guard !closed, physical?.generation == next.generation else { throw ConnectionIssue.staleReply }
+            readFailures.succeeded(diagnosticOperation)
             return result
         } catch {
+            // Capture before the coordinator compresses this into interrupted.
+            // A physical-notice fallback outranks cancellation from UI cleanup.
+            readFailures.failed(diagnosticOperation, phase: readDiagnosticPhase, error: error)
             events.continuation.yield(ConnectionNotice(generation: generation, kind: .disconnected))
             await close()
             throw error
