@@ -197,7 +197,9 @@ public actor ProbeBatchCoordinator {
             // only it can publish the final cancelled wall/denominator.
             setState(.cancelled)
         } else if Task.isCancelled {
-            if recoveryInterruption?.owner == owner { setState(.paused(.downloadFailed)) }
+            if recoveryInterruption?.owner == owner {
+                setState(.paused(identityInvalid ? .identityChanged : (selectionInvalid ? .reselectRequired : .downloadFailed)))
+            }
             else { await settleTerminal(.cancelled, at: try? await now()) }
         } else if currentIndex == ledger.items.count {
             let terminal: ProbeBatchState = ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial
@@ -446,12 +448,13 @@ public actor ProbeBatchCoordinator {
         } else { try ledger.retry(id) }
         itemReports.removeValue(forKey: id); launch()
     }
-    private func reserveRecovery(_ intent: RecoveryIntent) throws -> RecoveryLease {
+    private func reserveRecovery(_ intent: RecoveryIntent, expectedCurrent: UUID? = nil) throws -> RecoveryLease {
         guard !cancelled, !Task.isCancelled else { throw ProbeBatchIssue.cancelled }
         guard !identityInvalid, !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard !controlling, state == .running, let worker, let owner = workerOwner,
               let queue, queueOwner == owner, ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.busy }
         let item = ledger.items[currentIndex]
+        guard expectedCurrent == nil || expectedCurrent == item.id else { throw ProbeBatchIssue.invalidSelection }
         guard item.state != .saved else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
         guard [.connecting, .receiving, .awaitingCompletion, .awaitingWindowEnd, .validating].contains(item.state) else { throw ProbeBatchIssue.busy }
         guard ledger.snapshot.unresolvedFailures == 0 else { throw ProbeBatchIssue.busy }
@@ -535,9 +538,17 @@ public actor ProbeBatchCoordinator {
         try validateRecovery(lease, afterClosing: true)
     }
     public func switchImmediately(to id: UUID, confirmed: Bool) async throws -> Bool {
+        try await performImmediateSwitch(to: id, expectedCurrent: nil, confirmed: confirmed)
+    }
+    public func switchImmediately(to id: UUID, expectedCurrent: UUID, confirmed: Bool) async throws -> Bool {
+        try await performImmediateSwitch(to: id, expectedCurrent: expectedCurrent, confirmed: confirmed)
+    }
+    private func performImmediateSwitch(to id: UUID, expectedCurrent: UUID?, confirmed: Bool) async throws -> Bool {
         guard confirmed else { return false }
         guard let target = ledger.items.first(where: { $0.id == id }), target.state == .waiting else { throw ProbeBatchIssue.invalidSelection }
-        let lease = try reserveRecovery(.switchTarget(id))
+        // The lease's item is the confirmed current; every later ownership
+        // validation compares that same item, never a newer observed current.
+        let lease = try reserveRecovery(.switchTarget(id), expectedCurrent: expectedCurrent)
         defer { finishRecovery(lease) }
         let verification: DownloadVerification
         do { verification = try await source.verify(target.request) }
@@ -583,16 +594,38 @@ public actor ProbeBatchCoordinator {
         guard !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
         guard ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.invalidSelection }
         let id = ledger.items[currentIndex].id
-        guard ledger.items[currentIndex].state == .failed else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        let originalState = ledger.items[currentIndex].state
+        try validateSkippableCurrent(id, state: originalState)
         controlling = true; defer { finishControl() }
-        let pauseEnded = try await now(); try await endManualPause(at: pauseEnded)
+        let pauseEnded = try await now()
+        try validateSkippableCurrent(id, state: originalState)
+        try await endManualPause(at: pauseEnded)
+        try validateSkippableCurrent(id, state: originalState)
         let observed = await observe(.before)
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
         guard observed.issue == nil else {
             let issue = observed.issue!; setState(.paused(issue)); pausedAt = lastTime; pausedItem = id
             throw issue
         }
+        try validateSkippableCurrent(id, state: originalState)
+        // Kit's ledger skips failed entries only. This constrained, synchronous
+        // transition emits no new download/report and preserves the cancelled
+        // report/history. It never marks an unsaved entry as saved.
+        if originalState == .cancelled { try ledger.update(id, state: .failed) }
         try ledger.skip(id); currentIndex += 1; launch()
+    }
+    private func validateSkippableCurrent(_ id: UUID, state expected: DownloadItemState) throws {
+        guard !cancelled, !Task.isCancelled else { throw ProbeBatchIssue.cancelled }
+        guard !identityInvalid, !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        guard ledger.items.indices.contains(currentIndex), ledger.items[currentIndex].id == id,
+              ledger.items[currentIndex].state == expected,
+              let report = itemReports[id] else { throw ProbeBatchIssue.invalidSelection }
+        if case .saved = report.report.download { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        if expected == .saved { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        guard expected == .failed || expected == .cancelled else { throw ProbeBatchIssue.invalidSelection }
+        if expected == .cancelled {
+            guard case .cancelled = report.report.download else { throw ProbeBatchIssue.invalidSelection }
+        }
     }
     public func cancel() async {
         if let cancellationTask { await cancellationTask.value; return }

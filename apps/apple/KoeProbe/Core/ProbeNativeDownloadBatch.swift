@@ -17,10 +17,14 @@ public protocol ProbeNativeDownloadRunning: Sendable {
 public protocol ProbeNativeRecoveryControlling: Sendable {
     func cancelCurrentNativeDownload(update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot
     func switchNativeDownload(to id: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot
+    func switchNativeDownload(to id: UUID, expectedCurrent: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot
 }
 public extension ProbeNativeRecoveryControlling {
     func cancelCurrentNativeDownload(update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot { throw ProbeBatchIssue.busy }
     func switchNativeDownload(to id: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot { throw ProbeBatchIssue.invalidSelection }
+    // A legacy runner cannot safely reinterpret a confirmation against its
+    // latest current item. Real Model callers use this bound requirement only.
+    func switchNativeDownload(to id: UUID, expectedCurrent: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot { throw ProbeBatchIssue.invalidSelection }
 }
 public extension ProbeNativeDownloadRunning {
     // Compatibility for old/synthetic runners. Empty means unmeasured, NOT

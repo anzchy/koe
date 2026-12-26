@@ -331,6 +331,9 @@ private actor RecoveryR1DelayedObserver: ProbeNativeDownloadRunning, ProbeNative
     func switchNativeDownload(to id: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
         try await runtime.switchNativeDownload(to: id, confirmed: confirmed, update: update)
     }
+    func switchNativeDownload(to id: UUID, expectedCurrent: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        try await runtime.switchNativeDownload(to: id, expectedCurrent: expectedCurrent, confirmed: confirmed, update: update)
+    }
     func cancelNativeBatch() async { await runtime.cancelNativeBatch() }
     func nativeTimingReport() async -> ProbeTimingReport { await runtime.nativeTimingReport() }
 }
@@ -506,5 +509,53 @@ extension ProbeTargetSwitchTests {
         await batch.cancel()
         #expect(await batch.timings.records().filter { $0.phase == .batchEndToEnd }.count == 1)
         await runtime.disconnect()
+    }
+}
+
+extension ProbeTargetSwitchTests {
+    @Test func repeatedModelSwitchKeepsOriginalMonitorAndCanControlEachReceivingTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("probe-r1-switch-twice-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = RecoveryR2Clock(), harness = RecoveryR2Harness()
+        let runtime = try ProbeRuntime(radio: RecoveryR2Radio(harness: harness, clock: clock, count: 4), clock: clock)
+        let model = recoveryR2Model(runtime, list: try await recoveryR2Read(runtime), root: root)
+        let bytes = try recoveryR2Payload()
+        model.start(); try await harness.transfer(1).complete(bytes)
+        let old = await harness.transfer(2)
+        await clock.advance(.seconds(1)); try await old.partial(bytes)
+        await recoveryR2Wait { model.progress?.items[1].received == 16 }
+        let thirdID = try #require(model.progress?.items[2].id), fourthID = try #require(model.progress?.items[3].id)
+        let saved = try recoveryR2Saved(model.reports.first), savedBytes = try Data(contentsOf: saved.location)
+        #expect(model.requestImmediateSwitch(to: fourthID))
+        let firstDone = RecoveryR1Signal<Bool>()
+        let firstSwitch = Task { let value = await model.confirmImmediateSwitch(); await firstDone.publish(value); return value }
+        let fourth = await harness.transfer(3)
+        #expect(fourth.request.originalName == "sample-4")
+        await clock.advance(.seconds(1)); try await fourth.partial(bytes)
+        await recoveryR2Wait { model.progress?.items.first(where: { $0.id == fourthID })?.received == 16 }
+        let firstAccepted = try? await recoveryR1Within { try await firstDone.wait() }
+        #expect(firstAccepted == true)
+        let requestedAgain = model.requestImmediateSwitch(to: thirdID)
+        #expect(requestedAgain)
+        guard firstAccepted == true, requestedAgain else {
+            await model.cancel(); _ = await firstSwitch.value; return
+        }
+        let secondDone = RecoveryR1Signal<Bool>()
+        let secondSwitch = Task { let value = await model.confirmImmediateSwitch(); await secondDone.publish(value); return value }
+        let third = await harness.transfer(4)
+        #expect(third.request.originalName == "sample-3")
+        await clock.advance(.seconds(1)); try await third.partial(bytes)
+        await recoveryR2Wait { model.progress?.items.first(where: { $0.id == thirdID })?.received == 16 }
+        let secondAccepted = try? await recoveryR1Within { try await secondDone.wait() }
+        #expect(secondAccepted == true && model.canStopCurrentDownload)
+        guard secondAccepted == true else {
+            await model.cancel(); _ = await firstSwitch.value; _ = await secondSwitch.value; return
+        }
+        try await old.lateGarbage(); try await fourth.lateGarbage(); try await third.complete(bytes)
+        await model.waitUntilSettled()
+        #expect(model.batchState == .partial && model.progress?.completedCount == 2 && model.progress?.cancelledCount == 2)
+        #expect(await harness.count() == 4)
+        #expect(try recoveryR2FormalFiles(root).count == 2 && Data(contentsOf: saved.location) == savedBytes)
+        await model.cancel(); _ = await firstSwitch.value; _ = await secondSwitch.value
     }
 }

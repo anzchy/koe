@@ -8,7 +8,7 @@ import KoeDownload
 @main struct KoeProbeApp: App {
     @State private var model = ProbeModel(runtime: try? ProbeRuntime(radio: CoreBluetoothRadio()))
     @State private var showingSwitchConfirmation = false
-    @State private var confirmingSwitch = false
+    @State private var switchConfirmationOperation: UUID?
     var body: some Scene {
         WindowGroup("KoeProbe · 清单与显式授权下载") {
             ScrollView {
@@ -69,7 +69,7 @@ import KoeDownload
                                 if item.state == .waiting {
                                     Button("立即切换到条目 \(index + 1)") {
                                         if model.download.requestImmediateSwitch(to: item.id) {
-                                            confirmingSwitch = false; showingSwitchConfirmation = true
+                                            switchConfirmationOperation = nil; showingSwitchConfirmation = true
                                         }
                                     }.disabled(!model.download.canRequestImmediateSwitch(to: item.id))
                                 }
@@ -97,17 +97,20 @@ import KoeDownload
                     get: { showingSwitchConfirmation && model.download.pendingSwitchTarget != nil },
                     set: {
                         showingSwitchConfirmation = $0
-                        if !$0, !confirmingSwitch { model.download.cancelImmediateSwitchConfirmation() }
+                        if !$0, switchConfirmationOperation == nil { model.download.cancelImmediateSwitchConfirmation() }
                     }
                 )) {
                     Button("确认取消当前项并切换", role: .destructive) {
                         // Capture confirmation before SwiftUI dismisses the
                         // dialog; dismissal must not race away the pending ID.
-                        confirmingSwitch = true
-                        Task { _ = await model.download.confirmImmediateSwitch(); confirmingSwitch = false }
+                        let operation = UUID(); switchConfirmationOperation = operation
+                        Task {
+                            _ = await model.download.confirmImmediateSwitch()
+                            if switchConfirmationOperation == operation { switchConfirmationOperation = nil }
+                        }
                     }
                     Button("保持当前下载", role: .cancel) {
-                        confirmingSwitch = false; model.download.cancelImmediateSwitchConfirmation()
+                        switchConfirmationOperation = nil; model.download.cancelImmediateSwitchConfirmation()
                     }
                 } message: {
                     if let id = model.download.pendingSwitchTarget,

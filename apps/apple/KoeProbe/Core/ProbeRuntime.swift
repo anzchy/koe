@@ -309,15 +309,21 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         }
     }
     public func cancelCurrentNativeDownload(update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        try await recoverNativeBatch(update: update) { batch in try await batch.cancelCurrentDownload() }
+        try await recoverNativeBatch(waitForSettlement: true, update: update) { batch in try await batch.cancelCurrentDownload() }
     }
     public func switchNativeDownload(to id: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
         guard confirmed else { throw ProbeBatchIssue.invalidSelection }
-        return try await recoverNativeBatch(update: update) { batch in
+        return try await recoverNativeBatch(waitForSettlement: false, update: update) { batch in
             guard try await batch.switchImmediately(to: id, confirmed: true) else { throw ProbeBatchIssue.invalidSelection }
         }
     }
-    private func recoverNativeBatch(update: @escaping @Sendable (ProbeBatchEvent) async -> Void,
+    public func switchNativeDownload(to id: UUID, expectedCurrent: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        guard confirmed else { throw ProbeBatchIssue.invalidSelection }
+        return try await recoverNativeBatch(waitForSettlement: false, update: update) { batch in
+            guard try await batch.switchImmediately(to: id, expectedCurrent: expectedCurrent, confirmed: true) else { throw ProbeBatchIssue.invalidSelection }
+        }
+    }
+    private func recoverNativeBatch(waitForSettlement: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void,
                                     action: @escaping @Sendable (ProbeBatchCoordinator) async throws -> Void) async throws -> ProbeBatchSnapshot {
         guard nativeRecoveryOperation == nil, nativeBatchCancellation == nil,
               let batch = nativeBatch, let context = nativeContext else { throw ProbeBatchIssue.busy }
@@ -328,10 +334,15 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         // not wait for or interrupt its otherwise unchanged transfer.
         try await action(batch)
         try validateNativeRecovery(operation, authorization: authorization, batch: batch)
-        await batch.waitUntilSettled()
-        try validateNativeRecovery(operation, authorization: authorization, batch: batch)
-        await waitForNativeWork(owning: operation)
-        try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        if waitForSettlement {
+            await batch.waitUntilSettled()
+            try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+            await waitForNativeWork(owning: operation)
+            try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        }
+        // A successful switch has already drained its captured old worker and
+        // launched the target. Keep the original monitor/observer alive; this
+        // control owns only its handoff, not the replacement worker's lifetime.
         let result = await batch.snapshot()
         try validateNativeRecovery(operation, authorization: authorization, batch: batch)
         await update(.progress(result))

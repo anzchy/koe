@@ -40,8 +40,9 @@ struct ProbeDownloadDisplayClock: Sendable {
     private var token = UUID()
     private var businessRevision: UInt64 = 0
     private var recoveryBusy = false
+    private var recoveryOperation: UUID?
     private var pendingSettlement: ProbeBatchSnapshot?
-    private enum RecoveryRequest: Sendable { case stopCurrent, switchTarget(UUID) }
+    private enum RecoveryRequest: Sendable { case stopCurrent, switchTarget(UUID, expectedCurrent: UUID) }
     @ObservationIgnored private var recoveryTask: Task<Bool, Never>?
     private var lastNumbersAt: Duration?
     @ObservationIgnored private var pendingProgress: DownloadBatchSnapshot?
@@ -139,21 +140,22 @@ struct ProbeDownloadDisplayClock: Sendable {
     }
     public func cancelImmediateSwitchConfirmation() { pendingSwitchTarget = nil; pendingSwitchCurrent = nil }
     public func confirmImmediateSwitch() async -> Bool {
-        guard let id = pendingSwitchTarget, pendingSwitchCurrent == currentItemID else {
+        guard let id = pendingSwitchTarget, let expectedCurrent = pendingSwitchCurrent, expectedCurrent == currentItemID else {
             cancelImmediateSwitchConfirmation(); return false
         }
         cancelImmediateSwitchConfirmation()
         guard canRequestImmediateSwitch(to: id) else { return false }
-        return await performRecovery(.switchTarget(id))
+        return await performRecovery(.switchTarget(id, expectedCurrent: expectedCurrent))
     }
     public func cancelCurrentDownload() async -> Bool {
         guard canStopCurrentDownload else { return false }
-        pendingSwitchTarget = nil
+        cancelImmediateSwitchConfirmation()
         return await performRecovery(.stopCurrent)
     }
     private func performRecovery(_ request: RecoveryRequest) async -> Bool {
         guard active, !recoveryBusy, let provider = runtime as? any ProbeNativeRecoveryControlling else { return false }
         let operation = token, revision = businessRevision
+        let control = UUID(); recoveryOperation = control
         recoveryBusy = true; busy = true; pendingSettlement = nil
         invalidateConnectionDiagnostic()
         timingRevision &+= 1; timingTask?.cancel(); timingFlush?.cancel(); timingFlush = nil
@@ -165,18 +167,29 @@ struct ProbeDownloadDisplayClock: Sendable {
                 }
                 switch request {
                 case .stopCurrent: result = try await provider.cancelCurrentNativeDownload(update: update)
-                case .switchTarget(let id): result = try await provider.switchNativeDownload(to: id, confirmed: true, update: update)
+                case .switchTarget(let id, let expectedCurrent):
+                    result = try await provider.switchNativeDownload(to: id, expectedCurrent: expectedCurrent, confirmed: true, update: update)
                 }
-                guard !Task.isCancelled, let self, token == operation, businessRevision == revision else { return false }
-                recoveryBusy = false; recoveryTask = nil; pendingSettlement = nil
-                // Seal the running monitor's eventual result. Its events were
-                // valid during recovery; only the final control owner settles.
-                businessRevision &+= 1
-                settled(result, operation: operation, revision: businessRevision)
+                guard !Task.isCancelled, let self, token == operation, businessRevision == revision,
+                      recoveryOperation == control else { return false }
+                let pending = pendingSettlement
+                recoveryBusy = false; recoveryTask = nil; recoveryOperation = nil; pendingSettlement = nil
+                switch request {
+                case .stopCurrent:
+                    // Stop joins the old Runtime monitor before exposing retry.
+                    businessRevision &+= 1
+                    settled(result, operation: operation, revision: businessRevision)
+                case .switchTarget:
+                    // The original task still owns events and final settlement
+                    // for the new worker. Do not clear it or seal its revision.
+                    if let pending { settled(pending, operation: operation, revision: revision) }
+                    else { busy = task != nil }
+                }
                 return true
             } catch {
-                guard let self, token == operation, businessRevision == revision else { return false }
-                recoveryBusy = false; recoveryTask = nil
+                guard let self, token == operation, businessRevision == revision,
+                      recoveryOperation == control else { return false }
+                recoveryBusy = false; recoveryTask = nil; recoveryOperation = nil
                 if let result = pendingSettlement {
                     pendingSettlement = nil; businessRevision &+= 1
                     settled(result, operation: operation, revision: businessRevision)
@@ -203,6 +216,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         let previous = task
         let previousRecovery = recoveryTask
         token = UUID(); businessRevision &+= 1; pendingSwitchTarget = nil; pendingSettlement = nil
+        recoveryOperation = nil
         recoveryBusy = true; previousRecovery?.cancel()
         invalidateConnectionDiagnostic(); busy = true; previous?.cancel(); flush?.cancel(); flush = nil
         let cleanup = Task { [self] in
@@ -313,6 +327,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         case .itemState(let id, let state): itemStates[id] = state; return
         case .auditing(let id, let point):
             currentItemID = id
+            if pendingSwitchTarget != nil, pendingSwitchCurrent != id { cancelImmediateSwitchConfirmation() }
             switch point {
             case .before: status = "正在逐条核对下载前完整清单；未核对通过不发下载请求"
             case .after: status = "本机副本已保存，正在核对下载后卡上留存"
@@ -390,7 +405,7 @@ struct ProbeDownloadDisplayClock: Sendable {
             // No recoverable paused batch was returned. Expire its authority and
             // queued presentation callbacks before permitting another read/start.
             token = UUID(); businessRevision &+= 1; pendingSwitchTarget = nil; pendingSettlement = nil
-            recoveryBusy = false; recoveryTask?.cancel(); recoveryTask = nil
+            recoveryBusy = false; recoveryOperation = nil; recoveryTask?.cancel(); recoveryTask = nil
             invalidateConnectionDiagnostic(); flush?.cancel(); flush = nil
             pendingProgress = nil; lastNumbersAt = nil
             active = false; batchState = .idle
@@ -401,7 +416,11 @@ struct ProbeDownloadDisplayClock: Sendable {
             requestTiming(operation: token)
             return
         }
-        if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
+        let hasSavedCurrent = reports.contains { report in
+            guard report.id == currentItemID else { return false }
+            if case .saved = report.report.download { return true }; return false
+        }
+        if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded, hasSavedCurrent { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
         else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
         finishNumbers(operation: operation)
         requestConnectionDiagnostic(operation: operation)
