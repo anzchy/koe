@@ -159,3 +159,16 @@ xcodebuild -project /private/tmp/koe16-integration-r1.PsqBo2/project/KoeProbe.xc
 | `git diff --check` | 通过 |
 
 本轮独立日志目录：`/private/tmp/koe-22-r3-3qmqpjon/`，分别保留 red、kit-tests、probe-tests、app-build 和 ios 日志。实际 Xcode 27.3 / Swift 6.4.4；没有声称在真实 26 OS/SDK 运行。未接触硬件、凭证或录音，未启动 app、实例化真实 manager、暂存、提交或推送。原 #15 现场验收仍待执行，不关闭。
+
+## #17 离线性能实验数据模块
+
+`ProbePerformanceExperiment` 只做预检、交替数据计划、记录和比较，不运行下载、不提供 B/C enable 入口。默认 A。当前同连接单窗口和缺少独立流归属的条件下，B/C 在发送优化请求前因证据不足安全退出；attempt 标识不能证明独立通道。这不判定硬件永久不支持。
+
+本轮实现与合成测试、真实中断验收、真实 A/B/C 实验分别记录。真实操作均需各自明确授权；#16/P0 的历史时间不能代替 #17 同轮至少三次 A。完整规则及待验清单见 [#17 验证记录](../../../docs/validation/ticket17-recovery-and-performance.md)。测试数量和结果以对应版本的实际构建日志为准；上方历史表格仅描述标注轮次。
+
+```sh
+swift test --disable-sandbox --disable-automatic-resolution --package-path apps/apple/KoeProbe --filter '^KoeProbeTests[.]ProbePerformanceExperimentTests/'
+swift test --disable-sandbox --disable-automatic-resolution --package-path apps/apple/KoeProbe --filter '^KoeProbeTests[.]ProbePerformance(Ledger|Overlap)Tests/'
+```
+
+以上入口仅使用合成数据；性能记录携带不可变条目报告的进程内私有数据，不能直接 stringify、序列化或写入日志。对外只使用脱敏上下文、计时与聚合结论，合成重叠不能称为设备并行。
