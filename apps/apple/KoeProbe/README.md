@@ -1,59 +1,87 @@
-# KoeProbe：#15 Mac 只读清单验证
+# KoeProbe：只读清单与显式授权下载验证
 
-本票离线实现，**真卡基础验收待执行，#15 不可关闭**。没有运行 CoreBluetooth 扫描、连接、权限弹窗或本应用。Python 历史与合成结果不能替代 Swift 真卡证据；当次清单漏项、部分覆盖或未知计数均不放行。父票至少 6 条的 Swift 真卡跨批核对也仍待验收。
+本树已集成 #15 原生只读路径及 #16 的批次协调器、原生下载 source、Runtime 和 UI。**实现、编译和合成测试不代表真卡验收通过**：#15 当次真卡完整清单、父票至少 6 条 Swift 跨批证据、#16 一短一长同源 Python/Swift 对照、真实留存及现场 TCC/回调时序仍待另行明确授权验收。本次集成只离线实现与构建，不启动应用、模拟器或蓝牙，不读取真实凭证或录音，不真实下载。
 
-## 边界与归属
+## 当前能力与授权边界
 
-- `KoeTransport/CoreBluetooth` 只有字节、平台对象及物理连接代次，不依赖 KoeSession 或 UI；构造函数不创建 CBCentralManager。
-- `Core` 薄适配层复用 SessionCoordinator 的发现、候选选择、认证与身份校验，以及 RecordingListing 的独立计数、分页、漂移和完整性检查。不修改 KoeSession 公共接口，不实现下载。
-- `App` 仅 UI 状态在 MainActor 更新；可测的 `ProbeModel` 在 Probe 核心包中，不构造真实 radio。启动只订阅内存状态，必须点击用户操作按钮才会访问蓝牙；搜索前确认本人设备可用及手机官方 App 断开。连接前仍需另行通知并取得当次实卡授权。
-- 用户通过两个 SecureField 显式提供当次设备凭证与传输层配置，各 16 字节十六进制。只在进程内使用，开始连接时清空输入框，连接失败、会话异常或断开后清除配置。没有 `.env`、旧客户端、Keychain 或凭证文件回退；没有 OSLog/print 私人字段，也不把系统 NSError 文本显示为业务错误。
-- 扫描采用 SessionCoordinator 单一 15 秒截止。适配器即时报告启动/发现并响应取消，不另起满窗定时器。授权等待与扫描初始化分别处理。每窗新 CBCentralManager；旧 manager 的回调按对象归属排除，不能用新扫描代次重贴标签。
-- 每个物理连接使用独立 peripheral delegate、不可变 generation、严格 GATT 服务/特征与对象身份检查。9002 只接收等待中的 16B 认证响应，9102 在同一物理代次使用连续解析器，窗外和窗内均先完整校验长度、CRC 与资源限额。只有已知主动 `0x0140`/`0x0150` 忽略且不计为请求响应、不进入 Listing；未知命令、0545、下载帧、错通道、坏帧、截断、超限或错代次仍停止，不能过滤成成功。
-- 控制发送前执行 ReadOnlyCommandPolicy，只允许既有存储/状态读及有界清单；不提供任意写入口。对时、下载、删除、清空、升级和上传均没有可执行路径。认证使用现有 SessionAuthenticator 与系统组件，不变更算法。
-- 没有已证实的清单结束标记。原生驱动收集固定 **3 秒完整响应窗**，不会在第一帧或短暂安静时提前结束；同一物理代次最多 16 帧、32768B body（含被忽略的主动通知），所有响应（含迟到错误）都参与判定。第二次控制请求不能复用该物理连接。3 秒是工程收集窗，不能证明窗外永无迟到通知；因此后续请求需要关闭旧连接并跨过真实 OS 断连回调屏障。
-- ProbeLink 区分逻辑会话租约与物理连接代次。每次计数/清单请求先关闭旧物理连接，再建立新连接、正常认证并复核同一 SN。确认新物理包代次后才交给已验证的共享层；旧监听在主动关闭前解绑。物理连接 30 秒、认证 10 秒保护；Listing 每请求 60 秒故障保护容纳上述阶段，不改变扫描的 15 秒契约。旧槽 closing 时，下一次连接在其自身 30 秒预算内可取消地等实际断连屏障，不用 busy 消耗重试。OS 断连 5 秒无回调时，退休整个旧 manager 所有权、清空槽/发现对象/等待者/通知并隔离旧 peripheral。下一次尝试必须使用新 manager 按已选平台 token 取回不同的 peripheral 对象，再正常认证并复核 SN；旧对象绝不重贴代次。每次新扫描开始前即清空旧发现对象和重连 token。
-- 存储响应严格要求 12B；首 4B 是独立计数，中 4B 是可用 KiB，末 4B **含义未知**。未知值不表示正在录音或空闲，也不构成下载授权。
-- 本票没有导出或保存录音功能。窗口只显示本次临时代号、时间、大小、独立总数与覆盖范围；不显示 SN、平台地址或原始报文。
+- 搜索、连接、认证和列清单仍是独立的只读流程，**列清单不构成下载授权**。构造 CoreBluetoothRadio 不创建 CBCentralManager，启动状态订阅不会扫描或自动连接；只有明确用户操作才进入平台操作。
+- 下载必须基于当次完整清单，明确选择所选卡上录音，并分别确认目标与输出目录后点击开始。部分、未知计数、漏项、会话/身份或清单证据不符均不放行；临时代号、平台 UUID 和清单序号不作为录音长期身份。
+- 下载走独立窄能力 API，按既有 P0 请求格式发送所选原文件名；不开放任意控制写。旧 ReadOnlyCommandPolicy、ProbeLink 只读入口及其反例保持原边界，不因增加下载而允许下载命令进入旧只读路径。不会自动下载或自动重发，不执行自动对时、删除、清卡、升级或上传。
+- 每次物理连接严格校验 GATT 服务、特征、通知通道、不可变 generation 和对象归属，正常认证并复核同一 SN。原生响应绑定物理代次与下载 attempt，旧对象不重贴代次。关闭需跨过真实断连或旧 manager 退休/隔离屏障，下一条不能抢跑。
+- 原有控制请求仍使用固定 3 秒完整响应窗及 16 帧、32768 B 正文预算；长度、CRC、推送及迟到错误检查保持。下载音频流不套用控制窗的 3 秒总时限：单帧正文仍受 8192 B 上限保护，KoeDownload 按有效字节执行停滞与完成信号期限、覆盖/Ogg/内容校验和安全落盘。5 秒无 OS 断连回调的隔离退役是关闭屏障，不是音频传输总时限。
+- ProbeBatchCoordinator 按每条下载前、下载后及再次重连后的完整清单核对顺序放行；核对通过前不启动下一条。下载结果与卡上留存状态分别记录，留存异常保留本机完整副本和观察，不推定删除原因，要求重新检查卡片。已保存但留存待确认时只重查清单，不重复下载。
+- 两个 SecureField 只接收本次显式提供的设备凭证和传输层配置，各 16 字节十六进制。普通只读会话失败或断开会清除配置；另行确认的下载批次只在进程内持有其正常重认证所需材料，批次结束或取消后清除。没有 .env、旧客户端、Keychain 或凭证文件回退，不落盘，不把凭证、SN、原始报文、录音正文或系统 NSError 文本写入日志。
+- UI 只在 MainActor 更新，选择、授权目标、目录、单条与整批有效字节进度和结果均显式呈现。剩余时间无法可靠估算时不显示。仅字节达到 100% 不等于校验、保存或留存通过。
+- 存储响应要求完整 12 B，首 4 B 为独立计数，中 4 B 为可用 KiB；末 4 B **含义未知**。未知尾字段不表示空闲或正在录音，不能代替本人停录确认或构成下载授权。
 
-## 构建与离线验证
+## 本树合成验证与正式构建
 
-已存在的本机工具：XcodeGen 2.44.1、Xcode 27.3 (27C47)、Swift 6.4.4。实际使用 SDK 27.3、iOS 26.0 Simulator target；未验证实际 macOS/iOS 26 系统或 SDK 26。全程不启动应用或模拟器。
-
-在仓库根设置一个新私有临时目录作为 `BUILD_ROOT`，生成物不入库：
+从仓库根运行；只使用仓库公开合成契约与私有临时输出。KoeProbe 的本地包依赖显式链接已有 KoeSession、KoeTransport、KoeProtocol、KoeDownload 产品，不需要下载外部依赖。当前 Info.plist 与 XcodeGen spec 的用途声明必须一致，准确说明只有另行显式授权目标和目录后才下载所选录音；集成后不再使用“当前实现不会下载”的旧用途声明。
 
 ```sh
-BUILD_ROOT=$(mktemp -d /private/tmp/koe-probe-build.XXXXXX)
-mkdir -p "$BUILD_ROOT/project"
-xcodegen generate --spec apps/apple/project.yml --project "$BUILD_ROOT/project"
-ln -s "$PWD/apps/apple/KoeProbe" "$BUILD_ROOT/project/KoeProbe"
-ln -s "$PWD/apps/apple/KoeKit" "$BUILD_ROOT/project/KoeKit"
-xcodebuild -project "$BUILD_ROOT/project/KoeProbe.xcodeproj" -scheme KoeProbe \
+swift test --disable-sandbox --package-path apps/apple/KoeKit
+swift test --disable-sandbox --package-path apps/apple/KoeProbe
+swift build --disable-sandbox --package-path apps/apple/KoeKit \
+  --scratch-path apps/apple/KoeKit/.build/ios-integration16 \
+  --triple arm64-apple-ios26.0-simulator \
+  --sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)"
+```
+
+`--disable-sandbox` 仅关闭 SwiftPM 自己的嵌套清单/宏构建沙箱；不扩大外层文件、设备或网络权限。它不能代替 Xcode 工程构建。正式 Mac 应用必须使用现有 XcodeGen spec 和 xcodebuild；不得把单独 swiftc 链接当成该工程构建通过。
+
+```sh
+KOE_BUILD_ROOT=$(mktemp -d /private/tmp/koe16-integration.XXXXXX)
+mkdir -p "$KOE_BUILD_ROOT/project"
+xcodegen generate --spec apps/apple/project.yml --project "$KOE_BUILD_ROOT/project"
+ln -s "$PWD/apps/apple/KoeProbe" "$KOE_BUILD_ROOT/project/KoeProbe"
+ln -s "$PWD/apps/apple/KoeKit" "$KOE_BUILD_ROOT/project/KoeKit"
+xcodebuild -project "$KOE_BUILD_ROOT/project/KoeProbe.xcodeproj" -scheme KoeProbe \
   -configuration Debug -destination 'platform=macOS' \
-  -derivedDataPath "$BUILD_ROOT/derived" -clonedSourcePackagesDirPath "$BUILD_ROOT/packages" \
-  -packageCachePath "$BUILD_ROOT/cache" -disablePackageRepositoryCache \
-  -disableAutomaticPackageResolution -skipPackageUpdates build CODE_SIGNING_ALLOWED=NO
+  -derivedDataPath "$KOE_BUILD_ROOT/derived" \
+  -clonedSourcePackagesDirPath "$KOE_BUILD_ROOT/packages" \
+  -packageCachePath "$KOE_BUILD_ROOT/cache" -disablePackageRepositoryCache \
+  -disableAutomaticPackageResolution -skipPackageUpdates \
+  build CODE_SIGNING_ALLOWED=NO
 ```
 
-Xcode 的 SwiftPM 清单缓存可能仍写系统缓存；受限沙箱下需要正常构建审批，不能通过修改权限或宿主来绕过。只有本地包依赖，不需要下载依赖。
+如 Xcode 仍需写系统 SwiftPM 清单缓存，按运行环境正常申请构建权限；不修改系统缓存权限、宿主或签名环境绕过。审批入口不可用或拒绝时，准确记录 BLOCKED，不以其他构建结果冒充正式应用构建成功。产物存在时只静态读回 bundle 用途声明、最低系统版本及本地产品链接，不启动产物。
 
-本轮执行的验证入口（Swift 使用私有 scratch/cache/config/security 路径、`--disable-automatic-resolution --disable-sandbox -Xswiftc -strict-concurrency=complete`；外层文件系统沙箱仍有效）：
+## 2026-12-25 本树集成 R1 实际结果
+
+基线 `e6953bd8ef1d421e2de559f33e832e8aba575cd2`，分支 `task/16-integration-r1`。只同步用途与说明，不改产品标准、库逻辑、包依赖或旧测试。本树已经包含两位实现者的文件；以下 Probe 测试直接运行本树包，没有使用私有 API 镜像。
+
+| 验证 | 实际结果 |
+|---|---|
+| `swift test --disable-sandbox --disable-automatic-resolution --package-path apps/apple/KoeKit` | 205 项、62 套件通过 |
+| `swift test --disable-sandbox --disable-automatic-resolution --package-path apps/apple/KoeProbe` | 50 项、18 套件通过；既有只读及本轮集成合成验证均保留 |
+| `swift build --disable-sandbox --disable-automatic-resolution --package-path apps/apple/KoeKit --scratch-path apps/apple/KoeKit/.build/ios-integration16 --triple arm64-apple-ios26.0-simulator --sdk <实际 iPhoneSimulator27.3.sdk 路径>` | 共享包编译通过；目标 26.0、SDK 27.3，未启动模拟器 |
+| XcodeGen 2.44.1 生成现有工程 | 通过；本地项目引用 KoeProbeCore，Core 包声明既有 KoeSession/KoeTransport/KoeProtocol/KoeDownload 产品 |
+| 正式 `xcodebuild … build CODE_SIGNING_ALLOWED=NO` | **BLOCKED，退出 74**：无法写入系统 SwiftPM `manifests/ManifestLoading/koeprobe.dia`（Operation not permitted），在包解析阶段停止 |
+| Info.plist 与 project.yml 用途声明、生成工程及产品依赖静态核对 | 通过；两处用途完全一致，bundle ID、最低系统设置和已有本地产品未改 |
+| 新应用 bundle 用途及实际链接核对 | **BLOCKED**：该次正式构建没有生成 .app，不能用旧产物、测试 bundle 或单独 swiftc 结果替代 |
+| 三文件范围、历史 #15/#22 文本原样保留、`git diff --check` | 通过 |
+
+实际 Swift 6.4.4、Xcode 27.3 (27C47)、macOS 27.0.1 (26A434)、SDK 27.3。部署目标 26.0 的编译不等于在 26.x 系统或 SDK 上执行。没有运行应用、扫描/连接设备或真实下载，没有读取真实凭证或录音。
+
+原始日志和静态核对回执位于 `/private/tmp/koe16-integration-r1.PsqBo2/`：`xcodebuild.log`、`kit-tests.log`、`probe-tests.log`、`ios-build.log`、各命令 `.status` 以及 `static-verification.json`。此会话审批策略为 `never`，没有提权请求入口，未修改系统权限或宿主绕过。Delegator 已收到失败状态，将在停写交接后另用正常沙箱审批独立执行正式工程构建；本轮不继续重试。
+
+本轮完整正式构建命令（工程已由上文 XcodeGen 生成）：
 
 ```sh
-swift test --package-path apps/apple/KoeKit
-swift test --package-path apps/apple/KoeProbe
-swift run --package-path apps/apple/KoeCLI KoeCLI contracts/p0/v1/receive.json
-swift build --package-path apps/apple/KoeKit --triple arm64-apple-ios26.0-simulator --sdk <本机 iPhoneSimulator SDK>
-python3.12 -B -m unittest discover -s tests -v
-python3.12 -B tools/ci/check_contracts.py
-git diff --check
+xcodebuild -project /private/tmp/koe16-integration-r1.PsqBo2/project/KoeProbe.xcodeproj \
+  -scheme KoeProbe -configuration Debug -destination 'platform=macOS' \
+  -derivedDataPath /private/tmp/koe16-integration-r1.PsqBo2/derived \
+  -clonedSourcePackagesDirPath /private/tmp/koe16-integration-r1.PsqBo2/packages \
+  -packageCachePath /private/tmp/koe16-integration-r1.PsqBo2/cache \
+  -disablePackageRepositoryCache -disableAutomaticPackageResolution -skipPackageUpdates \
+  build CODE_SIGNING_ALLOWED=NO
 ```
 
-合成替身覆盖权限拒绝、两次扫描初始化超时、断链与显式重连、独立计数 8 与窗口 1–5/6–8 完整一致、每请求新物理代次并重新认证、SN 改变/旧包代次在只读请求发送前停止、迟到错误、完整收集窗、CRC/截断/帧与字节限额及破坏性命令拒绝。不会实例化或调用真实 radio 的扫描/连接方法。
+## 尚未执行的现场验收
 
-## 保留的真卡验收
+操作设备前须另行明确授权，并确认本人设备、停录状态、手机官方 App 已断开、样本和范围。没有本次真卡列全证据前不关闭 #15，父票 ≥6 条跨批仍独立必验。#16 真卡下载、同源字节/SHA-256/整段解码、下载后及重连后留存、真实 TCC 和原生时序未执行；旧原件缺失时须按 Q20 另行授权重建同源基准，工具限制不能降低完整性要求。真实 26.x OS/SDK 与实机性能也不能由更高版本 SDK 的部署目标编译推定通过。
 
-用户稍后明确授权、先通知后再连接本人设备；手机官方 App 断开并避免自动同步。核对本次固件/身份、独立总数稳定与全部分段覆盖，仅记录脱敏状态。原生 GATT、回调时序、TCC 授权/拒绝、独立窗口实际启动以及真实断链重连均需现场验收；编译和合成替身不代表这些已经通过。没有本次 Swift 列全真卡清单证据前保持 #15 开放；父票 ≥6 条跨批条件单独保留。没有任何音频下载授权。
+以下 #15 / #22 记录属于当时仅只读版本的历史结果。“不实现下载”“没有音频下载授权”等历史语义仅描述相应历史轮次，不追认本轮任何设备授权，也不取消当前只读入口的限制。
 
 ## 历史 #15 首轮离线结果（基线 f8c3a0b9f4ae5a7909046912b30dedd04e494a83）
 
