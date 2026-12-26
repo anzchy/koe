@@ -17,6 +17,9 @@ public final class CoreBluetoothRadio: BluetoothRadio, Sendable {
     public func connect(id: UUID, generation: UUID) async throws -> any BluetoothConnection {
         try await driver.connect(id: id, generation: generation)
     }
+    public func connectionDiagnostic(for generation: UUID) async -> BluetoothConnectionDiagnostic? {
+        driver.connectionDiagnostic(for: generation)
+    }
 }
 
 private final class NativeConnection: BluetoothConnection, Sendable {
@@ -53,6 +56,7 @@ private final class PeripheralDelegate: NSObject, CBPeripheralDelegate {
 private final class NativeState: BluetoothOwnedConnection {
     let peripheral: CBPeripheral
     let generation: UUID
+    let diagnosticToken: UUID?
     let delegate: PeripheralDelegate
     let pending = BluetoothConnectionWaiters()
     var notices: (stream: AsyncStream<BluetoothNotice>, continuation: AsyncStream<BluetoothNotice>.Continuation) { pending.notices }
@@ -78,8 +82,8 @@ private final class NativeState: BluetoothOwnedConnection {
     var closers: [CheckedContinuation<Void, Never>] {
         get { pending.closers } set { pending.closers = newValue }
     }
-    init(_ peripheral: CBPeripheral, generation: UUID, driver: BluetoothDriver, acquisition: CheckedContinuation<any BluetoothConnection, any Error>) {
-        self.peripheral = peripheral; self.generation = generation
+    init(_ peripheral: CBPeripheral, generation: UUID, driver: BluetoothDriver, acquisition: CheckedContinuation<any BluetoothConnection, any Error>, diagnosticToken: UUID?) {
+        self.peripheral = peripheral; self.generation = generation; self.diagnosticToken = diagnosticToken
         delegate = PeripheralDelegate(generation, driver: driver)
         control = BluetoothControlReceiver(generation: generation)
         self.acquisition = acquisition
@@ -109,6 +113,9 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
     // Value-only permission to reconnect the selected candidate after a manager
     // retirement; never carries an old CBPeripheral into the new manager.
     private var reconnectIDs: Set<UUID> = []
+    func connectionDiagnostic(for generation: UUID) -> BluetoothConnectionDiagnostic? {
+        lifecycle.connectDiagnostics.snapshot(for: generation)
+    }
     private static let suffix = "-0000-1000-8000-57616C6B697A"
     private static func uuid(_ short: String) -> CBUUID { CBUUID(string: "0000" + short + suffix) }
     private func manager() -> CBCentralManager {
@@ -218,29 +225,46 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
         scanReport?(.discovered(generation, card))
     }
     func connect(id: UUID, generation: UUID) async throws -> any BluetoothConnection {
-        try Task.checkCancellation()
+        let diagnostics = lifecycle.connectDiagnostics
+        let token = diagnostics.begin(generation: generation)
+        do { try Task.checkCancellation() }
+        catch { diagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: error); throw error }
         let cancellation = NativeCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in queue.async {
-                guard !cancellation.isCancelled else { c.resume(throwing: CancellationError()); return }
-                guard self.discovered[id] != nil || self.reconnectIDs.contains(id) else { c.resume(throwing: BluetoothFailure.unavailable); return }
-                do { try self.lifecycle.enqueue(BluetoothPendingConnect(id: id, generation: generation, continuation: c, cancelled: { cancellation.isCancelled })) }
+                guard !cancellation.isCancelled else {
+                    diagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: CancellationError())
+                    c.resume(throwing: CancellationError()); return
+                }
+                guard self.discovered[id] != nil || self.reconnectIDs.contains(id) else {
+                    diagnostics.failed(token, stage: .preflight, reason: .selectedMissing, error: BluetoothFailure.unavailable)
+                    c.resume(throwing: BluetoothFailure.unavailable); return
+                }
+                do { try self.lifecycle.enqueue(BluetoothPendingConnect(id: id, generation: generation, continuation: c,
+                    cancelled: { cancellation.isCancelled }, diagnosticToken: token)) }
                 catch { c.resume(throwing: error); return }
                 self.reconnectIDs.insert(id)
                 // A closing old slot is waited out inside THIS attempt's 30s
                 // coordinator budget. It must not consume retries with busy.
                 self.startWaitingConnectIfReady()
             } }
-        } onCancel: { cancellation.cancel(); self.queue.async {
-            let waiting = self.lifecycle.waitingConnect?.generation == generation
-            if waiting || self.state?.generation == generation {
-                self.cleanup(self.lifecycle.retire(CancellationError()))
+        } onCancel: {
+            cancellation.cancel()
+            self.queue.async {
+                // Serialize evidence with connect() + submitted(): cancellation
+                // may arrive after the last flag check but before submission.
+                diagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: CancellationError())
+                let waiting = self.lifecycle.waitingConnect?.generation == generation
+                if waiting || self.state?.generation == generation {
+                    self.cleanup(self.lifecycle.retire(CancellationError(), diagnosticReason: .cancellation))
+                }
             }
-        } }
+        }
     }
     private func startWaitingConnectIfReady() {
         guard let waiting = lifecycle.waitingConnect, state == nil else { return }
         guard !waiting.cancelled() else {
+            if let token = waiting.diagnosticToken { lifecycle.connectDiagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: CancellationError()) }
             lifecycle.waitingConnect = nil; waiting.continuation.resume(throwing: CancellationError()); return
         }
         let manager = manager()
@@ -248,6 +272,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
         case .poweredOn:
             let peer = discovered[waiting.id] ?? manager.retrievePeripherals(withIdentifiers: [waiting.id]).first
             guard let peer else {
+                if let token = waiting.diagnosticToken { lifecycle.connectDiagnostics.failed(token, stage: .peerLookup, reason: .retrieveEmpty, error: BluetoothFailure.staleGeneration) }
                 lifecycle.waitingConnect = nil; waiting.continuation.resume(throwing: BluetoothFailure.staleGeneration); return
             }
             do {
@@ -255,11 +280,15 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } catch {
                 lifecycle.waitingConnect = nil; waiting.continuation.resume(throwing: error); return
             }
-            guard !waiting.cancelled() else { waiting.continuation.resume(throwing: CancellationError()); return }
+            guard !waiting.cancelled() else {
+                if let token = waiting.diagnosticToken { lifecycle.connectDiagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: CancellationError()) }
+                waiting.continuation.resume(throwing: CancellationError()); return
+            }
             discovered[waiting.id] = peer
-            let owned = NativeState(peer, generation: waiting.generation, driver: self, acquisition: waiting.continuation)
+            let owned = NativeState(peer, generation: waiting.generation, driver: self, acquisition: waiting.continuation, diagnosticToken: waiting.diagnosticToken)
             lifecycle.waitingConnect = nil; state = owned; peer.delegate = owned.delegate
             manager.connect(peer, options: nil)
+            if let token = waiting.diagnosticToken { lifecycle.connectDiagnostics.submitted(token) }
         case .poweredOff: retire(.poweredOff)
         case .unauthorized: retire(.unauthorized)
         case .unsupported: retire(.unsupported)
@@ -276,12 +305,12 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
         peripheral.discoverServices([Self.uuid("9000"), Self.uuid("9100")])
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: (any Error)?) {
-        guard central === self.central else { return }; disconnected(peripheral)
+        guard central === self.central else { return }; disconnected(peripheral, diagnosticReason: .nativeConnectFailed)
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: (any Error)?) {
         guard central === self.central else { return }; disconnected(peripheral)
     }
-    private func disconnected(_ peripheral: CBPeripheral) {
+    private func disconnected(_ peripheral: CBPeripheral, diagnosticReason: BluetoothConnectionDiagnostic.Reason = .nativeDisconnected) {
         guard let state, state.peripheral === peripheral else { return }
         state.delegate.driver = nil; peripheral.delegate = nil
         let error: any Error
@@ -294,35 +323,36 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } else { try state.control.finishStream() }
             error = BluetoothFailure.disconnected
         } catch let failure { error = failure }
-        lifecycle.disconnected(generation: state.generation, error: error)
+        lifecycle.disconnected(generation: state.generation, error: error, diagnosticReason: diagnosticReason)
         startWaitingConnectIfReady()
     }
     func services(_ generation: UUID, _ peripheral: CBPeripheral, _ error: (any Error)?) {
         guard let state = current(generation), state.peripheral === peripheral else { return }
         guard error == nil, let services = peripheral.services,
-              Set(services.map(\.uuid)).isSuperset(of: [Self.uuid("9000"), Self.uuid("9100")]) else { fail(state, BluetoothFailure.invalidGATT); return }
+              Set(services.map(\.uuid)).isSuperset(of: [Self.uuid("9000"), Self.uuid("9100")]) else { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattServices); return }
         for service in services where [Self.uuid("9000"), Self.uuid("9100")].contains(service.uuid) {
             peripheral.discoverCharacteristics(nil, for: service)
         }
     }
     func characteristics(_ generation: UUID, _ peripheral: CBPeripheral, _ service: CBService, _ error: (any Error)?) {
         guard let state = current(generation), state.peripheral === peripheral else { return }
-        guard error == nil, let chars = service.characteristics else { fail(state, BluetoothFailure.invalidGATT); return }
+        guard error == nil, let chars = service.characteristics else { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattCharacteristics); return }
         for short in service.uuid == Self.uuid("9000") ? ["9001", "9002"] : ["9101", "9102"] {
-            guard let char = chars.first(where: { $0.uuid == Self.uuid(short) }), state.channels[short] == nil else { fail(state, BluetoothFailure.invalidGATT); return }
+            guard let char = chars.first(where: { $0.uuid == Self.uuid(short) }), state.channels[short] == nil else { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattCharacteristics); return }
             state.channels[short] = char
             if short.hasSuffix("2") {
-                guard char.properties.contains(.notify) else { fail(state, BluetoothFailure.invalidGATT); return }
+                guard char.properties.contains(.notify) else { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattCharacteristics); return }
                 peripheral.setNotifyValue(true, for: char)
-            } else if !char.properties.contains(.writeWithoutResponse) { fail(state, BluetoothFailure.invalidGATT); return }
+            } else if !char.properties.contains(.writeWithoutResponse) { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattCharacteristics); return }
         }
     }
     func subscription(_ generation: UUID, _ char: CBCharacteristic, _ error: (any Error)?) {
         guard let state = current(generation) else { return }
-        guard error == nil, char.isNotifying, let key = state.channels.first(where: { $0.value === char })?.key else { fail(state, BluetoothFailure.invalidGATT); return }
+        guard error == nil, char.isNotifying, let key = state.channels.first(where: { $0.value === char })?.key else { fail(state, BluetoothFailure.invalidGATT, diagnosticStage: .connectGATT, diagnosticReason: .gattSubscription); return }
         state.subscribed.insert(key)
         if state.channels.count == 4 && state.subscribed == ["9002", "9102"], let c = state.acquisition {
             state.acquisition = nil
+            if let token = state.diagnosticToken { lifecycle.connectDiagnostics.succeeded(token) }
             c.resume(returning: NativeConnection(generation: generation, driver: self, stream: state.notices.stream))
         }
     }
@@ -425,7 +455,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                 guard var receiver = state.downloadReceiver else { throw BluetoothFailure.incompleteWindow }
                 try receiver.finishAtPhysicalBarrier(); result = .success(())
             } catch { result = .failure(error) }
-            self.cleanup(self.lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true))
+            self.cleanup(self.lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true, diagnosticReason: .downloadBarrierTimeout))
             switch result {
             case .success:
                 if let receiver = state.downloadReceiver {
@@ -458,9 +488,14 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
         } else { fail(state, BluetoothFailure.staleGeneration) }
     }
     private func drain(_ state: NativeState, _ error: any Error) { state.pending.failOperations(error) }
-    private func fail(_ state: NativeState, _ error: any Error) {
+    private func fail(_ state: NativeState, _ error: any Error,
+                      diagnosticStage: BluetoothConnectionDiagnostic.Stage = .notification,
+                      diagnosticReason: BluetoothConnectionDiagnostic.Reason = .invalidNotification) {
         guard self.state?.generation == state.generation else { return }
-        cleanup(lifecycle.retire(error))
+        if state.pending.acquisition != nil, let token = state.diagnosticToken {
+            lifecycle.connectDiagnostics.failed(token, stage: diagnosticStage, reason: diagnosticReason, error: error)
+        }
+        cleanup(lifecycle.retire(error, diagnosticReason: error is CancellationError ? .cancellation : .transportFailure))
     }
     func close(_ generation: UUID) async {
         await withCheckedContinuation { c in queue.async {
@@ -475,7 +510,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                 // No OS callback: destroy the manager/object ownership barrier,
                 // finish all waits/notices and quarantine the old peripheral.
                 // A waiting next attempt can only use a genuinely new manager.
-                self.cleanup(self.lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true))
+                self.cleanup(self.lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true, diagnosticReason: .closeBarrierTimeout))
                 self.startWaitingConnectIfReady()
             }
         } }

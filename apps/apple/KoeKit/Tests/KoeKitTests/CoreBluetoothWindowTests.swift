@@ -240,3 +240,203 @@ private final class OfflineOwnedConnection: BluetoothOwnedConnection {
         #expect(throws: BluetoothFailure.responseLimit) { try body.append(large) }
     }
 }
+
+// Registration is acknowledged by an explicit continuation, never a yield count.
+@MainActor private final class GuardDiagnosticRegistration {
+    var request: BluetoothPendingConnect?
+    private var ready: CheckedContinuation<Void, Never>?
+    func install(_ value: BluetoothPendingConnect) { request = value; ready?.resume(); ready = nil }
+    func wait() async { if request == nil { await withCheckedContinuation { ready = $0 } } }
+}
+@MainActor private func guardDiagnosticPending(generation: UUID, token: UUID?) async throws -> (BluetoothPendingConnect, Task<any BluetoothConnection, any Error>) {
+    let registered = GuardDiagnosticRegistration()
+    let task = Task<any BluetoothConnection, any Error> { @MainActor in
+        try await withCheckedThrowingContinuation { continuation in
+            registered.install(BluetoothPendingConnect(id: UUID(), generation: generation, continuation: continuation,
+                cancelled: { false }, diagnosticToken: token))
+        }
+    }
+    await registered.wait()
+    return (try #require(registered.request), task)
+}
+private actor LegacyGuardDiagnosticRadio: BluetoothRadio {
+    private(set) var connects = 0
+    func availability() -> BluetoothAvailability { .available }
+    func waitForAuthorization() -> BluetoothAvailability { .available }
+    func scan(generation: UUID, report: @escaping @Sendable (BluetoothScanEvent) -> Void) throws { throw BluetoothFailure.unavailable }
+    func connect(id: UUID, generation: UUID) throws -> any BluetoothConnection { connects += 1; throw BluetoothFailure.unavailable }
+}
+private enum GuardDiagnosticPrivateError: Error { case associated(String) }
+
+@Suite @MainActor struct CoreBluetoothGuardDiagnosticsTests {
+    @Test func legacyRadioGetterDefaultsToNilWithoutConnecting() async {
+        let radio = LegacyGuardDiagnosticRadio()
+        #expect(await radio.connectionDiagnostic(for: UUID()) == nil)
+        #expect(await radio.connects == 0)
+    }
+
+    @Test(arguments: [BluetoothConnectionDiagnostic.Reason.scanActive, .waiterPresent, .liveSlot])
+    func actualEnqueueGuardKeepsBusyAndExposesItsSpecificReason(reason: BluetoothConnectionDiagnostic.Reason) async throws {
+        let lifecycle = BluetoothDriverLifecycle<NSObject, NSObject, OfflineOwnedConnection>()
+        let generation = UUID(), token = lifecycle.connectDiagnostics.begin(generation: generation)
+        let (request, task) = try await guardDiagnosticPending(generation: generation, token: token)
+        var prior: (BluetoothPendingConnect, Task<any BluetoothConnection, any Error>)?
+        switch reason {
+        case .scanActive: lifecycle.scanID = UUID()
+        case .waiterPresent:
+            prior = try await guardDiagnosticPending(generation: UUID(), token: nil)
+            lifecycle.waitingConnect = prior?.0
+        default: lifecycle.connection = OfflineOwnedConnection()
+        }
+        // Existing safety semantics are a positive control, not the new RED.
+        #expect(throws: BluetoothFailure.busy) { try lifecycle.enqueue(request) }
+        let value = lifecycle.connectDiagnostics.snapshot(for: generation)
+        #expect(value?.reason == reason)
+        #expect(value?.stage == .enqueue)
+        #expect(value?.errorCode == .busy)
+        #expect(value?.connectSubmitted == false)
+        lifecycle.waitingConnect = nil
+        request.continuation.resume(throwing: BluetoothFailure.busy)
+        await #expect(throws: BluetoothFailure.busy) { try await task.value }
+        if let prior {
+            prior.0.continuation.resume(throwing: BluetoothFailure.busy)
+            await #expect(throws: BluetoothFailure.busy) { try await prior.1.value }
+        }
+    }
+
+    @Test func quarantineCanRejectRepeatedRetrievedOldObjectsWithBoundDiagnosticsAndFreshPeerControl() async throws {
+        let lifecycle = BluetoothDriverLifecycle<NSObject, NSObject, OfflineOwnedConnection>()
+        let oldManager = NSObject(), oldPeer = NSObject(), replacement = NSObject()
+        lifecycle.manager = oldManager; lifecycle.discovered[UUID()] = oldPeer
+        lifecycle.connection = OfflineOwnedConnection(); lifecycle.connection?.closing = true
+        _ = lifecycle.retire(BluetoothFailure.disconnected, preserveWaitingConnect: true, diagnosticReason: .closeBarrierTimeout)
+        lifecycle.manager = replacement
+        #expect(!lifecycle.accepts(manager: oldManager) && !lifecycle.permits(oldPeer))
+        // Three explicit operations model repeated retrieval of the same retired
+        // object. This proves a sufficient path, never the live trigger.
+        for _ in 0..<3 {
+            let generation = UUID(), token = lifecycle.connectDiagnostics.begin(generation: generation)
+            let (request, task) = try await guardDiagnosticPending(generation: generation, token: token)
+            try lifecycle.enqueue(request)
+            #expect(throws: BluetoothFailure.staleGeneration) { try lifecycle.acquireWaiting(manager: replacement, peer: oldPeer) }
+            let value = lifecycle.connectDiagnostics.snapshot(for: generation)
+            #expect(value?.reason == .quarantinedPeer)
+            #expect(value?.errorCode == .staleGeneration)
+            #expect(value?.connectSubmitted == false)
+            #expect(value?.lastRetireReason == .closeBarrierTimeout)
+            lifecycle.waitingConnect = nil // same existing driver catch boundary
+            request.continuation.resume(throwing: BluetoothFailure.staleGeneration)
+            await #expect(throws: BluetoothFailure.staleGeneration) { try await task.value }
+        }
+        let generation = UUID(), token = lifecycle.connectDiagnostics.begin(generation: generation)
+        let (request, task) = try await guardDiagnosticPending(generation: generation, token: token)
+        try lifecycle.enqueue(request)
+        let acquired = try #require(try lifecycle.acquireWaiting(manager: replacement, peer: NSObject()))
+        #expect(acquired.generation == generation && lifecycle.waitingConnect == nil)
+        // Simulate only the submission marker, then a typed GATT failure. This
+        // is a collector control, not a fabricated native connection attempt.
+        lifecycle.connectDiagnostics.submitted(token)
+        lifecycle.connectDiagnostics.failed(token, stage: .connectGATT, reason: .gattSubscription, error: BluetoothFailure.invalidGATT)
+        #expect(lifecycle.connectDiagnostics.snapshot(for: generation)?.connectSubmitted == true)
+        #expect(lifecycle.connectDiagnostics.snapshot(for: generation)?.errorCode == .invalidGATT)
+        acquired.continuation.resume(throwing: BluetoothFailure.invalidGATT)
+        await #expect(throws: BluetoothFailure.invalidGATT) { try await task.value }
+    }
+
+    @Test(arguments: [BluetoothControllerCondition.poweredOff, .unauthorized, .unsupported, .resetting])
+    func controllerRetirementKeepsActualErrorAndClassifiesTheFailedPendingRequest(condition: BluetoothControllerCondition) async throws {
+        let lifecycle = BluetoothDriverLifecycle<NSObject, NSObject, OfflineOwnedConnection>()
+        lifecycle.manager = NSObject()
+        let generation = UUID(), token = lifecycle.connectDiagnostics.begin(generation: generation)
+        let (request, task) = try await guardDiagnosticPending(generation: generation, token: token)
+        try lifecycle.enqueue(request)
+        let expected: (BluetoothConnectionDiagnostic.Reason, BluetoothConnectionDiagnostic.Code, BluetoothConnectionDiagnostic.RetireReason)
+        switch condition {
+        case .poweredOff: expected = (.controllerPoweredOff, .poweredOff, .controllerPoweredOff)
+        case .unauthorized: expected = (.controllerDenied, .denied, .controllerDenied)
+        case .unsupported: expected = (.controllerUnsupported, .denied, .controllerUnsupported)
+        default: expected = (.controllerResetting, .unavailable, .controllerResetting)
+        }
+        _ = try #require(lifecycle.controllerChanged(condition))
+        let value = lifecycle.connectDiagnostics.snapshot(for: generation)
+        #expect(value?.stage == .controller)
+        #expect(value?.reason == expected.0 && value?.errorCode == expected.1)
+        #expect(value?.lastRetireReason == expected.2 && value?.connectSubmitted == false)
+        let failure = try #require(condition.failure)
+        await #expect(throws: failure) { try await task.value }
+    }
+
+    @Test func normalDisconnectAllowsSamePeerAndDoesNotInventRetirementOrFailure() async throws {
+        let lifecycle = BluetoothDriverLifecycle<NSObject, NSObject, OfflineOwnedConnection>()
+        let manager = NSObject(), peer = NSObject(), owned = OfflineOwnedConnection()
+        lifecycle.manager = manager; lifecycle.discovered[UUID()] = peer; lifecycle.connection = owned
+        #expect(lifecycle.disconnected(generation: owned.generation))
+        let generation = UUID(), token = lifecycle.connectDiagnostics.begin(generation: generation)
+        let (request, task) = try await guardDiagnosticPending(generation: generation, token: token)
+        try lifecycle.enqueue(request)
+        let acquired = try #require(try lifecycle.acquireWaiting(manager: manager, peer: peer))
+        #expect(acquired.generation == generation && lifecycle.permits(peer))
+        lifecycle.connectDiagnostics.succeeded(token)
+        #expect(lifecycle.connectDiagnostics.snapshot(for: generation) == nil)
+        acquired.continuation.resume(throwing: BluetoothFailure.disconnected)
+        await #expect(throws: BluetoothFailure.disconnected) { try await task.value }
+    }
+
+    @Test func oldTokensCannotOverwriteNewFailureOrSuccessAndResetSealsCleanup() {
+        let diagnostics = BluetoothConnectionDiagnostics(), oldGeneration = UUID(), generation = UUID()
+        let old = diagnostics.begin(generation: oldGeneration), current = diagnostics.begin(generation: generation)
+        diagnostics.failed(current, stage: .preflight, reason: .cancelled, error: CancellationError())
+        diagnostics.submitted(old)
+        diagnostics.failed(old, stage: .callback, reason: .nativeDisconnected, error: BluetoothFailure.disconnected)
+        #expect(diagnostics.snapshot(for: oldGeneration) == nil)
+        #expect(diagnostics.snapshot(for: generation)?.reason == .cancelled)
+        #expect(diagnostics.snapshot(for: generation)?.errorCode == .cancelled)
+        #expect(diagnostics.snapshot(for: generation)?.connectSubmitted == false)
+        let successGeneration = UUID(), success = diagnostics.begin(generation: successGeneration)
+        diagnostics.submitted(success); diagnostics.succeeded(success)
+        diagnostics.failed(current, stage: .enqueue, reason: .waiterPresent, error: BluetoothFailure.busy)
+        diagnostics.failed(success, stage: .callback, reason: .nativeDisconnected, error: BluetoothFailure.disconnected)
+        #expect(diagnostics.snapshot(for: successGeneration) == nil)
+        let resetGeneration = UUID(), reset = diagnostics.begin(generation: resetGeneration)
+        diagnostics.reset()
+        diagnostics.failed(reset, stage: .peerLookup, reason: .retrieveEmpty, error: BluetoothFailure.staleGeneration)
+        #expect(diagnostics.snapshot(for: resetGeneration) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func serializedCancellationReportsWhetherSubmissionAlreadyOccurred(submitted: Bool) {
+        let diagnostics = BluetoothConnectionDiagnostics(), generation = UUID()
+        let token = diagnostics.begin(generation: generation)
+        // These are collector ordering controls, not native callback replays.
+        // The driver serial queue establishes which boundary occurred first.
+        if submitted { diagnostics.submitted(token) }
+        diagnostics.failed(token, stage: .cancellation, reason: .cancelled, error: CancellationError())
+        let value = diagnostics.snapshot(for: generation)
+        #expect(value?.stage == .cancellation && value?.errorCode == .cancelled)
+        #expect(value?.connectSubmitted == submitted)
+        diagnostics.submitted(token) // sealed late bookkeeping cannot rewrite it
+        #expect(diagnostics.snapshot(for: generation) == value)
+    }
+
+    @Test func unknownErrorIsFixedOtherAndEveryProtocolCategoryRemainsTyped() {
+        let diagnostics = BluetoothConnectionDiagnostics(), generation = UUID()
+        let token = diagnostics.begin(generation: generation)
+        let sentinel = "RAW_ERROR_KEY_SERIAL_UUID_/private/secret-recording.wav"
+        diagnostics.failed(token, stage: .callback, reason: .other, error: GuardDiagnosticPrivateError.associated(sentinel))
+        let value = diagnostics.snapshot(for: generation)
+        #expect(value?.errorCode == .other)
+        #expect((value?.elapsedMilliseconds ?? -1) >= 0)
+        #expect((value?.elapsedMilliseconds ?? 86_400_001) <= 86_400_000)
+        let safe = value.map { $0.stage.rawValue + $0.reason.rawValue + $0.errorCode.rawValue + String($0.elapsedMilliseconds) } ?? ""
+        #expect(!safe.contains(sentinel))
+        let failures: [(ProtocolFailure, BluetoothConnectionDiagnostic.Code)] = [
+            (.malformedFrame, .malformedFrame), (.oversizedBody, .oversizedBody), (.badCRC, .badCRC), (.truncated, .truncated),
+            (.invalidList, .invalidList), (.unknownCount, .unknownCount), (.incompleteList, .incompleteList), (.timeout, .timeout)
+        ]
+        for (failure, code) in failures {
+            let generation = UUID(), token = diagnostics.begin(generation: generation)
+            diagnostics.failed(token, stage: .notification, reason: .invalidNotification, error: failure)
+            #expect(diagnostics.snapshot(for: generation)?.errorCode == code)
+        }
+    }
+}
