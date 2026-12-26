@@ -351,3 +351,90 @@ func recoveryR2Baseline(_ root: URL, count: Int = 3) async throws -> LocalCopy {
         await model.cancel()
     }
 }
+
+// A bounded observation is a failure guard, not a delay used to make scheduling
+// pass. Cancellation removes the waiter so a RED observation cannot hang a group.
+enum RecoveryR1ObservationError: Error { case deadline }
+actor RecoveryR1Signal<Value: Sendable> {
+    private var value: Value?
+    private var waiters: [UUID: CheckedContinuation<Value, any Error>] = [:]
+    func publish(_ next: Value) {
+        guard value == nil else { return }
+        value = next
+        let pending = waiters; waiters = [:]
+        for waiter in pending.values { waiter.resume(returning: next) }
+    }
+    func wait() async throws -> Value {
+        if let value { return value }
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { waiters[id] = continuation }
+            }
+        } onCancel: { Task { await self.cancel(id) } }
+    }
+    private func cancel(_ id: UUID) { waiters.removeValue(forKey: id)?.resume(throwing: CancellationError()) }
+}
+func recoveryR1Within<Value: Sendable>(_ body: @escaping @Sendable () async throws -> Value) async throws -> Value {
+    try await withThrowingTaskGroup(of: Value.self) { group in
+        group.addTask { try await body() }
+        group.addTask {
+            try await ContinuousClock().sleep(for: .seconds(2))
+            throw RecoveryR1ObservationError.deadline
+        }
+        defer { group.cancelAll() }
+        guard let value = try await group.next() else { throw RecoveryR1ObservationError.deadline }
+        return value
+    }
+}
+@MainActor func recoveryR1Observe(_ condition: @escaping @MainActor @Sendable () -> Bool) async throws -> Bool {
+    while true {
+        let signal = RecoveryR1Signal<Bool>()
+        let done = withObservationTracking { condition() } onChange: { Task { await signal.publish(true) } }
+        if done { return true }
+        _ = try await signal.wait()
+    }
+}
+
+extension ProbeInterruptionRecoveryTests {
+    @Test func stoppedUnsavedItemCanBeSkippedWithoutSavedClaimOrRedownload() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("probe-r1-stop-skip-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = RecoveryR2Clock(), harness = RecoveryR2Harness()
+        let runtime = try ProbeRuntime(radio: RecoveryR2Radio(harness: harness, clock: clock), clock: clock)
+        let model = recoveryR2Model(runtime, list: try await recoveryR2Read(runtime), root: root)
+        let bytes = try recoveryR2Payload()
+        model.start(); try await harness.transfer(1).complete(bytes)
+        let stopped = await harness.transfer(2)
+        await clock.advance(.seconds(1)); try await stopped.partial(bytes)
+        await recoveryR2Wait { model.progress?.items[1].received == 16 }
+        let saved = try recoveryR2Saved(model.reports.first), savedBytes = try Data(contentsOf: saved.location)
+        let stoppedID = try #require(model.progress?.items[1].id)
+        let nextID = try #require(model.progress?.items[2].id)
+        #expect(await model.cancelCurrentDownload())
+        await model.waitUntilSettled()
+        #expect(model.canControl && model.progress?.items[1].state == .cancelled)
+        #expect(try recoveryR2FormalFiles(root).count == 1)
+        model.control(.skip)
+        let observation = try? await recoveryR1Within {
+            try await recoveryR1Observe { model.currentItemID == nextID || !model.busy }
+        }
+        #expect(observation == true)
+        #expect(!model.status.contains("副本已完整保存"))
+        let advanced = model.currentItemID == nextID
+        #expect(advanced)
+        guard advanced else { await model.cancel(); return }
+        let next = await harness.transfer(3)
+        #expect(next.request.originalName == "sample-3")
+        try await stopped.lateGarbage(); try await next.complete(bytes)
+        await model.waitUntilSettled()
+        #expect(model.batchState == .partial)
+        #expect(model.progress?.completedCount == 2 && model.progress?.skippedCount == 1)
+        #expect(model.progress?.items.first { $0.id == stoppedID }?.state == .skipped)
+        #expect(await harness.count() == 3)
+        #expect(try recoveryR2FormalFiles(root).count == 2)
+        #expect(try Data(contentsOf: saved.location) == savedBytes)
+        await model.cancel()
+    }
+}
