@@ -124,7 +124,104 @@ private actor DelayedDiagnosticRuntime: ProbeModelRuntime {
     func disconnect() { events.continuation.yield(.disconnected) }
 }
 
+private actor HeldReadDiagnosticRuntime: ProbeModelRuntime {
+    let events = AsyncStream<ConnectionStatus>.makeStream()
+    let session = SessionContext(generation: UUID(), identity: .verifiedSerial("SYNTHETIC-HELD"),
+        firmware: FirmwareEvidence(advertisementVersion: "0.2.5", deviceInformationVersion: "0.2.5"))
+    let diagnostic: ProbeReadFailureDiagnostic?
+    private var readPending: CheckedContinuation<Void, Never>?
+    private var readRegistration: CheckedContinuation<Void, Never>?
+    private var snapshotRegistration: CheckedContinuation<Void, Never>?
+    private var snapshotReads = 0
+    init(hasSnapshot: Bool) {
+        diagnostic = hasSnapshot ? ProbeReadFailureDiagnostic(phase: .readCountWindow, errorCode: .incompleteWindow, elapsedMilliseconds: 9) : nil
+    }
+    func states() -> AsyncStream<ConnectionStatus> { events.stream }
+    func currentSession() -> SessionContext { session }
+    func verify(_ session: SessionContext) {}
+    func discover() -> [AdvertisedCard] { [] }
+    func connect(_ id: UUID, device: String, transport: String) {}
+    func refresh() async throws -> ListingReadResult {
+        // Deliberately noncooperating cleanup: cancellation cannot release this
+        // explicit gate. Terminal UI must remain observable while it is held.
+        await withCheckedContinuation { readPending = $0; readRegistration?.resume(); readRegistration = nil }
+        throw ConnectionIssue.interrupted
+    }
+    func waitForReadStart() async {
+        if readPending == nil { await withCheckedContinuation { readRegistration = $0 } }
+    }
+    func readIsHeld() -> Bool { readPending != nil }
+    func releaseRead() { let p = readPending; readPending = nil; p?.resume() }
+    func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? {
+        snapshotReads += 1; snapshotRegistration?.resume(); snapshotRegistration = nil
+        return diagnostic
+    }
+    func waitForSnapshotRead() async {
+        if snapshotReads == 0 { await withCheckedContinuation { snapshotRegistration = $0 } }
+    }
+    func snapshotReadCount() -> Int { snapshotReads }
+    func emit(_ state: ConnectionStatus) { events.continuation.yield(state) }
+    func disconnect() { events.continuation.yield(.disconnected) }
+}
+
 @Suite @MainActor struct ProbeReadFailureDiagnosticsTests {
+    @Test(arguments: [false, true])
+    func heldReadPublishesDeliveryProgressAndAvailableSnapshotBeforeCleanup(hasSnapshot: Bool) async throws {
+        let runtime = HeldReadDiagnosticRuntime(hasSnapshot: hasSnapshot), model = ProbeModel(runtime: runtime)
+        model.confirmed = true
+        await model.observe(); await runtime.emit(.ready)
+        await diagnosticUntil { model.ready }
+        model.list(); await runtime.waitForReadStart()
+        await runtime.emit(.failed(.interrupted))
+        await diagnosticUntil { !model.ready && model.status.hasPrefix(ProbeModel.message(.interrupted)) }
+        #expect(!model.busy && model.rows.isEmpty && !model.summary.contains("当次清单完整"))
+        #expect(await runtime.readIsHeld())
+        let hasProgress = ["pending_snapshot", "pending_drain", "refreshing_snapshot"].contains {
+            model.status.contains("read_diagnostic=" + $0)
+        }
+        #expect(hasProgress)
+        // The already-failing RED path must release its gate, rather than wait
+        // forever for a getter the old implementation only calls after drain.
+        if hasProgress {
+            await runtime.waitForSnapshotRead()
+            await diagnosticUntil { model.status.contains("read_diagnostic=pending_drain") }
+            #expect(await runtime.readIsHeld())
+            #expect(model.status.contains("read_failure") == hasSnapshot)
+        }
+        await runtime.releaseRead(); await model.waitForOperation(); await model.waitForReadFailureDiagnostic()
+        #expect(await runtime.snapshotReadCount() >= 1)
+        #expect(model.status.contains("read_failure") == hasSnapshot)
+        #expect(model.status.contains(hasSnapshot ? "read_diagnostic=complete" : "read_diagnostic=snapshot_missing"))
+    }
+
+    @Test func expectedOldEpochCloseCannotCreateTerminalDiagnostic() async throws {
+        let runtime = try ProbeRuntime(radio: DiagnosticRadio(.none))
+        let cards = try await runtime.discover(), card = try #require(cards.first)
+        try await runtime.connect(card.id, device: String(repeating: "11", count: 16), transport: String(repeating: "22", count: 16))
+        let result = try await runtime.refresh()
+        #expect(result.isDownloadReady)
+        #expect(await runtime.readFailureDiagnostic() == nil)
+        #expect(await runtime.sessions.status() == .ready)
+        await runtime.disconnect()
+    }
+
+    @Test func successfulWindowCannotEraseCapturedTerminalNoticeBeforeExplicitBoundary() {
+        let collector = ProbeReadFailureCollector(), token = collector.begin()
+        collector.noticed(token, phase: .readCountWindow, kind: .disconnected)
+        let terminal = collector.snapshot()
+        #expect(terminal?.errorCode == .disconnected)
+        collector.succeeded(token)
+        #expect(collector.snapshot() == terminal)
+        // Completion seals the token even while retaining its terminal fact.
+        collector.failed(token, phase: .reconnect, error: BluetoothFailure.invalidGATT)
+        #expect(collector.snapshot() == terminal)
+        let next = collector.begin()
+        #expect(collector.snapshot() == nil)
+        collector.noticed(next, phase: .readListWindow, kind: .poweredOff)
+        collector.reset()
+        #expect(collector.snapshot() == nil)
+    }
+
     @Test(arguments: [DiagnosticFault.reconnect, .reauthenticate, .countWindow, .listWindow, .unknown, .noticeCancellation, .noticeSpecific])
     func originalFailureSurvivesGenericInterruptedAndNeverPublishesPrivateMaterial(fault: DiagnosticFault) async throws {
         let runtime = try ProbeRuntime(radio: DiagnosticRadio(fault)), model = ProbeModel(runtime: runtime)

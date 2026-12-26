@@ -34,6 +34,10 @@ extension ProbeRuntime: ProbeModelRuntime {
     public private(set) var rows: [String] = []
     public private(set) var summary = "尚未读取；列清单不构成下载授权。存储尾字段含义未知。"
     private enum Kind { case scan, connect, list, cancel }
+    private enum ReadDiagnosticDelivery: String {
+        case pendingSnapshot = "pending_snapshot", pendingDrain = "pending_drain"
+        case refreshingSnapshot = "refreshing_snapshot", snapshotMissing = "snapshot_missing", complete
+    }
     private struct Operation {
         let id = UUID()
         let revision: UInt64
@@ -76,6 +80,13 @@ extension ProbeRuntime: ProbeModelRuntime {
         busy = false
     }
     private func accepts(_ token: Operation) -> Bool { active?.id == token.id && revision == token.revision }
+    private func acceptsReadDiagnostic(_ terminalRevision: UInt64) -> Bool {
+        revision == terminalRevision && active == nil && !ready
+    }
+    private func presentReadDiagnostic(_ diagnostic: ProbeReadFailureDiagnostic?, delivery: ReadDiagnosticDelivery, message: String) {
+        status = message + " read_diagnostic=" + delivery.rawValue
+        if let diagnostic { status += " " + diagnostic.statusText }
+    }
     private func begin(_ kind: Kind) -> Operation {
         revision &+= 1
         let token = Operation(revision: revision, kind: kind, session: kind == .list ? lease : nil)
@@ -110,15 +121,24 @@ extension ProbeRuntime: ProbeModelRuntime {
             endSession(Self.message(issue)) // stop/invalidate before any diagnostic await
             readRevision = nil
             if wasRead, let runtime {
-                let terminalRevision = revision
+                let terminalRevision = revision, message = Self.message(issue)
+                // Publish progress synchronously: cleanup may not cooperate with
+                // cancellation, but stopped/invalidated UI must remain truthful.
+                presentReadDiagnostic(nil, delivery: .pendingSnapshot, message: message)
                 readFailureDelivery = Task { [weak self] in
-                    // A physical notice can arrive before the read catch. Join
-                    // the cancelled read so its original typed failure wins.
+                    // Surface already captured evidence without waiting for read
+                    // cleanup. Afterwards refresh so a specific error can replace
+                    // a physical-notice fallback once that read has drained.
+                    let initial = await runtime.readFailureDiagnostic()
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    self?.presentReadDiagnostic(initial, delivery: .pendingDrain, message: message)
                     await previous?.value
-                    let diagnostic = await runtime.readFailureDiagnostic()
-                    guard let self, self.revision == terminalRevision,
-                          self.active == nil, !self.ready, let diagnostic else { return }
-                    self.status += " " + diagnostic.statusText
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    self?.presentReadDiagnostic(initial, delivery: .refreshingSnapshot, message: message)
+                    let final = await runtime.readFailureDiagnostic()
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    let diagnostic = final ?? initial
+                    self?.presentReadDiagnostic(diagnostic, delivery: diagnostic == nil ? .snapshotMissing : .complete, message: message)
                 }
             }
         case .disconnected: endSession("已断开；先前清单不可沿用。")

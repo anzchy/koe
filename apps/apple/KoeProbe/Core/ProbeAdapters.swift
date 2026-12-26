@@ -44,7 +44,11 @@ final class ProbeReadFailureCollector: @unchecked Sendable {
     func succeeded(_ token: UUID) {
         lock.withLock {
             guard operation == token else { return }
-            operation = nil; value = nil; priority = -1
+            // Seal the completed token but retain any terminal notice already
+            // observed. Coordinator delivery may lag a successful window return.
+            // Only an explicit reset or a new read may retire that evidence.
+            operation = nil
+            if value == nil { priority = -1 }
         }
     }
     func failed(_ token: UUID, phase: ProbeReadFailureDiagnostic.Phase, error: any Error) {
