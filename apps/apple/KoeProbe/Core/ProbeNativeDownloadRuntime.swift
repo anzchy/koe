@@ -3,6 +3,14 @@ import KoeProtocol
 import KoeTransport
 import KoeSession
 
+// Optional compatibility seam; ordinary runners need not adopt diagnostics.
+public protocol ProbeNativeConnectionDiagnosing: Sendable {
+    func nativeConnectionDiagnostic() async -> BluetoothConnectionDiagnostic?
+}
+public extension ProbeNativeConnectionDiagnosing {
+    func nativeConnectionDiagnostic() async -> BluetoothConnectionDiagnostic? { nil }
+}
+
 struct ProbeNativeDownloadContext: Sendable {
     let authorization: ProbeNativeDownloadAuthorization
     let card: AdvertisedCard
@@ -33,7 +41,7 @@ struct ProbeNativePhysicalAuthentication: SessionLink {
     func close() async { await connection.close() }
 }
 func probeOpenNative(radio: any BluetoothRadio, context: ProbeNativeDownloadContext,
-                     timings: ProbeTimingRecorder?, scope: ProbeTimingScope) async throws -> ProbeNativeDownloadLease {
+                     timings: ProbeTimingRecorder?, scope: ProbeTimingScope, generation epoch: UUID) async throws -> ProbeNativeDownloadLease {
     if let timings {
         let point = await timings.now()
         // Acquiring a known selected peripheral does not scan or wait for a new
@@ -47,7 +55,7 @@ func probeOpenNative(radio: any BluetoothRadio, context: ProbeNativeDownloadCont
     case .poweredOff: throw ConnectionIssue.bluetoothOff
     case .pending, .denied: throw ConnectionIssue.permissionDenied
     }
-    let epoch = UUID(), began = await timings?.now()
+    let began = await timings?.now()
     let physical: any BluetoothConnection
     do {
         physical = try await probeDeadline(.seconds(30), discard: { await $0.close() }) { try await radio.connect(id: context.card.id, generation: epoch) }

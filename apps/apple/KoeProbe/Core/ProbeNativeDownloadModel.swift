@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import KoeSession
 import KoeDownload
+import KoeTransport
 
 // Local UI scheduling seam, independent of the producer's measurement clock.
 // It never supplies timestamps or rates to ProbeTimingReport.
@@ -43,6 +44,8 @@ struct ProbeDownloadDisplayClock: Sendable {
     private var timingRevision: UInt64 = 0
     @ObservationIgnored private var timingTask: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
+    @ObservationIgnored private var connectionDiagnosticTask: Task<Void, Never>?
+    private var connectionDiagnosticRevision: UInt64 = 0
     @ObservationIgnored var onStartupFailure: (@MainActor () -> Void)?
     public convenience init(runtime: (any ProbeNativeDownloadRunning)?) {
         self.init(runtime: runtime, displayClock: .continuous())
@@ -50,7 +53,7 @@ struct ProbeDownloadDisplayClock: Sendable {
     init(runtime: (any ProbeNativeDownloadRunning)?, displayClock: ProbeDownloadDisplayClock) {
         self.runtime = runtime; self.displayClock = displayClock
     }
-    deinit { task?.cancel(); flush?.cancel(); timingTask?.cancel(); timingFlush?.cancel(); cancellation?.cancel() }
+    deinit { task?.cancel(); flush?.cancel(); timingTask?.cancel(); timingFlush?.cancel(); cancellation?.cancel(); connectionDiagnosticTask?.cancel() }
     public var canControl: Bool {
         guard active, !busy, case .paused = batchState else { return false }
         return true
@@ -59,7 +62,7 @@ struct ProbeDownloadDisplayClock: Sendable {
     public var canStart: Bool { supported && !active && !busy && available != nil && !selected.isEmpty && outputDirectory != nil && targetsConfirmed && outputConfirmed }
     public func present(_ snapshot: ListSnapshot) {
         guard !active else { return }
-        token = UUID(); flush?.cancel(); flush = nil; resetTiming()
+        token = UUID(); invalidateConnectionDiagnostic(); flush?.cancel(); flush = nil; resetTiming()
         available = snapshot.completeness == .complete ? snapshot : nil
         selected = []; targetsConfirmed = false; outputConfirmed = false
     }
@@ -77,7 +80,7 @@ struct ProbeDownloadDisplayClock: Sendable {
             guard rows.count == selected.count else { throw ProbeNativeDownloadFailure.invalidTarget }
             let grant = try ProbeNativeDownloadAuthorization(snapshot: available, targets: rows, outputDirectory: outputDirectory,
                 confirmedTargets: targetsConfirmed, confirmedOutput: outputConfirmed)
-            token = UUID(); let operation = token; resetTiming()
+            token = UUID(); let operation = token; invalidateConnectionDiagnostic(); resetTiming()
             active = true; busy = true; batchState = .running; reports = []; progress = nil; itemStates = [:]
             status = "已显式授权所选目标和输出目录；串行下载，逐条核对并重连。"
             task = Task { [weak self] in
@@ -98,6 +101,7 @@ struct ProbeDownloadDisplayClock: Sendable {
     }
     public func control(_ action: ProbeNativeDownloadAction) {
         guard canControl, let runtime else { return }
+        invalidateConnectionDiagnostic()
         busy = true; let operation = token
         timingRevision &+= 1; timingTask?.cancel(); timingFlush?.cancel(); timingFlush = nil
         task = Task { [weak self] in
@@ -110,7 +114,7 @@ struct ProbeDownloadDisplayClock: Sendable {
     public func cancel() async {
         if let cancellation { await cancellation.value; return }
         let previous = task
-        token = UUID(); busy = true; previous?.cancel(); flush?.cancel(); flush = nil
+        token = UUID(); invalidateConnectionDiagnostic(); busy = true; previous?.cancel(); flush?.cancel(); flush = nil
         let cleanup = Task { [self] in
             await runtime?.cancelNativeBatch(); await previous?.value
             active = false; busy = false; task = nil; batchState = .cancelled
@@ -121,6 +125,53 @@ struct ProbeDownloadDisplayClock: Sendable {
         }
         cancellation = cleanup
         await cleanup.value
+    }
+    func connectionDiagnosticDeliveryForTesting() -> Task<Void, Never>? { connectionDiagnosticTask }
+    func waitForConnectionDiagnostic() async { await connectionDiagnosticTask?.value }
+    private func invalidateConnectionDiagnostic() {
+        connectionDiagnosticRevision &+= 1
+        connectionDiagnosticTask?.cancel(); connectionDiagnosticTask = nil
+    }
+    private func requestConnectionDiagnostic(operation: UUID) {
+        invalidateConnectionDiagnostic()
+        guard operation == token, active, case .paused(let issue) = batchState,
+              issue != .awaitingUserResume else { return }
+        // Preserve saved/retention and stronger identity/anomaly facts before
+        // awaiting an optional diagnostic provider. This is never a root cause.
+        let base = retentionAwareStatus(status)
+        status = base
+        guard let provider = runtime as? any ProbeNativeConnectionDiagnosing else {
+            status = base + " native_connect=not_measured"
+            return
+        }
+        let revision = connectionDiagnosticRevision, state = batchState
+        connectionDiagnosticTask = Task { [weak self] in
+            let diagnostic = await provider.nativeConnectionDiagnostic()
+            guard !Task.isCancelled, let self, token == operation,
+                  connectionDiagnosticRevision == revision, active,
+                  batchState == state else { return }
+            status = base + " " + Self.connectionDiagnosticText(diagnostic)
+        }
+    }
+    private func retentionAwareStatus(_ base: String) -> String {
+        guard let report = reports.first(where: { $0.id == currentItemID }) ?? reports.last else { return base }
+        let saved: Bool
+        if case .saved = report.report.download { saved = true } else { saved = false }
+        let copy = saved ? " 本机副本已保存；" : " "
+        if report.issue == .identityChanged { return base + copy + "设备身份或固件证据冲突，原授权不可沿用。" }
+        if report.outcome == .savedRetentionAnomalous { return base + copy + "卡上原件状态异常，请重新检查录音卡。" }
+        if report.outcome == .savedOriginalAbsent { return base + copy + "卡上已找不到原录音。" }
+        if let issue = report.issue, [.catalogChanged, .ambiguousOriginal, .invalidSelection, .reselectRequired].contains(issue) {
+            return base + copy + "清单或选择证据已变化，需重新选择。"
+        }
+        if report.outcome == .savedRetentionUnknown { return base + copy + "卡上留存待确认。" }
+        return base
+    }
+    private static func connectionDiagnosticText(_ value: BluetoothConnectionDiagnostic?) -> String {
+        guard let value else { return "native_connect=not_measured" }
+        // Every rendered token is from Kit's fixed enums/bounded scalar fields.
+        // retire_last is recent recorded history, never a causal attribution.
+        return "native_connect stage=\(value.stage.rawValue) reason=\(value.reason.rawValue) code=\(value.errorCode.rawValue) submitted=\(value.connectSubmitted ? "true" : "false") retire_last=\(value.lastRetireReason?.rawValue ?? "not_measured") elapsed_ms=\(value.elapsedMilliseconds)"
     }
     func waitUntilSettled() async { await task?.value }
     func waitForTiming() async { await timingTask?.value }
@@ -156,6 +207,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         case .state(let state):
             guard batchState != state else { return }
             batchState = state; status = Self.batchText(state)
+            if case .paused = state { status = retentionAwareStatus(status) }
             switch state {
             case .idle, .running: scheduleNumbers(operation: operation)
             default: finishNumbers(operation: operation)
@@ -225,6 +277,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         default: break
         }
         status = Self.batchText(snapshot.state)
+        requestConnectionDiagnostic(operation: operation)
     }
     private func failed(_ error: any Error, operation: UUID, duringStart: Bool = false) {
         guard operation == token else { return }
@@ -232,7 +285,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         if duringStart {
             // No recoverable paused batch was returned. Expire its authority and
             // queued presentation callbacks before permitting another read/start.
-            token = UUID(); flush?.cancel(); flush = nil
+            token = UUID(); invalidateConnectionDiagnostic(); flush?.cancel(); flush = nil
             pendingProgress = nil; lastNumbersAt = nil
             active = false; batchState = .idle
             available = nil; selected = []; targetsConfirmed = false; outputConfirmed = false
@@ -245,6 +298,7 @@ struct ProbeDownloadDisplayClock: Sendable {
         if error as? ProbeBatchIssue == .savedCopyCannotBeRedownloaded { status = "副本已完整保存；只能重新核对留存，不重复下载。" }
         else { status = "下载或核对未通过；未自动重发。保留本机完整副本，请重新检查。" }
         finishNumbers(operation: operation)
+        requestConnectionDiagnostic(operation: operation)
     }
     public static func stateText(_ state: DownloadItemState) -> String {
         switch state {

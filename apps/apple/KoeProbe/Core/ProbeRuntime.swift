@@ -3,7 +3,7 @@ import KoeSession
 import KoeTransport
 import KoeDownload
 
-public actor ProbeRuntime {
+public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     public let sessions: SessionCoordinator
     public let listing: RecordingListing
     private let readFailures: ProbeReadFailureCollector
@@ -23,6 +23,12 @@ public actor ProbeRuntime {
     private var selectedNativeCard: AdvertisedCard?
     private var nativeContext: ProbeNativeDownloadContext?
     private var nativeOperation: UUID?
+    private struct NativeConnectionAttempt: Equatable {
+        let authorization: UUID
+        let operation: UUID
+        let generation: UUID
+    }
+    private var nativeConnectionAttempt: NativeConnectionAttempt?
     private var nativePhysical: (any BluetoothConnection)?
     private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
     private var nativeBatch: ProbeBatchCoordinator?
@@ -126,6 +132,16 @@ public actor ProbeRuntime {
             preparationSelection = (connected.generation, operations)
         } catch { selectedNativeCard = nil; preparationSelection = nil; await credentials.clear(); throw error }
     }
+    public func nativeConnectionDiagnostic() async -> BluetoothConnectionDiagnostic? {
+        guard !Task.isCancelled, let owned = nativeConnectionAttempt,
+              nativeContext?.authorization.id == owned.authorization,
+              nativeBatchCancellation == nil else { return nil }
+        let value = await radio.connectionDiagnostic(for: owned.generation)
+        guard !Task.isCancelled, nativeConnectionAttempt == owned,
+              nativeContext?.authorization.id == owned.authorization,
+              nativeBatchCancellation == nil else { return nil }
+        return value
+    }
     public func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? { readFailures.snapshot() }
     public func refresh() async throws -> ListingReadResult {
         readFailures.reset()
@@ -141,6 +157,7 @@ public actor ProbeRuntime {
         }
     }
     public func disconnect() async {
+        nativeConnectionAttempt = nil
         readFailures.reset()
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
         nativeContext = nil; nativeOperation = nil; selectedNativeCard = nil
@@ -158,6 +175,7 @@ public actor ProbeRuntime {
         try Task.checkCancellation()
         try await sessions.verify(authorization.snapshot.session)
         guard nativeContext == nil, nativeOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeConnectionAttempt = nil
         nativeContext = ProbeNativeDownloadContext(authorization: authorization, card: card, keys: keys,
             verifiedViews: [authorization.snapshot.session.generation: authorization.snapshot.session])
         nativeLogicalDrained = false // first audited acquisition performs the barrier inside batch timing
@@ -184,7 +202,11 @@ public actor ProbeRuntime {
         guard nativeOperation == operation, nativeContext?.authorization.id == authorization.id else { throw ProbeNativeDownloadFailure.revoked }
         let radio = self.radio, timings = self.nativeTimings
         let scope = attempt.map(ProbeTimingScope.attempt) ?? nativeTimingScope
-        let work = Task { try await probeOpenNative(radio: radio, context: context, timings: timings, scope: scope) }
+        // Bind synchronously before opening. Failure/cleanup never waits for a
+        // diagnostic read; a paused UI can query this exact generation later.
+        let generation = UUID()
+        nativeConnectionAttempt = NativeConnectionAttempt(authorization: authorization.id, operation: operation, generation: generation)
+        let work = Task { try await probeOpenNative(radio: radio, context: context, timings: timings, scope: scope, generation: generation) }
         nativeOpening = work
         do {
             let value = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
