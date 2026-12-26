@@ -24,7 +24,9 @@ public actor ProbeBatchCoordinator {
     private var itemReports: [UUID: ProbeBatchItemReport] = [:]
     private var reportHistory: [UUID: [ProbeBatchItemReport]] = [:]
     private var worker: Task<Void, Never>?
+    private var workerOwner: UUID?
     private var queue: DownloadQueue?
+    private var queueOwner: UUID?
     private var auditTask: Task<ListSnapshot, any Error>?
     private var cancelled = false
     private var controlling = false
@@ -46,6 +48,21 @@ public actor ProbeBatchCoordinator {
     private var lastSuccessfulRetentionAt: Duration?
     private var lastProgress: Duration?
     private var observers: [UUID: AsyncStream<ProbeBatchEvent>.Continuation] = [:]
+    private enum RecoveryIntent { case stopCurrent, switchTarget(UUID) }
+    private struct RecoveryLease {
+        let id = UUID()
+        let item: UUID
+        let owner: UUID
+        let worker: Task<Void, Never>
+        let queue: DownloadQueue
+        let intent: RecoveryIntent
+    }
+    private var recoveryControl: RecoveryLease?
+    private var recoveryInterruption: RecoveryLease?
+    private var recoveryRegistrations: [CheckedContinuation<Void, Never>] = []
+    func waitForRecoveryInterruptionForTesting() async {
+        if recoveryInterruption == nil { await withCheckedContinuation { recoveryRegistrations.append($0) } }
+    }
 
     public init(source: any DownloadSource, auditor: any ProbeCardAuditing, directory: DownloadDirectory,
                 clock: any DownloadClock, timings: ProbeTimingRecorder? = nil) {
@@ -122,10 +139,14 @@ public actor ProbeBatchCoordinator {
     }
     private func launch() {
         endedAt = nil; setState(.running)
-        worker = Task { [weak self] in guard let self else { return }; await self.run() }
+        let owner = UUID(); workerOwner = owner
+        worker = Task { [weak self] in guard let self else { return }; await self.run(owner: owner) }
     }
-    private func run() async {
-        defer { queue = nil; worker = nil }
+    private func run(owner: UUID) async {
+        defer {
+            if queueOwner == owner { queue = nil; queueOwner = nil }
+            if workerOwner == owner { worker = nil; workerOwner = nil }
+        }
         while currentIndex < ledger.items.count, !cancelled, !Task.isCancelled {
             let item = ledger.items[currentIndex]
             do {
@@ -143,12 +164,15 @@ public actor ProbeBatchCoordinator {
                 let matches = try fresh.entries.filter { try ProbeOriginalKey($0) == key }
                 guard matches.count == 1, let original = matches.first else { throw ProbeBatchIssue.ambiguousOriginal }
                 let request = DownloadRequest(session: fresh.session, entry: original, candidate: item.request.candidate, forceDownload: item.request.forceDownload)
-                let download = try await download(request, item: item.id, before: before)
+                let download = try await download(request, item: item.id, before: before, owner: owner)
                 if case .saved = download.download {
                     if cancelled || Task.isCancelled { break }
                     await auditSaved(item: item.id)
                     guard !cancelled, let report = itemReports[item.id], report.issue == nil,
                           report.report.retention.status == .present, !selectionInvalid else { break }
+                    // An explicit recovery owner joins this worker before
+                    // changing the outer ledger/index. Never advance past it.
+                    if interrupted(item: item.id, owner: owner) { break }
                     currentIndex += 1
                 } else {
                     let ended = try await now()
@@ -173,12 +197,13 @@ public actor ProbeBatchCoordinator {
             // only it can publish the final cancelled wall/denominator.
             setState(.cancelled)
         } else if Task.isCancelled {
-            await settleTerminal(.cancelled, at: try? await now())
+            if recoveryInterruption?.owner == owner { setState(.paused(.downloadFailed)) }
+            else { await settleTerminal(.cancelled, at: try? await now()) }
         } else if currentIndex == ledger.items.count {
             let terminal: ProbeBatchState = ledger.snapshot.skippedCount == 0 && ledger.snapshot.cancelledCount == 0 ? .completed : .partial
             let end = ledger.items.last?.state == .saved ? lastSuccessfulRetentionAt : (try? await now())
             await settleTerminal(terminal, at: end)
-        } else if case .paused = state {
+        } else if case .paused = state, !switching(owner: owner) {
             // Preserve the existing provisional snapshot endpoint, but never
             // publish it as a terminal batch wall. Launch clears it on recovery.
             let paused = try? await now()
@@ -189,10 +214,20 @@ public actor ProbeBatchCoordinator {
         }
         await progress(force: true)
     }
-    private func download(_ request: DownloadRequest, item: UUID, before: ProbeAuditObservation) async throws -> DownloadReport {
+    private func interrupted(item: UUID, owner: UUID) -> Bool {
+        recoveryInterruption?.item == item && recoveryInterruption?.owner == owner
+    }
+    private func switching(owner: UUID) -> Bool {
+        guard let lease = recoveryInterruption, lease.owner == owner else { return false }
+        if case .switchTarget = lease.intent { return true }; return false
+    }
+    private func releaseQueue(_ current: DownloadQueue, owner: UUID) {
+        if queueOwner == owner, queue === current { queue = nil; queueOwner = nil }
+    }
+    private func download(_ request: DownloadRequest, item: UUID, before: ProbeAuditObservation, owner: UUID) async throws -> DownloadReport {
         let observed = ProbeBatchSource(source: source, item: item, timings: timings)
         let current = DownloadQueue(source: observed, directory: directory, clock: clock)
-        queue = current
+        queue = current; queueOwner = owner
         let queueID = try await current.enqueue(request), stream = await current.events(for: queueID)
         try ledger.update(item, state: .connecting); emit(.itemState(item, .connecting)); await progress(force: true)
         var first: Duration?, last: Duration?, validation: Duration?, effective: UInt64 = 0
@@ -222,11 +257,12 @@ public actor ProbeBatchCoordinator {
             effective = request.entry.byteCount // authoritative even if cancellation detached byte observations
             try ledger.update(item, state: .saved, received: request.entry.byteCount)
         } else {
-            try ledger.update(item, state: cancelled ? .cancelled : .failed, received: effective)
+            if interrupted(item: item, owner: owner), case .cancelled = result.download { try ledger.cancel(item) }
+            else { try ledger.update(item, state: cancelled ? .cancelled : .failed, received: effective) }
             if await current.failureHistory(for: queueID).contains(.reselectRequired) { selectionInvalid = true }
         }
         let time: Duration
-        do { time = try await now() } catch { await current.shutdown(); queue = nil; throw error }
+        do { time = try await now() } catch { await current.shutdown(); releaseQueue(current, owner: owner); throw error }
         let captured = await observed.requestTiming()
         do { if let captured {
             let requested = captured.time, boundary = captured.boundary
@@ -237,9 +273,9 @@ public actor ProbeBatchCoordinator {
             if let first, let last { try await record(.receiving, item: item, from: first, to: last) }
             if let validation { try await record(.validationAndSave, item: item, from: validation, to: time, succeeded: saved != nil) }
             if let saved { try await record(.requestToSaved, item: item, from: requested, to: saved, requestBoundary: boundary) }
-        } } catch { await current.shutdown(); queue = nil; throw error }
-        await current.shutdown(); queue = nil
-        emit(.itemState(item, { if case .saved = result.download { return .saved }; return cancelled ? .cancelled : .failed }()))
+        } } catch { await current.shutdown(); releaseQueue(current, owner: owner); throw error }
+        await current.shutdown(); releaseQueue(current, owner: owner)
+        emit(.itemState(item, { if case .saved = result.download { return .saved }; if case .cancelled = result.download { return .cancelled }; return cancelled ? .cancelled : .failed }()))
         await progress(force: true)
         return result
     }
@@ -404,7 +440,143 @@ public actor ProbeBatchCoordinator {
         let queued = try await now(); try await endManualPause(at: queued)
         queuedAt[id] = queued
         guard !cancelled else { throw ProbeBatchIssue.cancelled }
-        try ledger.retry(id); itemReports.removeValue(forKey: id); launch()
+        if ledger.items[currentIndex].state == .cancelled {
+            guard let report = itemReports[id], case .cancelled = report.report.download else { throw ProbeBatchIssue.invalidSelection }
+            try ledger.update(id, state: .waiting, received: 0)
+        } else { try ledger.retry(id) }
+        itemReports.removeValue(forKey: id); launch()
+    }
+    private func reserveRecovery(_ intent: RecoveryIntent) throws -> RecoveryLease {
+        guard !cancelled, !Task.isCancelled else { throw ProbeBatchIssue.cancelled }
+        guard !identityInvalid, !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        guard !controlling, state == .running, let worker, let owner = workerOwner,
+              let queue, queueOwner == owner, ledger.items.indices.contains(currentIndex) else { throw ProbeBatchIssue.busy }
+        let item = ledger.items[currentIndex]
+        guard item.state != .saved else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+        guard [.connecting, .receiving, .awaitingCompletion, .awaitingWindowEnd, .validating].contains(item.state) else { throw ProbeBatchIssue.busy }
+        guard ledger.snapshot.unresolvedFailures == 0 else { throw ProbeBatchIssue.busy }
+        let lease = RecoveryLease(item: item.id, owner: owner, worker: worker, queue: queue, intent: intent)
+        controlling = true; recoveryControl = lease
+        return lease
+    }
+    private func beginRecoveryInterruption(_ lease: RecoveryLease) {
+        recoveryInterruption = lease
+        let registrations = recoveryRegistrations; recoveryRegistrations = []
+        for registration in registrations { registration.resume() }
+    }
+    private func validateRecoveryOwnership(_ lease: RecoveryLease) throws {
+        guard !cancelled, !Task.isCancelled else { throw ProbeBatchIssue.cancelled }
+        guard controlling, recoveryControl?.id == lease.id else { throw ProbeBatchIssue.busy }
+        guard !identityInvalid, !selectionInvalid else { throw ProbeBatchIssue.reselectRequired }
+        guard ledger.items.indices.contains(currentIndex), ledger.items[currentIndex].id == lease.item else { throw ProbeBatchIssue.invalidSelection }
+        if case .switchTarget(let id) = lease.intent {
+            guard let target = ledger.items.first(where: { $0.id == id }), target.state == .waiting,
+                  target.id != lease.item else { throw ProbeBatchIssue.invalidSelection }
+        }
+    }
+    private func validateRecovery(_ lease: RecoveryLease, afterClosing: Bool = false) throws {
+        try validateRecoveryOwnership(lease)
+        if !afterClosing {
+            guard ledger.items[currentIndex].state != .saved else { throw ProbeBatchIssue.savedCopyCannotBeRedownloaded }
+            guard workerOwner == lease.owner, queueOwner == lease.owner, queue === lease.queue else { throw ProbeBatchIssue.busy }
+        } else {
+            guard worker == nil, queue == nil else { throw ProbeBatchIssue.busy }
+        }
+    }
+    private func finishRecovery(_ lease: RecoveryLease) {
+        guard recoveryControl?.id == lease.id else { return }
+        recoveryControl = nil
+        if recoveryInterruption?.id == lease.id { recoveryInterruption = nil }
+        if worker == nil, case .paused = state, pausedAt == nil {
+            pausedAt = lastTime
+            if ledger.items.indices.contains(currentIndex) { pausedItem = ledger.items[currentIndex].id; pausedItems.insert(lease.item) }
+        }
+        finishControl()
+    }
+    private func finishUnstartedSavedAudit(_ lease: RecoveryLease) async throws {
+        guard let report = itemReports[lease.item], case .saved = report.report.download else { return }
+        if report.issue == nil, report.report.retention.status == .present { return }
+        // Cancellation may win after save but before the planned post checks.
+        // Finish that original plan; never silently retry an already failed
+        // retention observation or replace a stronger identity/anomaly fact.
+        guard report.observations.count == 1, report.observations.first?.point == .before,
+              report.issue == nil else { throw report.issue ?? ProbeBatchIssue.auditUnavailable }
+        await auditSaved(item: lease.item)
+        try validateRecovery(lease, afterClosing: true)
+    }
+    private func drainRecovery(_ lease: RecoveryLease) async throws {
+        await lease.queue.cancel()
+        let afterClose: ProbeBatchIssue?
+        do { try validateRecoveryOwnership(lease); afterClose = nil }
+        catch { afterClose = error as? ProbeBatchIssue ?? .busy }
+        // Even a superseded/cancelled control still owes its captured worker's
+        // cleanup. Never release the lease early or join a replacement worker.
+        await lease.worker.value
+        try validateRecovery(lease, afterClosing: true)
+        if let afterClose { throw afterClose }
+    }
+    public func cancelCurrentDownload() async throws {
+        let lease = try reserveRecovery(.stopCurrent)
+        defer { finishRecovery(lease) }
+        try validateRecovery(lease)
+        beginRecoveryInterruption(lease)
+        lease.worker.cancel()
+        try await drainRecovery(lease)
+        try validateRecovery(lease, afterClosing: true)
+        try await finishUnstartedSavedAudit(lease)
+        try validateRecovery(lease, afterClosing: true)
+        // A saved copy can win the queue's close barrier. Retain it and its
+        // completed retention audit; cancellation cannot turn it into a retry.
+        guard let report = itemReports[lease.item] else { throw ProbeBatchIssue.downloadFailed }
+        if case .saved = report.report.download,
+           report.issue == nil, report.report.retention.status == .present { setState(.paused(.awaitingUserResume)) }
+        else if case .running = state { setState(.paused(.downloadFailed)) }
+        await progress(force: true)
+        try validateRecovery(lease, afterClosing: true)
+    }
+    public func switchImmediately(to id: UUID, confirmed: Bool) async throws -> Bool {
+        guard confirmed else { return false }
+        guard let target = ledger.items.first(where: { $0.id == id }), target.state == .waiting else { throw ProbeBatchIssue.invalidSelection }
+        let lease = try reserveRecovery(.switchTarget(id))
+        defer { finishRecovery(lease) }
+        let verification: DownloadVerification
+        do { verification = try await source.verify(target.request) }
+        catch {
+            try validateRecovery(lease)
+            if let issue = error as? ProbeBatchIssue {
+                invalidateSelectionIfNeeded(issue)
+                throw issue
+            }
+            if error as? DownloadIssue == .reselectRequired { selectionInvalid = true; throw ProbeBatchIssue.reselectRequired }
+            throw ProbeBatchIssue.auditUnavailable
+        }
+        try validateRecovery(lease)
+        switch verification {
+        case .unchanged: break
+        case .changed: selectionInvalid = true; throw ProbeBatchIssue.reselectRequired
+        case .unknown: throw ProbeBatchIssue.auditUnavailable
+        }
+        beginRecoveryInterruption(lease)
+        lease.worker.cancel()
+        try await drainRecovery(lease)
+        try validateRecovery(lease, afterClosing: true)
+        try await finishUnstartedSavedAudit(lease)
+        try validateRecovery(lease, afterClosing: true)
+        guard let report = itemReports[lease.item] else { throw ProbeBatchIssue.downloadFailed }
+        switch report.report.download {
+        case .saved:
+            guard report.issue == nil, report.report.retention.status == .present else { throw report.issue ?? ProbeBatchIssue.auditUnavailable }
+        case .cancelled: break
+        case .failed: throw ProbeBatchIssue.downloadFailed
+        }
+        let waiting = ledger.items.filter { $0.state == .waiting }.map(\.id)
+        try ledger.reorderWaiting([id] + waiting.filter { $0 != id })
+        guard let index = ledger.items.firstIndex(where: { $0.id == id }) else { throw ProbeBatchIssue.invalidSelection }
+        currentIndex = index; recoveryInterruption = nil
+        // No cancelled/failed item is re-enqueued. The normal worker performs
+        // the new full-list/same-card audit before issuing the waiting target.
+        launch()
+        return true
     }
     public func skipFailedAndContinue() async throws {
         guard worker == nil, !controlling, case .paused = state else { throw ProbeBatchIssue.busy }

@@ -7,6 +7,8 @@ import KoeDownload
 
 @main struct KoeProbeApp: App {
     @State private var model = ProbeModel(runtime: try? ProbeRuntime(radio: CoreBluetoothRadio()))
+    @State private var showingSwitchConfirmation = false
+    @State private var confirmingSwitch = false
     var body: some Scene {
         WindowGroup("KoeProbe · 清单与显式授权下载") {
             ScrollView {
@@ -50,6 +52,11 @@ import KoeDownload
                     Toggle("确认使用上述输出目录；完整校验后保存，不覆盖已有文件", isOn: Binding(get: { model.download.outputConfirmed }, set: { model.download.outputConfirmed = $0 })).disabled(model.download.active)
                     Button("确认并开始授权下载", action: model.download.start).disabled(!model.download.canStart || model.busy)
                     Text(model.download.status).accessibilityIdentifier("probeDownloadStatus")
+                    Button("停止当前项（保留批次，手动从头重试）") {
+                        Task { _ = await model.download.cancelCurrentDownload() }
+                    }.disabled(!model.download.canStopCurrentDownload)
+                    Text("停止当前项会等待旧连接安全关闭，不自动重发。断开 / 取消批次会撤销整批授权，两者不同。")
+                        .font(.caption).foregroundStyle(.secondary)
                     if let progress = model.download.progress {
                         Text("完成 \(progress.completedCount)/\(progress.items.count) · 有效字节 \(progress.receivedBytes)/\(progress.targetBytes) B · 跳过 \(progress.skippedCount) · 取消 \(progress.cancelledCount)")
                         if let fraction = progress.fraction { ProgressView(value: fraction).accessibilityIdentifier("probeBatchProgress") }
@@ -59,6 +66,13 @@ import KoeDownload
                                 Text("条目 \(index + 1)/\(progress.items.count) · \(item.id == model.download.currentItemID ? "当前" : "")\(ProbeNativeDownloadModel.stateText(model.download.itemStates[item.id] ?? item.state))")
                                 Text("有效字节 \(item.received)/\(item.request.entry.byteCount) B")
                                 ProgressView(value: Double(item.received), total: Double(item.request.entry.byteCount))
+                                if item.state == .waiting {
+                                    Button("立即切换到条目 \(index + 1)") {
+                                        if model.download.requestImmediateSwitch(to: item.id) {
+                                            confirmingSwitch = false; showingSwitchConfirmation = true
+                                        }
+                                    }.disabled(!model.download.canRequestImmediateSwitch(to: item.id))
+                                }
                             }
                         }
                     }
@@ -79,6 +93,28 @@ import KoeDownload
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(20)
             }.frame(minWidth: 820, minHeight: 680).task { await model.observe() }
+                .confirmationDialog("确认立即切换？", isPresented: Binding(
+                    get: { showingSwitchConfirmation && model.download.pendingSwitchTarget != nil },
+                    set: {
+                        showingSwitchConfirmation = $0
+                        if !$0, !confirmingSwitch { model.download.cancelImmediateSwitchConfirmation() }
+                    }
+                )) {
+                    Button("确认取消当前项并切换", role: .destructive) {
+                        // Capture confirmation before SwiftUI dismisses the
+                        // dialog; dismissal must not race away the pending ID.
+                        confirmingSwitch = true
+                        Task { _ = await model.download.confirmImmediateSwitch(); confirmingSwitch = false }
+                    }
+                    Button("保持当前下载", role: .cancel) {
+                        confirmingSwitch = false; model.download.cancelImmediateSwitchConfirmation()
+                    }
+                } message: {
+                    if let id = model.download.pendingSwitchTarget,
+                       let index = model.download.progress?.items.firstIndex(where: { $0.id == id }) {
+                        Text("目标：条目 \(index + 1)。\n" + ProbeNativeDownloadModel.immediateSwitchWarning)
+                    } else { Text(ProbeNativeDownloadModel.immediateSwitchWarning) }
+                }
         }
     }
     @MainActor private func chooseOutput() {
