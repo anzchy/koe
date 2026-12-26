@@ -23,7 +23,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>仅在您明确操作后搜索并连接本人的 GetSeed 录音卡，正常认证并只读核对录音清单；不会下载、对时、删除或上传。</string>
+	<string>用于在您明确操作后搜索、连接并核对本人的 GetSeed 录音卡清单；仅在您另行显式授权目标及输出目录后，下载所选卡上录音。不会自动下载，不执行自动对时、删除、清卡或上传。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

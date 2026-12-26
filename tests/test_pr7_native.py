@@ -4,11 +4,12 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'tools/p0'))
+from build_support import owner_python_config
 
 
 @unittest.skipUnless(sys.platform=='darwin','macOS native launcher only')
@@ -26,14 +27,14 @@ class NativeLauncherTests(unittest.TestCase):
             with open(app/'Contents/Info.plist','wb') as stream:plistlib.dump(info,stream)
             script=('import json\nfrom pathlib import Path\n'
                     f'result=Path({str(result)!r})\n'+bootstrap)
-            constants=dict(PY_BASE=str(root/'missing-python') if bad_home else sys.base_prefix,
+            python=owner_python_config(sys.executable)
+            constants=dict(PY_BASE=str(root/'missing-python') if bad_home else python['base'],
                 PY_PROGRAM=str(macos/'Simulation'),RESULT_PATH=str(result),RESULT_SCHEMA='koe-pr7-synthetic',
                 BUNDLE_ID='local.koe.pr7.native-simulation',PY_BOOTSTRAP=script)
             (root/'LaunchConfig.h').write_text('\n'.join('#define '+k+' '+json.dumps(v) for k,v in constants.items())+'\n')
-            lib=Path(sysconfig.get_config_var('LIBDIR'))/sysconfig.get_config_var('LDLIBRARY')
             built=subprocess.run(['xcrun','clang','-fobjc-arc','-framework','Foundation',
-                '-I'+sysconfig.get_config_var('INCLUDEPY'),'-I'+str(root),str(ROOT/'tools/p0/ReadOnlyLauncher.m'),
-                str(lib),'-Wl,-rpath,'+str(lib.parent),'-o',str(macos/'Simulation')],capture_output=True,text=True)
+                '-I'+python['include'],'-I'+str(root),str(ROOT/'tools/p0/ReadOnlyLauncher.m'),
+                *python['link_args'],'-o',str(macos/'Simulation')],capture_output=True,text=True)
             self.assertEqual(built.returncode,0,'Native fixture compile failed')
             signed=subprocess.run(['codesign','--force','--sign','-',str(app)],capture_output=True)
             self.assertEqual(signed.returncode,0,'Native fixture signing failed')

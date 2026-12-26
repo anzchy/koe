@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools/p0'))
@@ -33,6 +34,14 @@ class BuilderIntegrationTests(unittest.TestCase):
                 (fixture/folder).mkdir(parents=True,exist_ok=True)
                 for name in names:shutil.copyfile(ROOT/folder/name,fixture/folder/name)
             (fixture/'getseed-cli/getseed_auth.py').write_text("raise AssertionError('Authentication must not run in native simulation')\n")
+            # Provision the owner interpreter locally even for a bare runner.
+            # No pip/network or borrowed owner configuration/site packages. Symlinks
+            # preserve the base executable's framework/standalone dylib origin.
+            owner=fixture/'.venv'
+            venv.EnvBuilder(with_pip=False,system_site_packages=False,symlinks=True).create(owner)
+            owner_python=owner/'bin/python'
+            self.assertTrue(owner_python.is_file())
+            environments=(('bare',sys._base_executable),('fixture-venv',str(owner_python)))
             business=private/'business-code.txt';business.write_text('0')
             # Each business stub avoids BLE/configuration and writes in place.
             # This independently catches regressions to shared-inode archives.
@@ -61,33 +70,34 @@ class BuilderIntegrationTests(unittest.TestCase):
                 self.assertEqual(subprocess.check_output(['git','rev-parse','HEAD^{commit}'],cwd=fixture,text=True).strip(),head)
                 validate_source_root(fixture)
                 for name,arguments in builders:
-                    with self.subTest(branch=state,builder=name):
-                        command=[sys.executable,str(fixture/'tools/p0'/name),'--build-parent',str(output),*arguments]
-                        built=subprocess.run(command,capture_output=True,text=True,timeout=30)
-                        self.assertEqual(built.returncode,0,'Synthetic builder failed: '+built.stderr)
-                        receipt=json.loads(built.stdout);app=Path(receipt['app']);result=Path(receipt['result'])
-                        self.assertTrue(app.is_relative_to(output))
-                        self.assertEqual(app.parent.stat().st_mode & 0o777,0o700)
-                        signed=subprocess.run(['codesign','--verify','--strict',str(app)],capture_output=True)
-                        self.assertEqual(signed.returncode,0)
-                        import plistlib
-                        with open(app/'Contents/Info.plist','rb') as stream:info=plistlib.load(stream)
-                        binary=app/'Contents/MacOS'/info['CFBundleExecutable']
-                        previous=b'{"status":"OLD_SYNTHETIC_EVIDENCE"}\n'
-                        result.write_bytes(previous);result.chmod(0o600)
-                        for code in (0,3):
-                            business.write_text(str(code))
-                            before=result.read_bytes()
-                            run=subprocess.run([str(binary)],capture_output=True,timeout=20,
-                                env={'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','LC_ALL':'C'})
-                            self.assertEqual(run.returncode,code)
-                            self.assertEqual(json.loads(result.read_text())['status'],'BLOCKED' if code else 'SUCCESS')
-                            self.assertIn(before,[p.read_bytes() for p in (result.parent/'history').glob('*.json')])
-                        if name!='build_macos_list_app.py':
-                            cfg=json.loads(Path(receipt['local_config']).read_text())
-                            self.assertFalse(cfg['human_confirmed_recording_stopped'])
-                            self.assertTrue(cfg['download_authorized'])  # Scoped grant stays separate from stop gate.
-                        for marker in app.parent.rglob('*.claim'):self.fail('Build/simulation consumed download grant')
+                    for environment,python in environments:
+                        with self.subTest(branch=state,builder=name,environment=environment):
+                            command=[python,str(fixture/'tools/p0'/name),'--build-parent',str(output),*arguments]
+                            built=subprocess.run(command,capture_output=True,text=True,timeout=30)
+                            self.assertEqual(built.returncode,0,'Synthetic builder failed: '+built.stderr)
+                            receipt=json.loads(built.stdout);app=Path(receipt['app']);result=Path(receipt['result'])
+                            self.assertTrue(app.is_relative_to(output))
+                            self.assertEqual(app.parent.stat().st_mode & 0o777,0o700)
+                            signed=subprocess.run(['codesign','--verify','--strict',str(app)],capture_output=True)
+                            self.assertEqual(signed.returncode,0)
+                            import plistlib
+                            with open(app/'Contents/Info.plist','rb') as stream:info=plistlib.load(stream)
+                            binary=app/'Contents/MacOS'/info['CFBundleExecutable']
+                            previous=b'{"status":"OLD_SYNTHETIC_EVIDENCE"}\n'
+                            result.write_bytes(previous);result.chmod(0o600)
+                            for code in (0,3):
+                                business.write_text(str(code))
+                                before=result.read_bytes()
+                                run=subprocess.run([str(binary)],capture_output=True,timeout=20,
+                                    env={'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','LC_ALL':'C'})
+                                self.assertEqual(run.returncode,code)
+                                self.assertEqual(json.loads(result.read_text())['status'],'BLOCKED' if code else 'SUCCESS')
+                                self.assertIn(before,[p.read_bytes() for p in (result.parent/'history').glob('*.json')])
+                            if name!='build_macos_list_app.py':
+                                cfg=json.loads(Path(receipt['local_config']).read_text())
+                                self.assertFalse(cfg['human_confirmed_recording_stopped'])
+                                self.assertTrue(cfg['download_authorized'])  # Scoped grant stays separate from stop gate.
+                            for marker in app.parent.rglob('*.claim'):self.fail('Build/simulation consumed download grant')
 
     def test_single_requires_explicit_current_baseline_before_build(self):
         # Argument parsing must stop before worktree/build/config reads.

@@ -1,7 +1,7 @@
 """Build only. Never launch the app or modify TCC/host configuration."""
 import argparse
 import hashlib
-from build_support import validate_source_root, private_build_directory
+from build_support import validate_source_root, private_build_directory, owner_python_config, PythonEmbeddingError
 import json
 import os
 from pathlib import Path
@@ -22,8 +22,8 @@ def main():
     BUILD=private_build_directory(args.build_parent,'koe-list-build-')
     APP=BUILD/'GetSeedP0List.app'
     RESULT=BUILD/'result.json'
-    query = "import json,sys,sysconfig; print(json.dumps(dict(base=sys.base_prefix,include=sysconfig.get_config_var('INCLUDEPY'),lib=sysconfig.get_config_var('LIBDIR'),dylib=sysconfig.get_config_var('LDLIBRARY'),site=sysconfig.get_path('purelib'))))"
-    config = json.loads(subprocess.check_output([str(OWNER_VENV/'bin/python'), '-I', '-c', query], text=True))
+    try: config=owner_python_config(OWNER_VENV/'bin/python')
+    except PythonEmbeddingError as error: raise SystemExit(str(error)) from None
     BUILD.mkdir(parents=True, exist_ok=True)
     os.chmod(BUILD, 0o700)
     macos = APP/'Contents/MacOS'
@@ -52,8 +52,7 @@ def main():
     binary = macos/'GetSeedP0List'
     command = ['xcrun', 'clang', '-fobjc-arc', '-framework', 'Foundation',
                '-I'+config['include'], '-I'+str(BUILD),
-               str(ROOT/'tools/p0/ReadOnlyLauncher.m'), str(Path(config['lib'])/config['dylib']),
-               '-Wl,-rpath,'+config['lib'], '-o', str(binary)]
+               str(ROOT/'tools/p0/ReadOnlyLauncher.m'), *config['link_args'], '-o', str(binary)]
     subprocess.run(command, check=True)
     subprocess.run(['codesign','--force','--sign','-',str(APP)],check=True,capture_output=True)
     subprocess.run(['codesign','--verify','--strict',str(APP)],check=True,capture_output=True)

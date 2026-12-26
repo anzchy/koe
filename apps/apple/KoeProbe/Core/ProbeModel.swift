@@ -10,6 +10,10 @@ public protocol ProbeModelRuntime: Sendable {
     func connect(_ id: UUID, device: String, transport: String) async throws
     func refresh() async throws -> ListingReadResult
     func disconnect() async
+    func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic?
+}
+public extension ProbeModelRuntime {
+    func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? { nil }
 }
 extension ProbeRuntime: ProbeModelRuntime {
     public func states() async -> AsyncStream<ConnectionStatus> { await sessions.states() }
@@ -18,6 +22,7 @@ extension ProbeRuntime: ProbeModelRuntime {
 }
 
 @MainActor @Observable public final class ProbeModel {
+    public let download: ProbeNativeDownloadModel
     public private(set) var status = "未连接；不会自动扫描或连接。"
     public private(set) var candidates: [AdvertisedCard] = []
     public var selected: UUID?
@@ -29,6 +34,10 @@ extension ProbeRuntime: ProbeModelRuntime {
     public private(set) var rows: [String] = []
     public private(set) var summary = "尚未读取；列清单不构成下载授权。存储尾字段含义未知。"
     private enum Kind { case scan, connect, list, cancel }
+    private enum ReadDiagnosticDelivery: String {
+        case pendingSnapshot = "pending_snapshot", pendingDrain = "pending_drain"
+        case refreshingSnapshot = "refreshing_snapshot", snapshotMissing = "snapshot_missing", complete
+    }
     private struct Operation {
         let id = UUID()
         let revision: UInt64
@@ -39,16 +48,24 @@ extension ProbeRuntime: ProbeModelRuntime {
     @ObservationIgnored private var observation: Task<Void, Never>?
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var cancellation: Task<Void, Never>?
+    @ObservationIgnored private var readFailureDelivery: Task<Void, Never>?
+    private var readRevision: UInt64?
     private var active: Operation?
     private var revision: UInt64 = 0
     private var lease: SessionContext?
     public init(runtime: (any ProbeModelRuntime)?) {
         self.runtime = runtime
+        download = ProbeNativeDownloadModel(runtime: runtime as? any ProbeNativeDownloadRunning)
+        download.onStartupFailure = { [weak self] in
+            self?.endSession("下载启动未成功；旧会话及清单已失效，请重新只读连卡。")
+        }
         if runtime == nil { status = "初始化失败；未访问蓝牙。" }
     }
-    deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel() }
+    deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel(); readFailureDelivery?.cancel() }
     func waitForOperation() async { await operation?.value }
+    func waitForReadFailureDiagnostic() async { await readFailureDelivery?.value }
     private func clearClaim() {
+        download.invalidateView()
         rows = []; summary = "当前清单未确认；先前结果不可沿用。存储尾字段含义未知；无下载授权。"
     }
     private func clearInputsAndSelection() {
@@ -63,9 +80,17 @@ extension ProbeRuntime: ProbeModelRuntime {
         busy = false
     }
     private func accepts(_ token: Operation) -> Bool { active?.id == token.id && revision == token.revision }
+    private func acceptsReadDiagnostic(_ terminalRevision: UInt64) -> Bool {
+        revision == terminalRevision && active == nil && !ready
+    }
+    private func presentReadDiagnostic(_ diagnostic: ProbeReadFailureDiagnostic?, delivery: ReadDiagnosticDelivery, message: String) {
+        status = message + " read_diagnostic=" + delivery.rawValue
+        if let diagnostic { status += " " + diagnostic.statusText }
+    }
     private func begin(_ kind: Kind) -> Operation {
         revision &+= 1
         let token = Operation(revision: revision, kind: kind, session: kind == .list ? lease : nil)
+        readRevision = kind == .list ? revision : nil
         active = token; busy = true; clearClaim()
         switch kind {
         case .scan: lease = nil; ready = false; candidates = []; selected = nil; status = "正在开始只读扫描；当次清单未确认。"
@@ -88,8 +113,34 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     private func consume(_ state: ConnectionStatus) async {
+        if download.active { lease = nil; ready = false; status = "只读会话已移交显式授权批次；逐条同 SN 重认证与核对。"; return }
         switch state {
-        case .failed(let issue): endSession(Self.message(issue))
+        case .failed(let issue):
+            let wasRead = readRevision == revision && active?.kind != .cancel
+            let previous = operation
+            endSession(Self.message(issue)) // stop/invalidate before any diagnostic await
+            readRevision = nil
+            if wasRead, let runtime {
+                let terminalRevision = revision, message = Self.message(issue)
+                // Publish progress synchronously: cleanup may not cooperate with
+                // cancellation, but stopped/invalidated UI must remain truthful.
+                presentReadDiagnostic(nil, delivery: .pendingSnapshot, message: message)
+                readFailureDelivery = Task { [weak self] in
+                    // Surface already captured evidence without waiting for read
+                    // cleanup. Afterwards refresh so a specific error can replace
+                    // a physical-notice fallback once that read has drained.
+                    let initial = await runtime.readFailureDiagnostic()
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    self?.presentReadDiagnostic(initial, delivery: .pendingDrain, message: message)
+                    await previous?.value
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    self?.presentReadDiagnostic(initial, delivery: .refreshingSnapshot, message: message)
+                    let final = await runtime.readFailureDiagnostic()
+                    guard self?.acceptsReadDiagnostic(terminalRevision) == true else { return }
+                    let diagnostic = final ?? initial
+                    self?.presentReadDiagnostic(diagnostic, delivery: diagnostic == nil ? .snapshotMissing : .complete, message: message)
+                }
+            }
         case .disconnected: endSession("已断开；先前清单不可沿用。")
         case .ready:
             guard let runtime, active?.kind != .scan, active?.kind != .cancel else { return }
@@ -144,7 +195,7 @@ extension ProbeRuntime: ProbeModelRuntime {
         return true
     }
     public func scan() {
-        guard confirmed, let runtime else { return }
+        guard confirmed, !download.active, let runtime else { return }
         run(.scan) { [self] token in
             let found = try await runtime.discover()
             guard accepts(token), !Task.isCancelled else { return }
@@ -154,7 +205,7 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     public func connect() {
-        guard confirmed, let runtime, let selected else { return }
+        guard confirmed, !download.active, let runtime, let selected else { return }
         let device = deviceKey, transport = transportKey
         if run(.connect, action: { _ in
             try await runtime.connect(selected, device: device, transport: transport)
@@ -163,12 +214,13 @@ extension ProbeRuntime: ProbeModelRuntime {
         }) { deviceKey = ""; transportKey = "" }
     }
     public func list() {
-        guard ready, lease != nil, let runtime else { return }
+        guard ready, !download.active, lease != nil, let runtime else { return }
         run(.list) { [self] token in
             let result = try await runtime.refresh(), snapshot = result.snapshot
             try await runtime.verify(snapshot.session)
             guard accepts(token), !Task.isCancelled, ready else { return }
             guard token.session == lease, snapshot.session == lease else { throw SessionFailure.staleSession }
+            if result.isDownloadReady { download.present(snapshot) }
             rows = snapshot.entries.enumerated().map { index, entry in
                 "S\(String(format: "%03d", index + 1))   \(entry.recordedTime)   \(entry.byteCount) B"
             }
@@ -179,6 +231,7 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     public func cancel() async {
+        if download.active || download.busy { await download.cancel() }
         if let cancellation {
             clearInputsAndSelection()
             await cancellation.value
