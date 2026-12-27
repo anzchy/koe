@@ -135,6 +135,8 @@ public struct LibraryCandidate: Equatable, Codable, Sendable {
 }
 // C1 owns the serial registry; later tickets supply their own migration content.
 // No connection, row, or SQL execution closure leaks into this descriptor.
+// Registration records ordered declarations, not execution of future business
+// DDL. It must never be interpreted as an applied schema upgrade or backup.
 public struct LibraryMigrationRegistration: Equatable, Codable, Sendable {
     public let identifier: String
     public let owner: String

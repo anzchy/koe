@@ -1,0 +1,256 @@
+import Foundation
+import Darwin
+import CryptoKit
+import KoeDownload
+
+// Darwin imports a struct named flock as well as the BSD API. Bind the public
+// libSystem symbol with an explicit C ABI, rather than invoking the imported
+// type's initializer or relying on an underscored Swift calling-convention shim.
+// No symbol or library path is caller-controlled. The image stays retained for
+// the call, and lookup failure fails closed before any writer is admitted.
+private func libraryFileLock(_ fd: Int32, _ operation: Int32) -> Int32 {
+    typealias Function = @convention(c) (Int32, Int32) -> Int32
+    guard let image = Darwin.dlopen(nil, RTLD_LAZY | RTLD_LOCAL) else { errno = ENOSYS; return -1 }
+    guard let symbol = Darwin.dlsym(image, "flock") else {
+        _ = Darwin.dlclose(image); errno = ENOSYS; return -1
+    }
+    let function = unsafeBitCast(symbol, to: Function.self)
+    let result = function(fd, operation)
+    let resultErrno = errno
+    _ = Darwin.dlclose(image)
+    errno = resultErrno // loader cleanup must not erase EWOULDBLOCK/EAGAIN
+    return result
+}
+
+private struct LibraryObjectID: Codable, Equatable, Sendable {
+    let device: UInt64
+    let inode: UInt64
+    init(_ value: stat) { device = UInt64(truncatingIfNeeded: value.st_dev); inode = UInt64(value.st_ino) }
+}
+private struct LibraryIdentityFile: Codable, Equatable, Sendable {
+    let version: Int
+    let libraryID: LibraryID
+    let root: LibraryObjectID
+    let state: LibraryObjectID
+    let audio: LibraryObjectID
+    let lock: LibraryObjectID
+    let database: LibraryObjectID
+}
+
+// Private owning capability, never returned to callers. FDs are immutable;
+// release/deinit share a mutex, and all other use is serialized by KoeLibrary.
+final class LibraryRootLease: @unchecked Sendable {
+    let reference: ManagedLibraryRoot
+    let databasePath: String
+    let rootFD: Int32
+    let stateFD: Int32
+    let audioFD: Int32
+    private let lockFD: Int32
+    private let path: String
+    private let identity: LibraryIdentityFile
+    private let lockID: LibraryObjectID
+    private let databaseID: LibraryObjectID
+    private let releaseLock = NSLock()
+    private var released = false
+
+    private init(reference: ManagedLibraryRoot, path: String, root: Int32, state: Int32, audio: Int32, lock: Int32) throws {
+        self.reference = reference; self.path = path; self.databasePath = path + "/state/library.sqlite"
+        rootFD = root; stateFD = state; audioFD = audio; lockFD = lock
+        let lockID = try LibraryObjectID(Self.regular(lock, singleLink: true))
+        let db = try Self.openFile(state, "library.sqlite", flags: O_RDONLY)
+        defer { Darwin.close(db) }
+        let databaseID = try LibraryObjectID(Self.regular(db, singleLink: true))
+        self.lockID = lockID; self.databaseID = databaseID
+        identity = try LibraryIdentityFile(version: 1, libraryID: reference.libraryID,
+            root: LibraryObjectID(Self.directory(root)), state: LibraryObjectID(Self.directory(state)), audio: LibraryObjectID(Self.directory(audio)),
+            lock: lockID, database: databaseID)
+    }
+    deinit { release() }
+    func release() {
+        releaseLock.lock(); defer { releaseLock.unlock() }
+        guard !released else { return }; released = true
+        _ = libraryFileLock(lockFD, LOCK_UN)
+        for fd in [lockFD, audioFD, stateFD, rootFD] { Darwin.close(fd) }
+    }
+    static func acquire(_ intent: LibraryOpenIntent) throws -> (LibraryRootLease, Bool) {
+        let reference: ManagedLibraryRoot, create: Bool
+        switch intent { case .createNew(let root): reference = root; create = true
+        case .openExisting(let root): reference = root; create = false }
+        let path = try normalizedPath(reference.location)
+        let parts = path.split(separator: "/").map(String.init)
+        guard let name = parts.last else { throw StoreIssue.invalidRequest }
+        var owned: [Int32] = []
+        defer { for fd in owned.reversed() { Darwin.close(fd) } }
+        let rootFD: Int32
+        if create {
+            let parent = try walk(Array(parts.dropLast())); defer { Darwin.close(parent) }
+            guard mkdirat(parent, name, 0o700) == 0 else {
+                if errno == EEXIST { throw StoreIssue.operationConflict }; throw StoreIssue.storageUnavailable
+            }
+            rootFD = try openDirectory(parent, name)
+        } else { rootFD = try walk(parts) }
+        owned.append(rootFD)
+        if create {
+            guard mkdirat(rootFD, "audio", 0o700) == 0, mkdirat(rootFD, "state", 0o700) == 0 else { throw StoreIssue.storageUnavailable }
+        }
+        let state = try openDirectory(rootFD, "state"); owned.append(state)
+        let audio = try openDirectory(rootFD, "audio"); owned.append(audio)
+        let lock = try openFile(state, "writer.lock", flags: O_RDWR | (create ? O_CREAT | O_EXCL : 0)); owned.append(lock)
+        _ = try regular(lock, singleLink: true)
+        guard libraryFileLock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK || errno == EAGAIN { throw StoreIssue.writerBusy }; throw StoreIssue.storageUnavailable
+        }
+        if create {
+            let db = try openFile(state, "library.sqlite", flags: O_RDWR | O_CREAT | O_EXCL)
+            Darwin.close(db)
+        }
+        let lease = try LibraryRootLease(reference: reference, path: path, root: rootFD, state: state, audio: audio, lock: lock)
+        owned = [] // lease now owns every FD, including failure cleanup below
+        try lease.validate(requireIdentity: !create)
+        return (lease, create)
+    }
+    func publishIdentity() throws {
+        try validate(requireIdentity: false)
+        let fd = try Self.openFile(stateFD, "library-id.json", flags: O_WRONLY | O_CREAT | O_EXCL)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try file.write(contentsOf: JSONEncoder().encode(identity)); try file.synchronize(); try file.close()
+            for dir in [stateFD, audioFD, rootFD] { guard fsync(dir) == 0 else { throw StoreIssue.storageUnavailable } }
+        } catch { throw StoreIssue.storageUnavailable }
+        try validate()
+    }
+    func validate(requireIdentity: Bool = true) throws {
+        releaseLock.lock(); let closed = released; releaseLock.unlock()
+        guard !closed else { throw StoreIssue.closed }
+        let reopened = try Self.walk(path.split(separator: "/").map(String.init)); defer { Darwin.close(reopened) }
+        guard try LibraryObjectID(Self.directory(reopened)) == identity.root else { throw StoreIssue.rootIdentityMismatch }
+        for (name, expected) in [("state", identity.state), ("audio", identity.audio)] {
+            let fd = try Self.openDirectory(rootFD, name); defer { Darwin.close(fd) }
+            guard try LibraryObjectID(Self.directory(fd)) == expected else { throw StoreIssue.rootIdentityMismatch }
+        }
+        for (name, expected) in [("writer.lock", lockID), ("library.sqlite", databaseID)] {
+            let fd = try Self.openFile(stateFD, name, flags: O_RDONLY); defer { Darwin.close(fd) }
+            guard try LibraryObjectID(Self.regular(fd, singleLink: true)) == expected else { throw StoreIssue.rootIdentityMismatch }
+        }
+        // SQLite sidecars are never allowed to redirect writes outside state/.
+        for name in ["library.sqlite-wal", "library.sqlite-shm", "library.sqlite-journal"] {
+            var value = stat()
+            if fstatat(stateFD, name, &value, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard value.st_mode & S_IFMT == S_IFREG, value.st_nlink == 1, value.st_uid == geteuid() else { throw StoreIssue.linkedObject }
+            } else if errno != ENOENT { throw StoreIssue.storageUnavailable }
+        }
+        if requireIdentity {
+            let fd = try Self.openFile(stateFD, "library-id.json", flags: O_RDONLY)
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let info = try Self.regular(fd, singleLink: true)
+            guard info.st_size > 0, info.st_size <= 4096 else { throw StoreIssue.rootIdentityMismatch }
+            let data: Data
+            do { data = try file.readToEnd() ?? Data(); try file.close() } catch { throw StoreIssue.storageUnavailable }
+            guard let decoded = try? JSONDecoder().decode(LibraryIdentityFile.self, from: data), decoded == identity else { throw StoreIssue.rootIdentityMismatch }
+        }
+    }
+    func inspect(_ copy: LibraryCopy) throws -> LibraryInspectedFile {
+        try validate()
+        let parts = copy.relativePath.value.split(separator: "/").map(String.init)
+        guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
+        let fd: Int32
+        do { fd = try Self.openFile(audioFD, parts[1], flags: O_RDONLY) }
+        catch StoreIssue.rootMissing { throw StoreIssue.invalidCompleteFile }
+        var before = stat()
+        guard fstat(fd, &before) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+        let inspected = LibraryInspectedFile(root: self, fd: fd, name: parts[1], before: before)
+        try inspected.verifyContent(copy)
+        return inspected
+    }
+    private static func normalizedPath(_ url: URL) throws -> String {
+        guard url.isFileURL, url.query == nil, url.fragment == nil,
+              url.host == nil || url.host == "" || url.host == "localhost" else { throw StoreIssue.invalidRequest }
+        var path = url.path
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard path.hasPrefix("/"), components.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }), path != "/" else { throw StoreIssue.invalidRequest }
+        // Only fixed OS aliases are normalized. Never resolve arbitrary caller
+        // symlinks (notably a replaced library root or its audio directory).
+        if path.hasPrefix("/var/") || path.hasPrefix("/tmp/") { path = "/private" + path }
+        return path
+    }
+    private static func walk(_ parts: [String]) throws -> Int32 {
+        var current = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard current >= 0 else { throw StoreIssue.storageUnavailable }
+        do {
+            for part in parts {
+                let next = try openDirectory(current, part); Darwin.close(current); current = next
+            }
+            return current
+        } catch { Darwin.close(current); throw error }
+    }
+    private static func openDirectory(_ parent: Int32, _ name: String) throws -> Int32 {
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw failure(parent, name) }
+        return fd
+    }
+    private static func openFile(_ parent: Int32, _ name: String, flags: Int32) throws -> Int32 {
+        let fd = openat(parent, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw failure(parent, name) }
+        return fd
+    }
+    private static func failure(_ parent: Int32, _ name: String) -> StoreIssue {
+        let code = errno
+        var value = stat()
+        if fstatat(parent, name, &value, AT_SYMLINK_NOFOLLOW) == 0, value.st_mode & S_IFMT == S_IFLNK { return .linkedObject }
+        return code == ENOENT ? .rootMissing : .storageUnavailable
+    }
+    private static func directory(_ fd: Int32) throws -> stat {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else { throw StoreIssue.storageUnavailable }
+        return info
+    }
+    private static func regular(_ fd: Int32, singleLink: Bool) throws -> stat {
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { throw StoreIssue.linkedObject }
+        guard !singleLink || info.st_nlink == 1 else { throw StoreIssue.linkedObject }
+        return info
+    }
+}
+
+// Immutable validated FD retained through the synchronous DB transaction. No
+// file mutation is exported; destruction occurs after the DB closure joins.
+final class LibraryInspectedFile: @unchecked Sendable {
+    private let root: LibraryRootLease
+    private let fd: Int32
+    private let name: String
+    private let before: stat
+    init(root: LibraryRootLease, fd: Int32, name: String, before: stat) {
+        self.root = root; self.fd = fd; self.name = name; self.before = before
+    }
+    func verifyContent(_ copy: LibraryCopy) throws {
+        let info = before
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink > 0,
+              info.st_size > 0, info.st_size <= 128 * 1024 * 1024, UInt64(info.st_size) == copy.byteCount else { throw StoreIssue.invalidCompleteFile }
+        var bytes = Data(), hash = SHA256(), chunk = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let count = chunk.withUnsafeMutableBufferPointer { buffer in
+                Darwin.read(fd, buffer.baseAddress, buffer.count)
+            }
+            if count < 0 { if errno == EINTR { continue }; throw StoreIssue.storageUnavailable }
+            if count == 0 { break }
+            guard bytes.count + count <= 128 * 1024 * 1024 else { throw StoreIssue.invalidCompleteFile }
+            let data = Data(chunk.prefix(count)); bytes.append(data); hash.update(data: data)
+        }
+        do { try DownloadOgg.validate(bytes) } catch { throw StoreIssue.invalidCompleteFile }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard bytes.count == Int(info.st_size), digest == copy.sha256 else { throw StoreIssue.invalidCompleteFile }
+        try validate()
+    }
+    deinit { Darwin.close(fd) }
+    func validate() throws {
+        try root.validate()
+        var after = stat(), named = stat()
+        guard fstat(fd, &after) == 0, fstatat(root.audioFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              named.st_mode & S_IFMT == S_IFREG, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+              after.st_dev == named.st_dev, after.st_ino == named.st_ino,
+              before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw StoreIssue.invalidCompleteFile }
+    }
+}

@@ -293,3 +293,218 @@ private final class C1Fixture {
     }
 }
 #endif
+
+#if os(macOS)
+extension KoeStoreProcessTests {
+    @Test(arguments: ["digest", "length", "ogg", "symlink"])
+    func actualManagedFileMustMatchItsCompleteEvidenceBeforeRegistration(fault: String) async throws {
+        let fixture = try C1Fixture()
+        let library = try await KoeLibrary.open(.createNew(fixture.root))
+        do {
+            var bytes = fixture.bytes
+            var source = fixture.registration.source
+            var size = fixture.registration.copy.byteCount
+            var digest = fixture.registration.copy.sha256
+            let destination = fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value)
+            if fault == "ogg" {
+                bytes[22] ^= 1 // keep size/digest coherent, invalidate the actual Ogg checksum
+                digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            }
+            if fault == "digest" { digest = String(repeating: "0", count: 64) }
+            if fault == "length" {
+                size += 1
+                source = RecordingSource(id: source.id, verifiedSerial: source.verifiedSerial, originalName: source.originalName,
+                    recordedTime: source.recordedTime, byteCount: size)
+            }
+            let outside = fixture.sandbox.appendingPathComponent("complete-outside.ogg")
+            if fault == "symlink" {
+                try bytes.write(to: outside, options: .withoutOverwriting)
+                try FileManager.default.createSymbolicLink(at: destination, withDestinationURL: outside)
+            } else { try bytes.write(to: destination, options: .withoutOverwriting) }
+            let copy = LibraryCopy(id: fixture.registration.copy.id, relativePath: fixture.registration.copy.relativePath,
+                byteCount: size, sha256: digest, evidence: .p1StrictOgg)
+            let request = CompleteCopyRegistration(operationID: fixture.registration.operationID, attemptID: fixture.registration.attemptID,
+                recordingID: fixture.registration.recordingID, source: source, copy: copy, title: fixture.registration.title)
+            let expected: StoreIssue = fault == "symlink" ? .linkedObject : .invalidCompleteFile
+            await #expect(throws: expected) { try await library.registerCompleteCopy(request) }
+            let notRegistered = try await library.recording(request.recordingID) == nil
+            #expect(notRegistered)
+            let noOperation = try await library.registration(for: request.operationID) == nil
+            let noCandidate = try await library.candidates(matching: request.source).isEmpty
+            #expect(noOperation && noCandidate)
+            let fileKept = (try? Data(contentsOf: fault == "symlink" ? outside : destination)) == bytes
+            #expect(fileKept)
+            if fault == "symlink" {
+                let intact = (try? Data(contentsOf: outside)) == fixture.bytes
+                #expect(intact)
+            }
+            await library.close()
+            let freshReader = try fixture.run("query")
+            let absentAfterReopen = freshReader.code != 0 && freshReader.reply?.issue == .notFound
+            #expect(absentAfterReopen)
+        } catch { await library.close(); throw error }
+    }
+
+    @Test func conflictingOperationCannotReplaceCommittedIDsAndCloseReleasesTheLease() async throws {
+        let fixture = try C1Fixture()
+        let library = try await KoeLibrary.open(.createNew(fixture.root))
+        do {
+            try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
+            let original = try await library.registerCompleteCopy(fixture.registration)
+            let otherID = RecordingID(), otherCopyID = CopyID(), source = fixture.registration.source
+            let otherCopy = LibraryCopy(id: otherCopyID, relativePath: try ManagedRelativePath("audio/" + otherCopyID.rawValue.uuidString.lowercased() + ".ogg"),
+                byteCount: fixture.registration.copy.byteCount, sha256: fixture.registration.copy.sha256, evidence: .p1StrictOgg)
+            let otherFile = fixture.root.location.appendingPathComponent(otherCopy.relativePath.value)
+            try fixture.bytes.write(to: otherFile, options: .withoutOverwriting)
+            let conflict = CompleteCopyRegistration(operationID: fixture.registration.operationID, attemptID: AttemptID(), recordingID: otherID,
+                source: RecordingSource(id: SourceID(), verifiedSerial: source.verifiedSerial, originalName: source.originalName,
+                    recordedTime: source.recordedTime, byteCount: source.byteCount), copy: otherCopy, title: "conflicting-synthetic-title")
+            await #expect(throws: StoreIssue.operationConflict) { try await library.registerCompleteCopy(conflict) }
+            let preserved = try await library.recording(fixture.registration.recordingID) == original
+            let noOther = try await library.recording(otherID) == nil
+            #expect(preserved && noOther)
+            let operationPreserved = try await library.registration(for: fixture.registration.operationID) == original
+            let bothFilesKept = (try? Data(contentsOf: otherFile)) == fixture.bytes &&
+                (try? Data(contentsOf: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value))) == fixture.bytes
+            #expect(operationPreserved && bothFilesKept)
+            await library.close(); await library.close()
+            await #expect(throws: StoreIssue.closed) { try await library.recording(fixture.registration.recordingID) }
+            let reopened = try await KoeLibrary.open(.openExisting(fixture.root))
+            do {
+                let durable = try await reopened.registration(for: fixture.registration.operationID) == original
+                #expect(durable)
+                let stillNoOther = try await reopened.recording(otherID) == nil
+                #expect(stillNoOther)
+                await reopened.close()
+            } catch { await reopened.close(); throw error }
+            let freshA = try fixture.run("query"), freshB = try fixture.run("query", request: conflict)
+            let durableAcrossProcesses = freshA.code == 0 && freshA.reply?.record == original &&
+                freshB.code != 0 && freshB.reply?.issue == .notFound
+            #expect(durableAcrossProcesses)
+        } catch { await library.close(); throw error }
+    }
+}
+#endif
+
+#if os(macOS)
+extension KoeStoreProcessTests {
+    @Test func managedRootPreflightRejectsAudioReplacementWhileLibraryIsOpen() async throws {
+        let fixture = try C1Fixture()
+        let library = try await KoeLibrary.open(.createNew(fixture.root))
+        do {
+            let layout = try await library.validateManagedRoot()
+            let bound = layout.root == fixture.root && layout.audioDirectory.lastPathComponent == "audio"
+            #expect(bound)
+            let outside = fixture.sandbox.appendingPathComponent("preflight-outside")
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+            try FileManager.default.moveItem(at: layout.audioDirectory, to: fixture.sandbox.appendingPathComponent("retained-audio"))
+            try FileManager.default.createSymbolicLink(at: layout.audioDirectory, withDestinationURL: outside)
+            await #expect(throws: StoreIssue.linkedObject) { try await library.validateManagedRoot() }
+            let unchanged = (try? FileManager.default.contentsOfDirectory(atPath: outside.path))?.isEmpty == true
+            #expect(unchanged)
+            await library.close()
+        } catch { await library.close(); throw error }
+    }
+}
+#endif
+
+#if os(macOS)
+extension KoeStoreProcessTests {
+    @Test func aValidDifferentContentCannotSilentlyReuseAnExistingLogicalID() async throws {
+        let fixture = try C1Fixture()
+        let library = try await KoeLibrary.open(.createNew(fixture.root))
+        do {
+            try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
+            let original = try await library.registerCompleteCopy(fixture.registration)
+            var different = fixture.bytes
+            different[different.count - 1] ^= 1
+            for index in 22..<26 { different[index] = 0 }
+            let crc = DownloadOgg.pageChecksum(Array(different))
+            for i in 0..<4 { different[22+i] = UInt8(truncatingIfNeeded: crc >> (i*8)) }
+            try DownloadOgg.validate(different) // a valid complete container, not a corrupt-file rejection
+            let copyID = CopyID(), source = fixture.registration.source
+            let copy = LibraryCopy(id: copyID, relativePath: try ManagedRelativePath("audio/" + copyID.rawValue.uuidString.lowercased() + ".ogg"),
+                byteCount: UInt64(different.count), sha256: SHA256.hash(data: different).map { String(format: "%02x", $0) }.joined(), evidence: .p1StrictOgg)
+            let request = CompleteCopyRegistration(operationID: OperationID(), attemptID: AttemptID(), recordingID: fixture.registration.recordingID,
+                source: RecordingSource(id: SourceID(), verifiedSerial: source.verifiedSerial, originalName: source.originalName,
+                    recordedTime: source.recordedTime, byteCount: source.byteCount), copy: copy)
+            let newFile = fixture.root.location.appendingPathComponent(copy.relativePath.value)
+            try different.write(to: newFile, options: .withoutOverwriting)
+            await #expect(throws: StoreIssue.operationConflict) { try await library.registerCompleteCopy(request) }
+            let preserved = try await library.recording(fixture.registration.recordingID) == original
+            let completeFileKept = (try? Data(contentsOf: newFile)) == different
+            #expect(preserved && completeFileKept)
+            await library.close()
+        } catch { await library.close(); throw error }
+    }
+}
+#endif
+
+#if os(macOS)
+extension KoeStoreProcessTests {
+    @Test func registrationRejectsOpenedAudioReplacementAndPreservesOutsideFileAndOldRecord() async throws {
+        let fixture = try C1Fixture()
+        let library = try await KoeLibrary.open(.createNew(fixture.root))
+        do {
+            let audio = LibraryLayout(root: fixture.root).audioDirectory
+            try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
+            let original = try await library.registerCompleteCopy(fixture.registration)
+            let copyID = CopyID(), source = fixture.registration.source
+            let copy = LibraryCopy(id: copyID, relativePath: try ManagedRelativePath("audio/" + copyID.rawValue.uuidString.lowercased() + ".ogg"),
+                byteCount: fixture.registration.copy.byteCount, sha256: fixture.registration.copy.sha256, evidence: .p1StrictOgg)
+            let request = CompleteCopyRegistration(operationID: OperationID(), attemptID: AttemptID(), recordingID: RecordingID(),
+                source: RecordingSource(id: SourceID(), verifiedSerial: source.verifiedSerial, originalName: source.originalName,
+                    recordedTime: source.recordedTime, byteCount: source.byteCount), copy: copy)
+            let outside = fixture.sandbox.appendingPathComponent("registration-outside"), retained = fixture.sandbox.appendingPathComponent("registration-retained-audio")
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+            let sentinel = outside.appendingPathComponent(copyID.rawValue.uuidString.lowercased() + ".ogg")
+            try fixture.bytes.write(to: sentinel, options: .withoutOverwriting) // valid bytes: only ownership should reject
+            try FileManager.default.moveItem(at: audio, to: retained)
+            try FileManager.default.createSymbolicLink(at: audio, withDestinationURL: outside)
+            await #expect(throws: StoreIssue.linkedObject) { try await library.registerCompleteCopy(request) }
+            let sentinelKept = (try? Data(contentsOf: sentinel)) == fixture.bytes
+            #expect(sentinelKept)
+            try FileManager.default.removeItem(at: audio) // this newly created synthetic symlink only
+            try FileManager.default.moveItem(at: retained, to: audio)
+            let oldPreserved = try await library.recording(fixture.registration.recordingID) == original
+            let newAbsent = try await library.recording(request.recordingID) == nil
+            let operationAbsent = try await library.registration(for: request.operationID) == nil
+            #expect(oldPreserved && newAbsent && operationAbsent)
+            await library.close()
+        } catch { await library.close(); throw error }
+    }
+
+    @Test func successfulRegistrationQueryAndConflictKeepDiagnosticsFreeOfStoredMetadata() throws {
+        let fixture = try C1Fixture()
+        let canary = "SYNTHETIC-C1-PRIVATE-" + UUID().uuidString
+        let root = try ManagedLibraryRoot(location: fixture.sandbox.appendingPathComponent(canary + "-ROOT"), libraryID: fixture.root.libraryID)
+        let source = RecordingSource(id: SourceID(), verifiedSerial: canary + "-SERIAL", originalName: canary + "-NAME",
+            recordedTime: fixture.registration.source.recordedTime, byteCount: fixture.registration.copy.byteCount)
+        let request = CompleteCopyRegistration(operationID: OperationID(), attemptID: AttemptID(), recordingID: RecordingID(),
+            source: source, copy: fixture.registration.copy, title: canary + "-TITLE")
+        let writer = try fixture.run("registerNew", at: root, request: request, credentialCanary: canary)
+        let reader = try fixture.run("query", at: root, request: request)
+        let expected = RegisteredRecording(libraryID: root.libraryID, registration: request)
+        let storedAndReturned = writer.code == 0 && reader.code == 0 && writer.reply?.record == expected && reader.reply?.record == expected
+        #expect(storedAndReturned) // explicit domain/fixture response may contain metadata
+        let conflictingCopyID = CopyID()
+        let conflictingCopy = LibraryCopy(id: conflictingCopyID, relativePath: try ManagedRelativePath("audio/" + conflictingCopyID.rawValue.uuidString.lowercased() + ".ogg"),
+            byteCount: request.copy.byteCount, sha256: request.copy.sha256, evidence: .p1StrictOgg)
+        let conflicting = CompleteCopyRegistration(operationID: request.operationID, attemptID: AttemptID(), recordingID: RecordingID(),
+            source: RecordingSource(id: SourceID(), verifiedSerial: source.verifiedSerial, originalName: source.originalName,
+                recordedTime: source.recordedTime, byteCount: source.byteCount), copy: conflictingCopy, title: canary + "-CONFLICT")
+        let rejected = try fixture.run("registerExisting", at: root, request: conflicting, credentialCanary: canary)
+        let conflictRejected = rejected.code != 0 && rejected.reply?.issue == .operationConflict
+        #expect(conflictRejected)
+        let successfulOutputIsWhitelisted = writer.output.isEmpty && writer.diagnostic.isEmpty && reader.output.isEmpty && reader.diagnostic.isEmpty && rejected.output.isEmpty
+        #expect(successfulOutputIsWhitelisted)
+        let text = String(decoding: writer.output + writer.diagnostic + reader.output + reader.diagnostic + rejected.output + rejected.diagnostic, as: UTF8.self)
+        let metadataHidden = !text.contains(canary) && !text.contains(root.location.path) && !text.contains(fixture.sandbox.path) && !text.contains(request.copy.sha256)
+        #expect(metadataHidden)
+        let diagnostic = try JSONSerialization.jsonObject(with: rejected.diagnostic) as? [String: Any]
+        let closedDiagnostic = diagnostic.map { Set($0.keys) == ["version", "phase", "issue"] &&
+            $0["phase"] as? String == "registration" && $0["issue"] as? String == "operationConflict" } ?? false
+        #expect(closedDiagnostic)
+    }
+}
+#endif

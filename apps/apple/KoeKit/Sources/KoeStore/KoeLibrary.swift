@@ -1,34 +1,81 @@
 import Foundation
 
-// RED-stage fail-closed backend. GRDB/version/schema/locking await the independent
-// dependency probe. This creates no placeholder DB/root, owns no fake lock, and
-// never claims that volatile memory is a durable registration.
+// One actor and one OS writer lease own one real GRDB/SQLite queue. The module
+// exports domain values only, never a database connection or filesystem FD.
 public actor KoeLibrary {
     public let root: ManagedLibraryRoot
-    private var closed = false
-    private init(root: ManagedLibraryRoot) { self.root = root }
+    private var database: LibraryDatabase?
+    private var lease: LibraryRootLease?
+    private init(root: ManagedLibraryRoot, database: LibraryDatabase, lease: LibraryRootLease) {
+        self.root = root; self.database = database; self.lease = lease
+    }
+    deinit { database?.close(); lease?.release() }
     public static func open(_ intent: LibraryOpenIntent) async throws -> KoeLibrary {
-        throw StoreIssue.implementationPending
+        do {
+            let (lease, create) = try LibraryRootLease.acquire(intent)
+            do {
+                let database = try LibraryDatabase(root: lease, create: create)
+                do {
+                    if create { try lease.publishIdentity() }
+                    try lease.validate()
+                    return KoeLibrary(root: lease.reference, database: database, lease: lease)
+                } catch { database.close(); throw error }
+            } catch { lease.release(); throw error }
+        } catch { throw Self.issue(error) }
     }
     public func registerCompleteCopy(_ request: CompleteCopyRegistration) async throws -> RegisteredRecording {
-        guard !closed else { throw StoreIssue.closed }
-        throw StoreIssue.implementationPending
+        do {
+            let (database, lease) = try resources()
+            try Self.validateSource(request.source)
+            guard request.copy.byteCount == request.source.byteCount,
+                  request.copy.sha256.utf8.count == 64,
+                  request.copy.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw StoreIssue.invalidCompleteFile }
+            let inspected = try lease.inspect(request.copy)
+            // Retains the inspected FD through transaction commit. Actual bytes,
+            // not caller flags, establish registration's complete-file evidence.
+            let result = try database.register(request, inspected: inspected)
+            try inspected.validate()
+            return result
+        } catch { throw Self.issue(error) }
     }
     public func recording(_ id: RecordingID) async throws -> RegisteredRecording? {
-        guard !closed else { throw StoreIssue.closed }
-        throw StoreIssue.implementationPending
+        do { let (database, _) = try resources(); return try database.recording(id) }
+        catch { throw Self.issue(error) }
     }
     public func registration(for operation: OperationID) async throws -> RegisteredRecording? {
-        guard !closed else { throw StoreIssue.closed }
-        throw StoreIssue.implementationPending
+        do { let (database, _) = try resources(); return try database.registration(operation) }
+        catch { throw Self.issue(error) }
     }
     public func candidates(matching source: RecordingSource) async throws -> [LibraryCandidate] {
-        guard !closed else { throw StoreIssue.closed }
-        throw StoreIssue.implementationPending
+        do { let (database, _) = try resources(); try Self.validateSource(source); return try database.candidates(source) }
+        catch { throw Self.issue(error) }
     }
     public func registerMigrations(_ migrations: [LibraryMigrationRegistration]) async throws {
-        guard !closed else { throw StoreIssue.closed }
-        throw StoreIssue.implementationPending
+        do { let (database, _) = try resources(); try database.registerMigrations(migrations) }
+        catch { throw Self.issue(error) }
     }
-    public func close() async { closed = true }
+    // C2 may call this before a request and again before publication. It checks
+    // the existing root/identity now; it creates nothing and grants no card I/O.
+    public func validateManagedRoot() async throws -> LibraryLayout {
+        do {
+            let (database, _) = try resources()
+            try database.validate()
+            return LibraryLayout(root: root)
+        } catch { throw Self.issue(error) }
+    }
+    public func close() async {
+        let ownedDatabase = database, ownedLease = lease
+        database = nil; lease = nil
+        ownedDatabase?.close(); ownedLease?.release()
+    }
+    private func resources() throws -> (LibraryDatabase, LibraryRootLease) {
+        guard let database, let lease else { throw StoreIssue.closed }
+        try lease.validate()
+        return (database, lease)
+    }
+    private static func validateSource(_ source: RecordingSource) throws {
+        guard !source.verifiedSerial.isEmpty, !source.originalName.isEmpty, !source.recordedTime.isEmpty,
+              source.byteCount > 0, source.byteCount <= 128 * 1024 * 1024 else { throw StoreIssue.invalidRequest }
+    }
+    private static func issue(_ error: any Error) -> StoreIssue { error as? StoreIssue ?? .storageUnavailable }
 }
