@@ -83,3 +83,28 @@ root 分别下载同一 SHA 的 host/ios 锁，在本地用现有校验器验证
 遇到 revision 不符、SDK不符、库 API/编译失败或 Swift 严格并发错误，保留本地诊断与实际命令并交 root；不跳过检查、不静默换版/库。
 本轮实施者状态为 **BUILD_REQUIRED**：没有执行 Swift tests/CLI/backup/migration/iOS target 或 hosted macOS26。实际锁与运行结果以 root/runner 后续证据为准。
 成功能力探针仍不等于产品 C1 的主进程重开、生产迁移/备份、协议入口或后续功能已验收。
+
+## Host roundtrip 受控诊断（C1-PROBE-HOST-FIX-R1）
+
+CI run 52099657710 的已提供软件记录确认：4 个 GRDB 测试、CLI 构建通过，iOS library job 通过；
+但 roundtrip 以统一 unexpectedValue 失败，旧输出不能定位子阶段。追加的 root 本地实际复现进一步确认单独 seed 抛 unsafeRoot：
+Foundation 将 /private/tmp 的候选根标准化为 /tmp，而原允许表仍包含原始 /private/tmp，命名空间不一致。
+本轮已将允许根也统一 resolvingSymlinksInPath + standardizedFileURL；这是依据真实复现的最小修复，**修复后 Swift/CI 尚待运行验证**。
+不把它归因为库不兼容，不更换候选/锁，不移除失败路径。
+
+roundtrip 保留 seed → read → backup → read-backup → migrate → read，每次新建 Process 并等待退出后再启动下一次。
+父进程现在输出固定 childStarted/childPassed 阶段 JSON，失败输出固定 stage、受控 reason、可用的 childExit 和白名单 childReason。
+响应正文、原始 SQL/异常描述、路径、数据库内容均不回显；未知 childReason 只映射 unknown。
+仍保留合并 stdout/stderr 的现行为，尚未用忽略 stderr 或替换编排掩盖可能的响应问题。
+子进程非零/信号退出、错误 JSON/schema/status/stage、超长输出或明确失败都会使父进程退出1。
+主 CLI 用无缓冲文件写入记录诊断，避免阶段证据滞留在 print 缓冲区；这不证明原失败与缓冲有关。
+
+新增 ProbeChildProtocolTests 使用 CLI 实际调用的响应校验器，包含各合法阶段的成功响应正控及上述拒绝负控。
+这些纯协议测试不是六阶段真实进程验证；原 4 项 GRDB 断言未改，真实 roundtrip 仍是必须执行的独立门槛。
+root 下一次执行原 host 入口或托管 workflow，保留完整阶段序列；首个失败阶段与白名单分类将决定下一轮最小修复。
+若新证据仍不足，不自行将失败改成通过，也不能仅凭测试/锁 artifact 宣称采用完成。
+
+追加 ProbeRootBoundaryTests：与 CLI 相同 /private/tmp 拼法的真实建库/关闭/读回正控；允许根本身、同前缀兄弟路径、任意用户根拒绝；根符号链接与 marker 符号链接拒绝。
+边界仍按规范化根加 `/` 比较，不接受根本身或字符串前缀兄弟；原 declared/resolved 比较和目录/子项白名单仍保留，另显式拒绝根自身符号链接。
+仅规范化固定系统临时根，不把调用者传入目录加入允许表。新增负控只使用隔离合成目录；任意根负控在访问目录前拒绝。
+root 的本地复现是在 macOS27，属于诊断证据，不能替代修复后托管 macOS26 / iOS26 SDK 回归。

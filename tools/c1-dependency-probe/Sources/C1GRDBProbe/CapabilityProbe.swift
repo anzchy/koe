@@ -24,9 +24,16 @@ public enum CapabilityProbe {
         // System /tmp aliases are accepted only when the whole declared root
         // equals its resolved path. Callers supply physical temp URLs.
         guard declared.path == resolved.path else { throw CapabilityProbeFailure.unsafeRoot }
-        let allowed = [FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL,
+        // Compare both sides in the same Foundation canonical namespace. On
+        // macOS /private/tmp may standardize to /tmp; comparing against the raw
+        // allowlist spelling rejects the CLI's own isolated temp directory.
+        let allowed = [FileManager.default.temporaryDirectory,
                        URL(fileURLWithPath: "/private/tmp", isDirectory: true)]
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
         guard allowed.contains(where: { resolved.path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") }) else {
+            throw CapabilityProbeFailure.unsafeRoot
+        }
+        guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
             throw CapabilityProbeFailure.unsafeRoot
         }
         let attributes = try FileManager.default.attributesOfItem(atPath: resolved.path)

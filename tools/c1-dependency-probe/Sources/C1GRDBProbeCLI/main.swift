@@ -2,20 +2,28 @@
 import Foundation
 import C1GRDBProbe
 
+private func emit(_ fields: [String: Any]) {
+    // Fixed keys and controlled values only; no error descriptions or child bytes.
+    if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]) {
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data([10]))
+    }
+}
 // The executable is a host-only tool. No Process dependency enters the library.
-private func child(_ command: String, root: URL) throws {
+private func child(_ stage: ProbeChildStage, root: URL) throws {
+    emit(["schema": 1, "status": "childStarted", "stage": stage.rawValue])
     let process = Process()
     process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-    process.arguments = [command, "--root", root.path]
+    process.arguments = [stage.rawValue, "--root", root.path]
+    // Preserve existing combined output behavior until evidence identifies cause.
     let output = Pipe(); process.standardOutput = output; process.standardError = output
-    try process.run()
+    do { try process.run() }
+    catch { throw ProbeChildFailure(stage: stage, issue: .launchFailed) }
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    guard process.terminationReason == .exit, process.terminationStatus == 0,
-          data.count < 4096, let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          value["status"] as? String == "passed", value["stage"] as? String == command else {
-        throw CapabilityProbeFailure.unexpectedValue
-    }
+    try ProbeChildProtocol.validate(stage: stage, exitedNormally: process.terminationReason == .exit,
+                                    exitCode: process.terminationStatus, output: data)
+    emit(["schema": 1, "status": "childPassed", "stage": stage.rawValue, "childExit": 0])
 }
 private func execute() throws -> String {
     let arguments = Array(CommandLine.arguments.dropFirst())
@@ -28,20 +36,27 @@ private func execute() throws -> String {
     case "read-backup": try CapabilityProbe.verify(root: root, backup: true)
     case "migrate": try CapabilityProbe.migrate(root: root)
     case "roundtrip":
-        // seed exits and closes SQLite before a new independent process reads.
-        try child("seed", root: root); try child("read", root: root)
-        try child("backup", root: root); try child("read-backup", root: root)
-        try child("migrate", root: root); try child("read", root: root)
+        // Each call creates, waits for, and validates a distinct child process.
+        try child(.seed, root: root); try child(.read, root: root)
+        try child(.backup, root: root); try child(.readBackup, root: root)
+        try child(.migrate, root: root); try child(.read, root: root)
     default: throw CapabilityProbeFailure.unexpectedValue
     }
     return arguments[0]
 }
 do {
     let stage = try execute()
-    print("{\"schema\":1,\"status\":\"passed\",\"stage\":\"\(stage)\"}")
+    emit(["schema": 1, "status": "passed", "stage": stage])
+} catch let failure as ProbeChildFailure {
+    var fields: [String: Any] = ["schema": 1, "status": "failed", "reason": failure.issue.rawValue,
+                                 "stage": failure.stage.rawValue]
+    if let code = failure.exitCode { fields["childExit"] = code }
+    if let reason = failure.childReason { fields["childReason"] = reason.rawValue }
+    emit(fields)
+    exit(1)
 } catch {
     let reason = (error as? CapabilityProbeFailure)?.rawValue ?? "grdbOperationFailed"
-    print("{\"schema\":1,\"status\":\"failed\",\"reason\":\"\(reason)\"}")
+    emit(["schema": 1, "status": "failed", "reason": reason])
     exit(1)
 }
 #endif
