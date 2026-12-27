@@ -4,7 +4,7 @@ set -euo pipefail
 mode=${1:-}
 ci_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 fail() { printf 'BLOCKED: %s\n' "$1"; exit 78; }
-case "$mode" in macos|ios|check-macos) ;; *) fail INVALID_APPLE_CHECK_MODE;; esac
+case "$mode" in macos|ios|check-macos|prepare) ;; *) fail INVALID_APPLE_CHECK_MODE;; esac
 [[ $(uname -s) == Darwin ]] || fail MACOS_RUNNER_REQUIRED
 if [[ -n ${KOE_DEVELOPER_DIR:-} ]]; then export DEVELOPER_DIR="$KOE_DEVELOPER_DIR"; fi
 os_version=$(sw_vers -productVersion 2>/dev/null) || fail MACOS_VERSION_UNAVAILABLE
@@ -39,7 +39,33 @@ if [[ $mode == ios ]]; then
   [[ $ios_sdk =~ ^26\.[0-9]+(\.[0-9]+)?$ ]] || fail EXACT_IOS_26_SIMULATOR_SDK_REQUIRED
   sdk_path=$(xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null) || fail IOS_SIMULATOR_SDK_UNAVAILABLE
   printf 'iOS_Simulator_SDK=%s\n' "$ios_sdk"
-  run_captured shared-ios-compile "${clean_env[@]}" swift build --package-path apps/apple/KoeKit --triple arm64-apple-ios26.0-simulator --sdk "$sdk_path" --scratch-path "$scratch/ios" "${common[@]}"
+fi
+store_required=false
+if python3 "$ci_dir/verify_package_locks.py" --repo . --requires-store >"$scratch/store-mode.log" 2>&1; then
+  store_required=true
+else
+  store_code=$?
+  [[ $store_code == 3 ]] || fail PACKAGE_REQUIREMENT_UNAVAILABLE
+fi
+# C1 resolves the real manifests into the same workspace/cache used by strict
+# builds. Existing locks are verified before and after; never seeded/copied.
+if [[ $store_required == true ]]; then
+  python3 "$ci_dir/verify_package_locks.py" --repo . || fail PRODUCTION_PACKAGE_PIN_VERIFICATION_FAILED
+  for package in KoeKit KoeCLI KoeProbe; do
+    resolution=(swift package --package-path "apps/apple/$package" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security")
+    if [[ $mode == ios && $package == KoeKit ]]; then resolution+=(--scratch-path "$scratch/ios"); fi
+    resolution+=(resolve)
+    run_captured "$package-dependency-prepare" "${clean_env[@]}" "${resolution[@]}"
+    python3 "$ci_dir/verify_package_locks.py" --repo . || fail PRODUCTION_PACKAGE_PIN_VERIFICATION_FAILED
+  done
+fi
+[[ $mode != prepare ]] || exit 0
+if [[ $mode == ios ]]; then
+  ios_build=(swift build --package-path apps/apple/KoeKit --triple arm64-apple-ios26.0-simulator --sdk "$sdk_path" --scratch-path "$scratch/ios")
+  run_captured shared-ios-compile "${clean_env[@]}" "${ios_build[@]}" "${common[@]}"
+  if [[ $store_required == true ]]; then
+    run_captured store-ios-compile "${clean_env[@]}" "${ios_build[@]}" --product KoeStore "${common[@]}"
+  fi
 else
   [[ -f apps/apple/KoeCLI/Package.swift ]] || fail KOECLI_NOT_INTEGRATED
   clean_env+=("SDKROOT=$(xcrun --sdk macosx --show-sdk-path)")
@@ -64,6 +90,13 @@ else
   mkdir "$scratch/no-python-path"
   replay cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
-  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
+  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"; then
+    failed=1
+  elif [[ $store_required == true ]]; then
+    if ! python3 "$ci_dir/verify_package_locks.py" --swift-report "$scratch/command.log" --expected-products 2; then
+      printf 'FAIL: shared-macos-test-products (raw output withheld)\n'
+      failed=1
+    fi
+  fi
   exit "$failed"
 fi
