@@ -81,38 +81,38 @@ if __name__=='__main__':unittest.main()
 # identities only when the consumer genuinely requests xunit output. It never
 # invokes Swift or substitutes a real Store helper.
 def synthetic_domain_report(argv,*,layout='combined',domains=('KoeStoreTests','KoeKitTests'),disposition='passed',unselected_zero=False):
+    """Synthetic identity receipts match the real test counts, not just log claims.
+
+    The suffixed output models Swift6.4's actual naming. Full-package proof does
+    not need selected reruns and therefore never emits an unselected zero run.
+    """
     import xml.etree.ElementTree as ET
     package=argv[argv.index('--package-path')+1] if '--package-path' in argv else ''
     selector=argv[argv.index('--filter')+1] if '--filter' in argv else ''
     requested=[d for d in ('KoeStoreTests','KoeKitTests','KoeCLITests') if d in selector]
     if not requested:requested=['KoeCLITests'] if package.endswith('KoeCLI') else ['KoeStoreTests','KoeKitTests']
     available=[d for d in requested if d in domains or d=='KoeCLITests']
+    sizes={'KoeStoreTests':18,'KoeKitTests':215,'KoeCLITests':4}
     if '--xunit-output' in argv and disposition!='unfinished':
         target=Path(argv[argv.index('--xunit-output')+1]);target.parent.mkdir(parents=True,exist_ok=True)
+        target=target.with_name(target.stem+'-swift-testing.xml')
         root=ET.Element('testsuites')
         for domain in available:
-            suite=ET.SubElement(root,'testsuite',name=domain,tests='1')
-            case=ET.SubElement(suite,'testcase',classname=domain+'.SyntheticRequiredSuite',name='syntheticReached')
-            if domain=='KoeStoreTests' and disposition=='disabled':ET.SubElement(case,'skipped')
-            if domain=='KoeStoreTests' and disposition=='failed':ET.SubElement(case,'failure',message='synthetic failure')
+            suite=ET.SubElement(root,'testsuite',name=domain,tests=str(sizes[domain]))
+            for i in range(sizes[domain]):
+                case=ET.SubElement(suite,'testcase',classname=domain+'.SyntheticRequiredSuite',name='syntheticReached'+str(i))
+                if domain=='KoeStoreTests' and disposition=='disabled':ET.SubElement(case,'skipped')
+                if domain=='KoeStoreTests' and disposition=='failed':ET.SubElement(case,'failure',message='synthetic failure')
         ET.ElementTree(root).write(target,encoding='unicode')
     lines=[]
-    if layout=='combined' or selector or package.endswith('KoeCLI'):
-        lines=['◇ Test run started.']
-        for domain in available:lines.append('✔ Suite '+domain+'.SyntheticRequiredSuite passed after 0.001 seconds.')
-        if disposition=='disabled' and 'KoeStoreTests' in requested:lines.append('➜ Test synthetic() skipped: synthetic only')
-        if disposition=='unfinished' and 'KoeStoreTests' in requested:return '\n'.join(lines)
-        count=3 if package.endswith('KoeCLI') else (18 if 'KoeStoreTests' in selector else (215 if 'KoeKitTests' in selector else 233))
-        if selector and not available:count=0
-        state='failed' if disposition=='failed' and 'KoeStoreTests' in requested else 'passed'
-        lines.append(f'✔ Test run with {count} tests in 2 suites {state} after 0.001 seconds.')
-        if unselected_zero and selector:lines.extend(['◇ Test run started.','✔ Test run with 0 tests in 0 suites passed after 0.001 seconds.'])
-    else:
-        for domain,count in [('KoeStoreTests',18),('KoeKitTests',215)]:
-            lines.append('◇ Test run started.')
+    groups=[requested] if layout=='combined' or selector or package.endswith('KoeCLI') else [[d] for d in requested]
+    for group in groups:
+        lines.append('◇ Test run started.')
+        for domain in group:
             if domain in available:lines.append('✔ Suite '+domain+'.SyntheticRequiredSuite passed after 0.001 seconds.')
-            if domain=='KoeStoreTests' and disposition=='disabled':lines.append('➜ Test synthetic() skipped: synthetic only')
-            if domain=='KoeStoreTests' and disposition=='unfinished':continue
-            state='failed' if domain=='KoeStoreTests' and disposition=='failed' else 'passed'
-            lines.append(f'✔ Test run with {count} tests in 2 suites {state} after 0.001 seconds.')
+        if disposition=='disabled' and 'KoeStoreTests' in group:lines.append('➜ Test synthetic() skipped: synthetic only')
+        if disposition=='unfinished' and 'KoeStoreTests' in group:continue
+        count=sum(sizes[d] for d in group if d in available)
+        state='failed' if disposition=='failed' and 'KoeStoreTests' in group else 'passed'
+        lines.append(f'✔ Test run with {count} tests in 2 suites {state} after 0.001 seconds.')
     return '\n'.join(lines)

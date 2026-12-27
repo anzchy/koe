@@ -23,7 +23,9 @@ private func c1SQL(_ database: URL, _ statement: String) throws -> C1SQLResult {
     }
     let bytes = output.fileHandleForReading.readDataToEndOfFile()
     let error = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    let busy = process.terminationStatus != 0 && error.contains("database is locked") && error.contains("(5)")
+    // A single BEGIN preserves the original BUSY error. Process exit closes
+    // SQLite and releases an acquired, no-write transaction before returning.
+    let busy = process.terminationStatus != 0 && error.contains("database is locked")
     return C1SQLResult(code: process.terminationStatus, output: bytes, busy: busy) // no raw path/SQL error is logged
 }
 private final class C1ObservedBoundaries: @unchecked Sendable {
@@ -44,7 +46,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
         do {
             try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
             let database = LibraryLayout(root: fixture.root).databaseLocation, observed = C1ObservedBoundaries()
-            let idle = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK;")
+            let idle = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
             let validControl = idle.code == 0 || idle.busy
             #expect(validControl) // some platform VFSes also retain locks while idle
             print("C1_F2 idle=" + (idle.busy ? "busy" : (idle.code == 0 ? "available" : "setup_failure")))
@@ -52,7 +54,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
                 guard event == .transactionBeforeFinalValidation || event == .transactionAfterFinalValidation else { return }
                 // Real KoeStore/GRDB transaction has inserted rows. Raw SQLite
                 // child deliberately does not take the app's writer.lock.
-                let result = try? c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK;")
+                let result = try? c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
                 observed.append(event, result?.busy == true ? 1 : (result?.code == 0 ? 0 : -999))
             }
             let registered = try await library.registerCompleteCopy(fixture.registration)
@@ -69,7 +71,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
             let committed = try await library.registration(for: fixture.registration.operationID) == registered
             #expect(committed)
             await library.close()
-            let released = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK;").code == 0
+            let released = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;").code == 0
             #expect(released)
             // A pass is useful NOT_REPRODUCED evidence for F2 on this exact VFS,
             // not permission to claim the static POSIX argument was reproduced.

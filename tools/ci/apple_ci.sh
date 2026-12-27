@@ -90,13 +90,21 @@ else
   mkdir "$scratch/no-python-path"
   replay cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
-  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"; then
+  # Fresh report directories prevent accepting stale or convenient receipts.
+  mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"
+  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}" --xunit-output "$scratch/shared-xunit/execution.xml"; then
     failed=1
   elif [[ $store_required == true ]]; then
-    if ! python3 "$ci_dir/verify_package_locks.py" --swift-report "$scratch/command.log" --expected-products 2; then
+    if ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/shared-xunit/execution.xml" --domain KoeStoreTests --domain KoeKitTests; then
       printf 'FAIL: shared-macos-test-products (raw output withheld)\n'
       failed=1
     fi
+  fi
+  if ! run_captured cli-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeCLI "${common[@]}" --xunit-output "$scratch/cli-xunit/execution.xml"; then
+    failed=1
+  elif [[ $store_required == true ]] && ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/cli-xunit/execution.xml" --domain KoeCLITests; then
+    printf 'FAIL: cli-macos-test-domain (raw output withheld)\n'
+    failed=1
   fi
   exit "$failed"
 fi

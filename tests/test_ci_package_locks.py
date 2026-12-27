@@ -106,7 +106,7 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
             if domain_layout is not None:
                 stream.write('if sys.argv[1]=="test":\n sys.dont_write_bytecode=True; sys.path.insert(0,'+repr(str(ROOT/'tests'))+'); from test_ci_environment import synthetic_domain_report; print(synthetic_domain_report(sys.argv[1:],layout='+repr(domain_layout)+',domains='+repr(domain_ids)+',disposition='+repr(domain_disposition)+'))\n')
             else:
-                stream.write('if sys.argv[1]=="test":print('+repr(output)+')\n')
+                stream.write('if sys.argv[1]=="test":\n sys.dont_write_bytecode=True; sys.path.insert(0,'+repr(str(ROOT/'tests'))+'); from test_ci_environment import synthetic_domain_report; generated=synthetic_domain_report(sys.argv[1:],layout="split"); print('+repr(output)+' if "KoeCLI" not in sys.argv[sys.argv.index("--package-path")+1] else generated)\n')
         result=subprocess.run(['bash',str(ROOT/'tools/ci/apple_ci.sh'),mode],cwd=root,env=env,capture_output=True,text=True)
         calls=[json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result,calls
@@ -116,11 +116,11 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
             with self.subTest(layout=layout),tempfile.TemporaryDirectory() as temp:
                 result,calls=self.run_fixture(Path(temp),'macos',domain_layout=layout)
                 self.assertEqual(result.returncode,0)
-                selected=[a for a in calls if a[0]=='test' and '--filter' in a]
-                identities=[a[a.index('--filter')+1] for a in selected]
-                self.assertTrue(any('KoeStoreTests' in s for s in identities),'Store required-domain execution absent')
-                self.assertTrue(any('KoeKitTests' in s for s in identities),'Kit required-domain execution absent')
-                self.assertTrue(all('--xunit-output' in a for a in selected),'structured test identity proof absent')
+                full=[a for a in calls if a[0]=='test' and a[a.index('--package-path')+1].endswith('KoeKit')]
+                self.assertTrue(full,'full package execution absent')
+                self.assertTrue(all('--filter' not in a and '--xunit-output' in a for a in full),'full structured identity proof absent')
+                self.assertIn('"KoeStoreTests": 18',result.stdout)
+                self.assertIn('"KoeKitTests": 215',result.stdout)
 
     def test_c1_missing_required_domain_rejects_despite_passing_aggregate_counts(self):
         for available in (('KoeKitTests',),('KoeStoreTests',)):

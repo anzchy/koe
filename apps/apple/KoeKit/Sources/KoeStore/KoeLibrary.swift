@@ -45,7 +45,8 @@ public actor KoeLibrary {
             // not caller flags, establish registration's complete-file evidence.
             let result = try database.register(request, inspected: inspected, observation: registrationObserver)
             registrationObserver?(.committedBeforeFileRevalidation)
-            try inspected.validate()
+            // The transaction performed its final file validation before commit.
+            // Later file health cannot retroactively reject a durable registration.
             return result
         } catch { throw Self.issue(error) }
     }

@@ -4,6 +4,8 @@ import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,
 from pathlib import Path
 from preflight import package_requirements
 sys.path.insert(0,str(Path(__file__).resolve().parents[4]/"tools/ci"))
+from verify_swift_execution import verify_execution
+from native_package_graph import native_requires_grdb,verify_native_lock
 from verify_package_locks import verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
 
 def command(name,argv,count=None):return dict(name=name,argv=argv,count=count)
@@ -28,7 +30,8 @@ def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
             if item.get("error"):out["issues"].append("unsafe_package_source:"+item["path"])
         out["checks"].extend([
             command("cli-replay",["INTERNAL_CLI_REPLAY"],"replay"),
-            dict(command("koekit-tests",["swift","test","--package-path","apps/apple/KoeKit","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),expected_products=2 if (repo/"apps/apple/KoeKit/Package.swift").is_file() and not (repo/"apps/apple/KoeKit/Package.swift").is_symlink() and uses_store(repo) else 1),
+            dict(command("koekit-tests",["swift","test","--package-path","apps/apple/KoeKit","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeStoreTests","KoeKitTests"] if (repo/"apps/apple/KoeKit/Package.swift").is_file() and not (repo/"apps/apple/KoeKit/Package.swift").is_symlink() and uses_store(repo) else ["KoeKitTests"]),
+            dict(command("cli-tests",["swift","test","--package-path","apps/apple/KoeCLI","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeCLITests"]),
             command("probe-tests",["swift","test","--package-path","apps/apple/KoeProbe","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),
             command("ios-shared-build",["INTERNAL_IOS_BUILD"]),command("native-app-build",["INTERNAL_APP_BUILD"])])
         for name,file in (("contracts","check_contracts.py"),("command-safety","command_guard.py"),("credentials","credential_guard.py"),("swift-credentials","swift_credential_guard.py")):
@@ -89,17 +92,19 @@ def build_native(repo,logs,run):
         if target.exists() and not target.is_symlink():target.rename(project/(name+"-generated"))
         if not target.exists():target.symlink_to(repo/"apps/apple"/name,target_is_directory=True)
     common=["xcodebuild","-project",str(project/"KoeProbe.xcodeproj"),"-scheme","KoeProbe","-configuration","Debug","-destination","platform=macOS","-derivedDataPath",str(logs/"derived"),"-clonedSourcePackagesDirPath",str(logs/"packages"),"-packageCachePath",str(logs/"package-cache"),"-disablePackageRepositoryCache"]
-    required=verify_production_locks(repo)
-    if required:
-        resolution=run(common+["-resolvePackageDependencies"],cwd=repo)
-        private_log(logs/"app-resolve.log",resolution)
-        if resolution.returncode:raise PackageLockFailure("NATIVE_PACKAGE_PREPARATION_FAILED")
-        verify_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
-        verify_production_locks(repo)
+    verify_production_locks(repo)
+    required=native_requires_grdb(repo,project,run,logs,swift_options=swift_locations(logs))
+    # Always genuinely resolve the selected local App graph, including an
+    # empty external graph. Resolve and strict build share all Xcode locations.
+    resolution=run(common+["-resolvePackageDependencies"],cwd=repo)
+    private_log(logs/"app-resolve.log",resolution)
+    if resolution.returncode:raise PackageLockFailure("NATIVE_PACKAGE_PREPARATION_FAILED")
+    verify_native_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",required)
+    verify_production_locks(repo)
     build=common+["-disableAutomaticPackageResolution","-skipPackageUpdates","build","CODE_SIGNING_ALLOWED=NO"]
     process=run(build,cwd=repo);private_log(logs/"app-1.log",process)
     if process.returncode:raise ValueError("native_app_build_failed")
-    if required:verify_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved")
+    verify_native_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",required)
     with (logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist").open("rb") as stream:info=plistlib.load(stream)
     value=info.get("NSBluetoothAlwaysUsageDescription")
     if not isinstance(value,str) or not value.strip() or not info.get("CFBundleIdentifier"):raise ValueError("bundle_declaration_missing")
@@ -162,13 +167,25 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
                 argv,evidence=build_native(repo,logs,run);row=dict(name=name,status="passed",duration=time.monotonic()-started,exit_code=0,evidence=str(evidence.relative_to(repo)),command=argv,executed=1,test_count=1,skipped=0,kind="build",sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
             else:
                 if argv and argv[0]=="swift":argv=[*argv,*swift_locations(logs)]
+                domains=item.get("required_domains")
+                # Existing manually supplied C1 plans still receive identity gates.
+                if domains is None and name=="koekit-tests" and uses_store(repo):domains=["KoeStoreTests","KoeKitTests"]
+                if domains:
+                    report_dir=logs/(name+"-xunit");report_dir.mkdir(mode=0o700)
+                    xunit=report_dir/"execution.xml"
+                    argv=[*argv,"--xunit-output",str(xunit)]
                 p=run(argv,cwd=repo);output=p.stdout+p.stderr
                 file=logs/(name+".log");file.write_text(output);file.chmod(0o600)
-                good=not p.returncode and checked_count(item.get("count"),output,item.get("expected_products"))
+                good=not p.returncode and checked_count(item.get("count"),output,None if domains else item.get("expected_products"))
+                domain_receipt=None
+                if domains and not p.returncode:
+                    domain_receipt=verify_execution(output,xunit,domains)
+                    good=good and domain_receipt["passed"]
                 if name=="cli-replay":helper_ready=good
                 executed,skipped=counts(item.get("count"),output)
                 row=dict(name=name,status="passed" if good else "failed",exit_code=p.returncode,duration=time.monotonic()-started,evidence=str(file.relative_to(repo)),command=argv,executed=executed,test_count=executed+skipped,skipped=skipped,kind=item.get("count") or "static",sha256=hashlib.sha256(file.read_bytes()).hexdigest())
                 if item.get("count")=="swift":row["products"]=swift_summary(output)["products"]
+                if domain_receipt:row["domains"]=domain_receipt["domains"]
         except PackageLockFailure as error:
             row=dict(name=name,status="blocked",reason=str(error),duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
         except (OSError,ValueError,subprocess.SubprocessError):

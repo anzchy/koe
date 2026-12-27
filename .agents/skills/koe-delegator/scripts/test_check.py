@@ -35,11 +35,11 @@ class Checks(unittest.TestCase):
             with self.subTest(layout=layout),tempfile.TemporaryDirectory() as temp:
                 out,calls=self.domain_gate_run(Path(temp),layout)
                 self.assertEqual(out["status"],"passed")
-                selected=[a for a in calls if a[:2]==["swift","test"] and "--filter" in a]
-                identities=[a[a.index("--filter")+1] for a in selected]
-                self.assertTrue(any("KoeStoreTests" in s for s in identities),"Store identity execution absent")
-                self.assertTrue(any("KoeKitTests" in s for s in identities),"Kit identity execution absent")
-                self.assertTrue(all("--xunit-output" in a for a in selected),"structured selected-domain proof absent")
+                full=[a for a in calls if a[:2]==["swift","test"] and a[a.index("--package-path")+1].endswith("KoeKit")]
+                self.assertTrue(full,"full package execution absent")
+                self.assertTrue(all("--filter" not in a and "--xunit-output" in a for a in full),"structured full-domain proof absent")
+                row=next(r for r in out["checks"] if r["name"]=="koekit-tests")
+                self.assertEqual(row["domains"],{"KoeStoreTests":18,"KoeKitTests":215})
 
     def test_aggregate_pass_without_required_store_or_kit_domain_is_rejected(self):
         for domain in (("KoeKitTests",),("KoeStoreTests",)):
@@ -72,18 +72,32 @@ class Checks(unittest.TestCase):
         refs=','.join('.product(name:"'+name+'",package:"KoeKit")' for name in dependencies)
         probe.write_text('let package=Package(name:"KoeProbe",products:[.library(name:"KoeProbeCore",targets:["KoeProbeCore"])],dependencies:[.package(path:"../KoeKit")],targets:[.target(name:"KoeProbeCore",dependencies:['+refs+'])])')
         (repo/"apps/apple/project.yml").write_text('name: KoeProbe\npackages:\n  KoeProbe:\n    path: KoeProbe\ntargets:\n  KoeProbe:\n    dependencies:\n      - package: KoeProbe\n        product: KoeProbeCore\n')
+        return self.native_metadata(repo,consumes_store)
+
+    @staticmethod
+    def native_metadata(repo,consumes_store=True):
         return {
-            'KoeProbe':dict(name='KoeProbe',dependencies=[dict(identity='koekit',type='fileSystem',path=str(repo/'apps/apple/KoeKit'))],products=[dict(name='KoeProbeCore',targets=['KoeProbeCore'])],targets=[dict(name='KoeProbeCore',product_dependencies=dependencies,target_dependencies=[])]),
-            'KoeKit':dict(name='KoeKit',dependencies=[dict(identity='grdb.swift',type='sourceControl',url='https://github.com/groue/GRDB.swift.git')],products=[dict(name='KoeDownload',targets=['KoeDownload']),dict(name='KoeStore',targets=['KoeStore'])],targets=[dict(name='KoeDownload',target_dependencies=[],product_dependencies=[]),dict(name='KoeStore',target_dependencies=['KoeDownload'],product_dependencies=['GRDB'])])}
+            'KoeProbe':dict(name='KoeProbe',dependencies=[{'fileSystem':[dict(identity='koekit',path=str(repo/'apps/apple/KoeKit'))]}],products=[dict(name='KoeProbeCore',targets=['KoeProbeCore'])],targets=[dict(name='KoeProbeCore',type='regular',dependencies=[{'product':[p,'KoeKit',None,None]} for p in (['KoeDownload','KoeStore'] if consumes_store else ['KoeDownload'])])]),
+            'KoeKit':dict(name='KoeKit',dependencies=[{'sourceControl':[dict(identity='grdb.swift',location={'remote':[{'urlString':'https://github.com/groue/GRDB.swift.git'}]},requirement={'exact':['7.12.1']})]}],products=[dict(name=p,targets=[p]) for p in ['KoeDownload','KoeStore']],targets=[dict(name='KoeDownload',type='regular',dependencies=[]),dict(name='KoeStore',type='regular',dependencies=[{'byName':['KoeDownload',None]},{'product':['GRDB','GRDB.swift',None,None]}])])}
+
+    def native_metadata_reply(self,argv,repo,descriptions=None,unknown=False):
+        if argv[0]=='plutil':
+            objects={'main':dict(isa='PBXProject',targets=['target'],packageReferences=['package']), 'target':dict(isa='PBXNativeTarget',name='KoeProbe',productType='com.apple.product-type.application',packageProductDependencies=['product']),
+                     'product':dict(isa='XCSwiftPackageProductDependency',productName='KoeProbeCore',package='package'),
+                     'package':dict(isa='XCLocalSwiftPackageReference',relativePath=str(repo/'apps/apple/KoeProbe'))}
+            return subprocess.CompletedProcess(argv,0,json.dumps(dict(rootObject='main',objects=objects)),'')
+        if argv[:2]==['swift','package'] and 'dump-package' in argv:
+            descriptions=descriptions if descriptions is not None else self.native_metadata(repo)
+            package=Path(argv[argv.index('--package-path')+1]).name
+            return subprocess.CompletedProcess(argv,0,json.dumps({} if unknown else descriptions.get(package,{})),'')
+        return None
 
     def native_consumption_run(self,repo,logs,calls,descriptions,unknown=False):
         base=self.strict_native_run(repo,logs,calls)
         def run(argv,**kw):
-            if argv[:2]==['swift','package'] and ('describe' in argv or 'dump-package' in argv):
-                calls.append(argv)
-                if unknown:return subprocess.CompletedProcess(argv,0,'{}','')
-                package=Path(argv[argv.index('--package-path')+1]).name
-                return subprocess.CompletedProcess(argv,0,json.dumps(descriptions.get(package,{})),'')
+            metadata=self.native_metadata_reply(argv,repo,descriptions,unknown)
+            if metadata is not None:
+                calls.append(argv);return metadata
             if '-resolvePackageDependencies' in argv:
                 calls.append(argv)
                 # A real empty consumed external graph legitimately creates no
@@ -135,6 +149,8 @@ class Checks(unittest.TestCase):
         import plistlib
         def run(argv,**kwargs):
             calls.append(list(argv))
+            metadata=self.native_metadata_reply(argv,repo)
+            if metadata is not None:return metadata
             if argv[:3]==["git","rev-parse","HEAD"]:return subprocess.CompletedProcess(argv,0,"f"*40,"")
             if argv[:2]==["sw_vers","-productVersion"]:return subprocess.CompletedProcess(argv,0,"26.2","")
             if argv[:2]==["xcodebuild","-version"]:return subprocess.CompletedProcess(argv,0,"Xcode 26.2","")
@@ -150,7 +166,8 @@ class Checks(unittest.TestCase):
                 info.write_bytes(plistlib.dumps(dict(NSBluetoothAlwaysUsageDescription="synthetic use",CFBundleIdentifier="synthetic.bundle")))
             if argv and argv[0].endswith("KoeCLI"):return subprocess.CompletedProcess(argv,0,"Lists: 9/9 matched.","")
             if argv[:2]==["swift","test"]:
-                return subprocess.CompletedProcess(argv,0,"◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed","")
+                from test_ci_environment import synthetic_domain_report
+                return subprocess.CompletedProcess(argv,0,synthetic_domain_report(argv,layout="split"),"")
             return subprocess.CompletedProcess(argv,0,"","")
         return run
 
@@ -230,6 +247,8 @@ class Checks(unittest.TestCase):
             calls=[]
             def run(argv,**kw):
                 calls.append(argv)
+                metadata=self.native_metadata_reply(argv,repo)
+                if metadata is not None:return metadata
                 if argv[0]=="xcodebuild" and not self.supported_xcode_argv(argv):return subprocess.CompletedProcess(argv,64,"","synthetic unsupported tool argument")
                 project=logs/"project/KoeProbe.xcodeproj"
                 if "-resolvePackageDependencies" in argv:
@@ -252,6 +271,8 @@ class Checks(unittest.TestCase):
             with self.subTest(drift=drift),tempfile.TemporaryDirectory() as temp:
                 repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True);built=[]
                 def run(argv,**kw):
+                    metadata=self.native_metadata_reply(argv,repo)
+                    if metadata is not None:return metadata
                     if argv[0]=="xcodebuild" and not self.supported_xcode_argv(argv):return subprocess.CompletedProcess(argv,64,"","synthetic unsupported tool argument")
                     if "-resolvePackageDependencies" in argv and drift:
                         lock=logs/"project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved";lock.parent.mkdir(parents=True)
@@ -278,7 +299,9 @@ class Checks(unittest.TestCase):
                 elif argv[:2]==["sw_vers","-productVersion"]:text="26.2"
                 elif "--show-sdk-version" in argv:text="26.2"
                 elif argv[0].endswith("KoeCLI"):text="Lists: 9/9 matched."
-                elif argv[:2]==["swift","test"]:text="◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed"
+                elif argv[:2]==["swift","test"]:
+                    from test_ci_environment import synthetic_domain_report
+                    text=synthetic_domain_report(argv,layout="split")
                 return subprocess.CompletedProcess(argv,0,text,"")
             out=real_run(plan,run=run,log_root=repo/".koe-evidence/check")
             self.assertEqual(out["status"],"passed")
