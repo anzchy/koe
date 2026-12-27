@@ -101,7 +101,8 @@ final class LibraryDatabase: @unchecked Sendable {
             return try load(db, predicate: "o.operation_id=?", arguments: [Self.key(id)])
         }
     }
-    func register(_ request: CompleteCopyRegistration, inspected: LibraryInspectedFile) throws -> RegisteredRecording {
+    func register(_ request: CompleteCopyRegistration, inspected: LibraryInspectedFile,
+                  observation: (@Sendable (LibraryRegistrationObservation) -> Void)? = nil) throws -> RegisteredRecording {
         try queue.write { db in
             try root.validate(); try inspected.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let op = Self.key(request.operationID), attempt = Self.key(request.attemptID), recording = Self.key(request.recordingID)
@@ -144,7 +145,9 @@ final class LibraryDatabase: @unchecked Sendable {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
             try db.execute(sql: "INSERT INTO registration_operations VALUES(?, ?, ?, ?, ?, ?)",
                 arguments: [op, attempt, recording, source, copy, try encoder.encode(request)])
+            observation?(.transactionBeforeFinalValidation)
             try inspected.validate()
+            observation?(.transactionAfterFinalValidation)
             guard let result = try load(db, predicate: "o.operation_id=?", arguments: [op]) else { throw StoreIssue.storageUnavailable }
             return result
         }

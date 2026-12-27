@@ -11,7 +11,10 @@ let package = Package(
         .product(name: "KoeStore", package: "KoeKit"),
         .product(name: "KoeDownload", package: "KoeKit")
     ]),
-        .testTarget(name: "KoeCLITests", dependencies: [], path: "Tests/KoeCLITests")
+        .testTarget(name: "KoeCLITests", dependencies: [
+            .product(name: "KoeStore", package: "KoeKit"),
+            .product(name: "KoeDownload", package: "KoeKit")
+        ], path: "Tests/KoeCLITests")
     ],
     swiftLanguageModes: [.v6]
 )

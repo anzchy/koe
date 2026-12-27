@@ -84,7 +84,7 @@ private final class C1Child {
             diagnostic: errors.fileHandleForReading.readDataToEndOfFile(), reply: reply)
     }
 }
-private final class C1Fixture {
+final class C1Fixture {
     let sandbox: URL
     let root: ManagedLibraryRoot
     let input: URL
@@ -125,7 +125,7 @@ private final class C1Fixture {
         } catch { throw C1HarnessIssue.ioFailure }
     }
     deinit { try? FileManager.default.removeItem(at: sandbox) }
-    func start(_ action: String, at root: ManagedLibraryRoot? = nil, request registration: CompleteCopyRegistration? = nil,
+    fileprivate func start(_ action: String, at root: ManagedLibraryRoot? = nil, request registration: CompleteCopyRegistration? = nil,
                credentialCanary: String? = nil, relativeOverride: String? = nil) throws -> C1Child {
         let registration = registration ?? self.registration
         let request = C1Request(action: action, root: root ?? self.root, registration: registration, completeInput: input,
@@ -146,7 +146,7 @@ private final class C1Fixture {
         catch { throw C1HarnessIssue.ioFailure }
         return try C1Child(executable: executable, sandbox: sandbox, request: requestURL, response: responseURL)
     }
-    func run(_ action: String, at root: ManagedLibraryRoot? = nil, request: CompleteCopyRegistration? = nil, credentialCanary: String? = nil) throws -> C1Result {
+    fileprivate func run(_ action: String, at root: ManagedLibraryRoot? = nil, request: CompleteCopyRegistration? = nil, credentialCanary: String? = nil) throws -> C1Result {
         try start(action, at: root, request: request, credentialCanary: credentialCanary).finish()
     }
 }

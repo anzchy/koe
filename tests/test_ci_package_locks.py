@@ -90,7 +90,7 @@ class PackageLockTests(unittest.TestCase):
 
 
 class AppleC1MockOrchestrationTests(unittest.TestCase):
-    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2'):
+    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2',domain_layout=None,domain_ids=('KoeStoreTests','KoeKitTests'),domain_disposition='passed'):
         # Reuse the existing explicitly mocked tool fixture. These executables
         # never run a Store Swift test and are never offered as helper evidence.
         from test_ci_workflow import AppleScriptOrchestrationTests
@@ -103,10 +103,36 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
             if drift:
                 stream.write('if sys.argv[1]=="package":\n p=Path('+repr(str(root/'apps/apple/KoeKit/Package.resolved'))+'); d=json.loads(p.read_text());d["pins"][0]["state"]["version"]="7.12.2";p.write_text(json.dumps(d))\n')
             output=report or '◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed'
-            stream.write('if sys.argv[1]=="test":print('+repr(output)+')\n')
+            if domain_layout is not None:
+                stream.write('if sys.argv[1]=="test":\n sys.dont_write_bytecode=True; sys.path.insert(0,'+repr(str(ROOT/'tests'))+'); from test_ci_environment import synthetic_domain_report; print(synthetic_domain_report(sys.argv[1:],layout='+repr(domain_layout)+',domains='+repr(domain_ids)+',disposition='+repr(domain_disposition)+'))\n')
+            else:
+                stream.write('if sys.argv[1]=="test":print('+repr(output)+')\n')
         result=subprocess.run(['bash',str(ROOT/'tools/ci/apple_ci.sh'),mode],cwd=root,env=env,capture_output=True,text=True)
         calls=[json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         return result,calls
+
+    def test_c1_domains_accept_actual_combined_and_split_formats_with_selected_identity_proof(self):
+        for layout in ('combined','split'):
+            with self.subTest(layout=layout),tempfile.TemporaryDirectory() as temp:
+                result,calls=self.run_fixture(Path(temp),'macos',domain_layout=layout)
+                self.assertEqual(result.returncode,0)
+                selected=[a for a in calls if a[0]=='test' and '--filter' in a]
+                identities=[a[a.index('--filter')+1] for a in selected]
+                self.assertTrue(any('KoeStoreTests' in s for s in identities),'Store required-domain execution absent')
+                self.assertTrue(any('KoeKitTests' in s for s in identities),'Kit required-domain execution absent')
+                self.assertTrue(all('--xunit-output' in a for a in selected),'structured test identity proof absent')
+
+    def test_c1_missing_required_domain_rejects_despite_passing_aggregate_counts(self):
+        for available in (('KoeKitTests',),('KoeStoreTests',)):
+            with self.subTest(available=available),tempfile.TemporaryDirectory() as temp:
+                result,_=self.run_fixture(Path(temp),'macos',domain_layout='split',domain_ids=available)
+                self.assertNotEqual(result.returncode,0)
+
+    def test_apple_ci_runs_actual_cli_tests_not_only_replay_or_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result,calls=self.run_fixture(Path(temp),'macos')
+            self.assertEqual(result.returncode,0)
+            self.assertTrue(any(a[0]=='test' and '--package-path' in a and a[a.index('--package-path')+1].endswith('KoeCLI') for a in calls),'CLI test domain never run')
 
     def test_real_preparation_is_ordered_before_default_helper_and_tests(self):
         with tempfile.TemporaryDirectory() as temp:

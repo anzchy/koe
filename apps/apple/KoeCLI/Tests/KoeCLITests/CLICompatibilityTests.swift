@@ -5,7 +5,7 @@ import Darwin
 import Testing
 
 private enum CLIHarnessIssue: Error { case helperNotBuilt, launchFailure, deadline }
-private func cliRun(_ arguments: [String]) throws -> (Int32, Data, Data) {
+func cliRun(_ arguments: [String]) throws -> (Int32, Data, Data) {
     var package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     for _ in 0..<2 { package.deleteLastPathComponent() }
     let executable = package.appendingPathComponent(".build/debug/KoeCLI")
