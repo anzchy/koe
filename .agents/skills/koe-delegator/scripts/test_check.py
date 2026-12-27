@@ -7,6 +7,9 @@ import tempfile
 import unittest
 from check import plan_checks,checked_count,real_run,attach_receipts,write_output
 from preflight import package_requirements
+
+# Discover starts in scripts; shared repository fixtures live outside that path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests"))
 class Checks(unittest.TestCase):
     def domain_gate_run(self,root,layout="combined",domains=("KoeStoreTests","KoeKitTests"),disposition="passed",unselected_zero=False):
         from test_ci_environment import synthetic_domain_report
