@@ -104,7 +104,7 @@ def presend_failure(payload,store,owner,reason):
 
 
 def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.monotonic,sleep=time.sleep,dry_run=False):
-    if not dry_run:
+    if not dry_run or store is not None:
         if store is None:raise DispatchError("durable_store_required")
         action=bound_action(payload,store)
         if action["status"]=="completed":return completed_delivery(action,payload)
@@ -117,7 +117,8 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
         if dry_run:raise
         return presend_failure(payload,store,owner,"brief_unavailable" if str(error)=="brief_unavailable" else "invalid_payload")
     plan=dict(payload,session=payload.get("session","koe"))
-    if not dry_run:
+    task_context=None
+    if store is not None:
         state=store.load()
         if "tasks" in state and payload["task_id"] in state["tasks"]:
             # Never take intent from a caller's new snapshot. Already compared in
@@ -130,7 +131,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
                 task=state["tasks"][payload["task_id"]]
                 if task.get("delivery") is not None:plan["delivery"]=task["delivery"]
             selected=plan.get("subject_task_id") if plan.get("read_only") is True else payload["task_id"]
-            if selected:plan["_delivery_context"]=dict(state=state,task_id=selected)
+            if selected:task_context=(state,selected)
             plan["repository"]=state.get("scope",{}).get("repo", "anzchy/koe")
     if plan.get("read_only") is True:
         subject=plan["subject"]
@@ -138,6 +139,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
                "Read the fixed subject Git objects, not dirty working-tree contents. "
                "subject="+subject["cwd"]+" base="+subject["base"]+" head="+subject["head"]+"\n"+brief)
     kwargs={"run":run}
+    if task_context is not None:kwargs["task_context"]=task_context
     if which is not None:kwargs["which"]=which
     try:snapshot=collect(plan,**kwargs);preflight=validate_snapshot(plan,snapshot)
     except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError) as error:

@@ -1,8 +1,9 @@
 # 短分支交付策略 v1
 
-DELIVERY50-R2-GREEN 候选实现；RED 基线为
-`9b43f012664e51bba9c44913fc3b585c21a63b56`。受保护 skill 接线仍以私有 patch
-交 root 集成，当前树不宣称全部 GREEN。JSON 是待审候选数据，不是已部署政策。
+DELIVERY50-R5-FLOW-GREEN 候选修复；RED 基线为
+`3d840711cef1599891d2954846d32d384cbc05be`。Root 已集成此前接线，本轮只为工作阶段
+接点和阶段说明生成新的私有 protected patch；未应用前不宣称实际树全部 GREEN。
+JSON 仍是待审候选数据，#50 未 Ready、未建 PR、未部署。
 本文件是唯一行为规范，skill references 只说明入口与顺序并链接本文件。
 
 ## 交付模式与权限
@@ -11,8 +12,10 @@ DELIVERY50-R2-GREEN 候选实现；RED 基线为
 Koe 当前 master，代码实时读取名称，不用 master 冒充发现结果。不复用已合并票分支。
 Spec 父票继续管理依赖、整体验收、真机闭环，不强制成为长期代码集成分支。
 
-两个独立票可从同一已接受 SHA 并行；A 合入后 B 的旧 snapshot 阻塞。B 吸收新
-默认头、重验影响范围、取得新 SHA 证据并登记新轮次，旧 snapshot 不覆盖。
+两个独立票可从同一已接受 SHA 并行；A 合入后 B 的旧 snapshot 仍阻塞。Root 先从
+真实持久 predecessor 登记新轮次，观察新默认并固定本地头；未吸收新默认时以
+pending_sync=true 接手同步或冲突修复。最终必须真正吸收新默认、匹配新 SHA 证据，
+旧 snapshot 不覆盖，工作许可不等于最终交付。
 个人未审分支可 rebase；共享、已审或带冻结 RED/GREEN 引用时优先 merge 保历史。
 策略/collector 不执行这些操作。默认名漂移不得静默 retarget，需 root 明确迁移。
 
@@ -21,7 +24,7 @@ Spec 父票继续管理依赖、整体验收、真机闭环，不强制成为长
 新模式不交给旧推进器自动合入默认分支。CI PASS、政策 PASS、工单或实施者报告
 都不授予合入/发布权限。实际默认分支合入继续由用户另行授权。
 
-## 两种保证，共用纯判定
+## 阶段化保证，共用纯判定
 
 `tools/ci/delivery_policy.py` 的 evaluate 是纯函数，无 IO、不改输入。通过明确 phase
 调用同一组 refs/默认事实/对象/例外判定，输出稳定 issues，不输出原始 URL、凭据、
@@ -29,13 +32,16 @@ stdout/stderr 或异常文本。
 
 | phase / assurance | 核验范围 | 不具备的保证 |
 | --- | --- | --- |
-| register / root_policy | 新规划 snapshot、首次 branch tip=live default；无 PR 可开工 | 尚无实现/审查证据 |
-| dispatch / root_policy | 持久意图、当前固定 head/live default；有 PR 才核实际 refs/head | 不代表验收或授权合入 |
+| register / root_work | 初票 branch tip=live default；真实续轮可 pending_sync | 尚无实现/审查证明 |
+| dispatch / root_work | 持久意图、固定 local_head、新鲜默认、已知 published→local 祖先关系 | 工作许可，不代表最终交付或合入 |
 | pr / root_policy | 以上条件及持久 verification 回执的 head/base 新鲜绑定 | 双审、完整验收与权限仍走现有 root 门禁 |
 | routing / routing | GitHub 实际 repo/PR/refs、Git 对象关系、accepted 路由规则 | 不读取或证明本机 RunStore、双审、设备或 QA 执行 |
 | restore / none（CLI，状态 legacy_recoverable） | 历史记录可加载，不补写 | 不是政策 PASS 或新票豁免 |
 
-root 完整交付必须同时满足 root_policy PASS、原有检查/双审/验收和独立权限门禁。
+root 完整交付必须同时满足 phase=pr、assurance=root_policy、status=pass、匹配已发布
+source_head/base_sha，以及原有 verification/双审/验收和独立权限门禁。工作阶段结果
+不得冒充最终结果。check_root 的最终分支使用 is_final_policy_pass 明确核验阶段、
+保证类型及 task head/base；无效 phase 固定为 invalid/invalid_phase，不回显任意输入。
 较弱的 routing PASS 不能替代 root_policy 或完整交付门禁；CI 不要求上传私有账本。
 
 ## 数据与不可变规划
@@ -76,7 +82,10 @@ adapter 采用 GitHub repo/ref GET。origin/master 缓存和 PR.baseRefOid 均�
 初票的实际本地 branch tip 必须等于 live default；不要求 PR 或 review。实现/整改
 续轮提供 predecessor：同票、同 branch、同原目标、同原始 starting_point，登记新的
 fixed_head 和 default snapshot，保存 continuation_of/origin_registration_id；旧记录不动。
-PR 若已出现，即检查 OPEN、精确 refs 与实际 source head；最终 pr 阶段必须已有 PR。
+PR 若已出现，两个工作路径（显式/发现 PR）都核 OPEN、refs、对象及实际发布头；
+已发布旧头必须是本地头的祖先，才允许真实续轮在未发布本地修复时继续。初票仍以
+实际 branch tip 校验起点，切入实施前仍须通过 actor 工作树身份/头检查。最终 pr
+阶段必须已有 PR，且已发布 source 必须等于该轮 fixed_head，不能用本地新头代替。
 新 snapshot 只写新任务，不用调用者 payload 覆盖旧任务。入口返回 accepted_commit/
 policy_sha256 供当次命令回执留证，snapshot 本身保存政策版本与观察来源。
 
@@ -96,11 +105,20 @@ policy_sha256 供当次命令回执留证，snapshot 本身保存政策版本与
 dispatch 保留 action/caller 全载荷相等检查，再核 task 的持久 delivery。action 与
 caller 一致但覆盖 task 仍被拒绝。实际发送前再次 collect，根本意图从 task 解析。
 new-mode task 缺 snapshot blocked；不自动修补。resolve_registration 对新轮次核实
-实际 predecessor 链，未知任务不能复制一个 accepted legacy ID 冒充旧任务。
+实际 predecessor 链、同票/branch/origin/starting_point；低层存储不是新安全边界，
+未知任务不能复制 accepted 身份或 payload.continuation_of 冒充真实续轮。
+
+Root 从真实 RunStore 向 collector 的 task_context 参数注入登记，payload 中的
+_delivery_context 被拒绝。preflight --plan FILE --store RUN 可做有登记的工作预检；
+仅 JSON 的预演不能取得 pending_sync 权限。实际 dispatcher 传入真实上下文并在
+发送前重读事实；显式提供 store 的 dispatch dry-run 也核三方绑定并使用真实登记，
+不 claim、不注册 listener、不发送 prompt。所有脏文件仍须显式 allowed，真实续轮
+修复的脏文件还须属于 write_set。
 
 只读 audit 固定 subject_task_id/subject_delivery，使用 subject 对应的持久任务、PR
 和对象事实。actor 的 pane/cwd/branch/head 仍独立检查；actor B 不能代表 subject C。
-不读取 dirty actor 内容作被审代码，不触发构建或写操作。
+不读取 dirty actor 内容作被审代码，不触发构建或写操作。只读 subject 绑定其固定
+已发布对象头，不能因为 subject checkout 的当前 HEAD 不同而改成工作头。
 
 最终入口：
 
@@ -131,7 +149,11 @@ anzchy/getseed-app 仅在同一 API 身份事实下接受，不泛化别名。ru
 facts.source_head 是 PR 源 SHA（无 PR 时是固定本地票分支 tip），不是 checkout HEAD。
 checked_commit/checked_parents/checked_tree 只记录 CI 合并测试 checkout 的观察；
 即使合并测试提交包含新默认头，source 未吸收它仍 blocked。short 模式独立检查
-默认头是 source 的祖先。缺默认/source/base/anchor 对象或浅历史不足均 blocked。
+默认头是已发布 source 的祖先（pr/routing）。工作阶段另读 local_head、branch_head、
+local_branch、local_default_is_ancestor/local_base_is_ancestor、published_is_ancestor_of_local；固定本地头
+并独立保留 pr.head_sha/source_head。只有实际存储解析的真实续轮可在本地未吸收
+默认头时 pending_sync；旧 snapshot 漂移、未知对象、非祖先远端重写仍 blocked。
+缺默认/source/base/anchor 对象或浅历史不足均 blocked。
 collector 不自动补对象，既不猜测，也不依赖本地 remote-tracking 缓存。
 
 legacy 的 base_sha/base_is_ancestor 来自实际 legacy 目标分支，anchor 连续性单独核实；
@@ -213,7 +235,7 @@ test_delivery_policy.py 原 10 个行为预期和 11 个契约预期保留，契
 Opus/Agy 双审、提交和独立 PR。主树 briefs 可读性改动属 root 来源，本轮未复制它或
 访问其他工作树。完成本轮后停止写入。
 
-## R4 实景闭环缺口与待修边界（尚未修复）
+## R4 实景闭环缺口与待修边界（历史 RED 记录）
 
 检查点 `3e5583bcd44f777d16d618b193790cc35da94038` 已由 root 集成五份 protected
 patch 和此前要求的 briefs 可读性修改；此前 60 个策略方法、234 个旧技能通过不代表
@@ -258,3 +280,21 @@ RunStore/dispatcher、check_root 和 CLI；没有替代政策算法或手造最�
 已知重写、发布后缺/有/损坏证据、CI merge checkout/source 区分及 merge_default 拒绝。
 实际计数、subtest 失败事件与未达路径分开记录于
 `.koe-evidence/delivery50-r4-flow-red/`，由 root 独立复现、提交 RED 后再安排受限修复。
+
+## R5 候选修复与验证状态
+
+本轮只修 F1/F2/F3：共享模块增加阶段回执和本地/已发布头分离；真实续轮可先做
+同步/冲突修复，最终 pr/routing 保持严格。成功与 blocked 政策回执都有 phase；
+register/dispatch 为 root_work，pr 为 root_policy，routing 为 routing。bootstrap、
+restore、not_applicable 仍为 formal=false/none 非门禁观察，不能通过阶段转换变 PASS。
+
+原 60 方法和 R4 新 12 方法的文件/全部断言冻结，新增保护控制仅在
+tests/test_delivery_policy_receipts.py。验证使用实际 Git/RunStore 与注入外部读取，
+六组原未到达路径必须真正注册、派发并运行最终阻断断言，不能以 not_reached=0
+单独代替派发成功证据；私有观测同时核对六次 work_state=started 与 final_status=blocked。
+
+protected 仅提供当前基线的新候选：preflight.py 的本地头/可信上下文接点、
+dispatch.py 的上下文参数传递、三个阶段说明文件；不修改实际 .agents。runtime.py、
+advance.py、check.py、workflow、policy JSON、briefs 和被冻结测试均不改。Root 应用后
+才进行实际树 GREEN 验证与独立 forward test；私有镜像结果不替代实际树。实际结果、
+SHA 与应用请求见 `.koe-evidence/delivery50-r5-flow-green/handoff.md`。

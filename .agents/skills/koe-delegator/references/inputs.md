@@ -142,3 +142,19 @@ dispatch payload.delivery 必须等于任务的持久 delivery。审核另含 su
 subject_delivery，指向持久 subject task，actor 自身仍独立核对。收件保留既有 reports 形状，
 最终 root policy 读取被登记 SHA-256 固定的 delivery-verification 回执（详见唯一规范）。
 无 snapshot 的精确旧 run/task 可从 accepted legacy 只读投影；未知任务不能借用身份。
+
+## 工作阶段与最终阶段（R5）
+
+register/dispatch 回执带 phase 和 assurance=root_work；真实持久 predecessor 续轮可
+pending_sync=true，固定新的本地 head 与实时 default，不覆盖旧 task/origin/starting_point。
+collector.local_head 是实际 checkout 头；pr.head_sha/source_head 是实际已发布源，两者不混用。
+已观察的旧 PR head 必须对象齐全且是本地祖先，显式和发现 PR 路径采用同样判定。
+
+Root 通过实际 RunStore 在 collector 的 task_context 参数中传递登记，不接受载荷中的
+_delivery_context。preflight --plan FILE --store RUN 可做有登记的工作预检；仅 --plan 的
+预演不能凭 JSON continuation_of 取得 pending_sync 工作许可。实际 dispatcher 自动
+绑定真实 store，仍核 actor/subject 与 action/caller/task 三方一致，发送前重读。
+
+最终只接受 phase=pr、assurance=root_policy、status=pass、匹配 source_head/base_sha 的
+结论，并完成既有验证/双审/验收/独立授权。工作许可、routing、bootstrap_required、
+restore 或 not_applicable 都不能替代最终证明。正式 blocked 仍非零；不扩大合并权限。

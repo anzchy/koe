@@ -13,8 +13,11 @@
 ## 短分支交付
 
 新票 PR target 取持久登记的实时默认名。先允许无 PR 派工，已观察 PR 后核实际 refs/head；
-最终使用 delivery_policy.py --store/--task --phase pr 取得 root_policy 结论，再完成现有
-验证、双审和人工授权门禁。CI 仅 routing assurance；两者不互换。reviewed PR 后停止，
+最终使用 delivery_policy.py --store/--task --phase pr；只接受 status=pass、phase=pr、
+assurance=root_policy 且 source_head/base_sha 与登记 head/base 匹配的最终结论，再完成
+既有 verification、双审、验收和独立授权门禁。规划/派工的 root_work 或 CI routing PASS
+不能充当最终证明。真实持久续轮可 pending_sync 开始同步/冲突修复，本地未发布头与
+Draft 的已发布 source 分开绑定；旧 snapshot、伪造 predecessor、分叉/未知对象仍阻塞。CI 仅 routing assurance；两者不互换。reviewed PR 后停止，
 不得交 advance 自动合入默认分支。bootstrap_required 不算正式政策 PASS。
 
 ## 票级 PR（历史 Spec 路由）

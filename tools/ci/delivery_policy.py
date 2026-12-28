@@ -70,8 +70,54 @@ def valid_registration(value):
             and (value['mode'] != 'legacy' or sha(value.get('anchor'))))
 
 
-def receipt(status, issues=(), assurance='root_policy', **values):
-    return dict(schema=1, status=status, assurance=assurance, issues=sorted(set(issues)), **values)
+EVALUATION_PHASES = frozenset({'register', 'dispatch', 'pr', 'routing', 'restore'})
+RECEIPT_PHASES = EVALUATION_PHASES | {'collection', 'policy_source', 'invalid'}
+
+
+def safe_phase(value):
+    return value if isinstance(value, str) and value in RECEIPT_PHASES else 'invalid'
+
+
+def phase_assurance(phase):
+    return {'register': 'root_work', 'dispatch': 'root_work', 'pr': 'root_policy',
+            'routing': 'routing'}.get(safe_phase(phase), 'none')
+
+
+def receipt(status, issues=(), assurance='root_policy', *, phase=None, **values):
+    if phase is None:
+        phase = {'root_policy': 'pr', 'root_work': 'dispatch', 'routing': 'routing',
+                 'collection': 'collection', 'policy_source': 'policy_source'}.get(assurance, 'invalid')
+    if safe_phase(phase) == 'invalid' and status == 'pass':
+        status, issues, assurance = 'blocked', ['invalid_phase'], 'none'
+    result = dict(schema=1, status=status, phase=safe_phase(phase), assurance=assurance,
+                  issues=sorted(set(issues)), **values)
+    if assurance == 'none' or status in {'bootstrap_required', 'not_applicable', 'legacy_recoverable'}:
+        result.update(assurance='none', formal=False)
+    return result
+
+
+def at_phase(result, phase):
+    """Label early collector/source failures with the consumer's validated stage."""
+    if not isinstance(phase, str) or phase not in EVALUATION_PHASES:
+        return receipt('blocked', ['invalid_phase'], 'none', phase='invalid')
+    value = copy.deepcopy(result)
+    value['phase'] = safe_phase(phase)
+    if phase == 'restore' and value.get('status') == 'pass':
+        value['status'] = 'legacy_recoverable'
+    if phase == 'restore' or value.get('status') in {'bootstrap_required', 'not_applicable', 'legacy_recoverable'}:
+        value.update(assurance='none', formal=False)
+    else:
+        value['assurance'] = phase_assurance(phase)
+    return value
+
+
+def is_final_policy_pass(value, *, head, base):
+    """Final consumer guard; this is no substitute for review or merge authority."""
+    return (isinstance(value, dict) and sha(head) and sha(base)
+            and value.get('status') == 'pass' and value.get('issues') == []
+            and value.get('phase') == 'pr' and value.get('assurance') == 'root_policy'
+            and value.get('formal') is not False
+            and value.get('source_head') == head and value.get('base_sha') == base)
 
 
 def route_registration(facts, accepted):
@@ -91,25 +137,29 @@ def route_registration(facts, accepted):
                 expected_target=(default or {}).get('name'), default=copy.deepcopy(default))
 
 
-def evaluate(registration, facts, accepted_policy, *, phase='pr', candidate_policy=None):
+def evaluate(registration, facts, accepted_policy, *, phase='pr', candidate_policy=None, continuation_verified=False, use_local_head=True):
     """Pure policy decision; candidate_policy can never grant an exception.
 
     root_policy checks snapshot/evidence bindings; root's existing review/device/
     authorization gates remain separate. routing deliberately cannot check them.
     """
-    assurance = 'routing' if phase == 'routing' else 'root_policy'
-    if not isinstance(phase, str) or phase not in {'register', 'dispatch', 'pr', 'restore', 'routing'}:
-        return receipt('blocked', ['invalid_phase'], assurance)
+    if not isinstance(phase, str) or phase not in EVALUATION_PHASES:
+        return receipt('blocked', ['invalid_phase'], 'none', phase='invalid')
+    assurance = phase_assurance(phase)
+    def reply(status, issues=(), **values):
+        return receipt(status, issues, assurance, phase=phase, **values)
+    work = phase in {'register', 'dispatch'}
+    local_work = work and use_local_head is True
     if not valid_policy(accepted_policy):
-        return receipt('blocked', ['accepted_policy_unavailable'], assurance)
-    if phase == 'restore' and registration == {}:
-        return receipt('legacy_recoverable', assurance=assurance)
+        return reply('blocked', ['accepted_policy_unavailable'])
+    if phase == 'restore':
+        return reply('legacy_recoverable') if registration == {} or valid_registration(registration) else reply('blocked', ['invalid_registration'])
     if not isinstance(facts, dict):
-        return receipt('blocked', ['facts_unavailable'], assurance)
+        return reply('blocked', ['facts_unavailable'])
     if phase == 'routing':
         registration = route_registration(facts, accepted_policy)
     if not valid_registration(registration):
-        return receipt('blocked', ['invalid_registration'], assurance)
+        return reply('blocked', ['invalid_registration'])
     r, f, p = registration, facts, accepted_policy
     issues = []
     if r['policy_version'] != p['version']:
@@ -149,13 +199,32 @@ def evaluate(registration, facts, accepted_policy, *, phase='pr', candidate_poli
     source = f.get('source_head') or (pr or {}).get('head_sha')
     if not sha(source):
         issues.append('source_head_unavailable')
-    if 'fixed_head' in r and source != r['fixed_head']:
+    local = f.get('local_head', source)
+    # Initial planning can target a real branch tip before its worktree is active.
+    initial = phase == 'register' and not r.get('continuation_of')
+    bound_head = f.get('branch_head', source) if initial else local if local_work else source
+    if not sha(bound_head):issues.append('local_head_unavailable' if work else 'source_head_unavailable')
+    if 'fixed_head' in r and bound_head != r['fixed_head']:
         issues.append('fixed_head_changed')
+    if local_work and not initial:
+        if 'local_branch' in f and f['local_branch'] != r['ticket_branch']:
+            issues.append('local_branch_changed')
+        if 'branch_head' in f and f['branch_head'] != local:
+            issues.append('local_branch_head_changed')
+        if isinstance(pr, dict) and source != local:
+            if not (continuation_verified is True and text(r.get('continuation_of'))
+                    and f.get('published_is_ancestor_of_local') is True):
+                issues.append('unverified_local_ahead')
+    local_contains_default = (f.get('default_is_ancestor') if initial or not local_work else
+                              f.get('local_default_is_ancestor', f.get('default_is_ancestor')))
+    repair = (local_work and not initial and continuation_verified is True
+              and text(r.get('continuation_of')))
+    pending_sync = r['mode'] == 'short' and local_contains_default is False and repair
     if r['mode'] == 'short':
-        if f.get('default_is_ancestor') is not True:
+        if local_contains_default is not True and not pending_sync:
             issues.append('default_not_in_source')
         if phase == 'register' and not r.get('continuation_of') and valid_default(live):
-            if source != live['sha'] or r.get('starting_point', source) != live['sha']:
+            if bound_head != live['sha'] or r.get('starting_point', bound_head) != live['sha']:
                 issues.append('new_ticket_not_at_default_tip')
     else:
         matches = [e for e in p['legacy'] if e['registration_id'] == r['registration_id']
@@ -171,7 +240,8 @@ def evaluate(registration, facts, accepted_policy, *, phase='pr', candidate_poli
             issues.append('legacy_continuity_unproven')
         # Legacy base relation is distinct from default ancestry. Collector supplies
         # this when it has read the actual legacy base object; no default fallback.
-        if f.get('base_is_ancestor') is False:
+        base_relation = f.get('local_base_is_ancestor', f.get('base_is_ancestor')) if local_work else f.get('base_is_ancestor')
+        if base_relation is False:
             issues.append('legacy_base_not_in_source')
     if phase == 'pr':
         if f.get('evidence_head') != source:
@@ -179,9 +249,12 @@ def evaluate(registration, facts, accepted_policy, *, phase='pr', candidate_poli
         evidence_base = f.get('base_sha') if r['mode'] == 'legacy' else (live or {}).get('sha')
         if f.get('evidence_default') != (evidence_base or (live or {}).get('sha')):
             issues.append('baseline_evidence_stale')
-    result = receipt('blocked' if issues else 'pass', issues, assurance,
-                     source_head=source if sha(source) else None,
-                     observed_default=copy.deepcopy(live) if valid_default(live) else None)
+    result = reply('blocked' if issues else 'pass', issues,
+                   source_head=source if sha(source) else None,
+                   local_head=local if sha(local) else None,
+                   base_sha=f.get('base_sha') if r['mode'] == 'legacy' else (live or {}).get('sha'),
+                   pending_sync=bool(pending_sync),
+                   observed_default=copy.deepcopy(live) if valid_default(live) else None)
     if r['mode'] == 'legacy' and valid_default(live) and r['default'] != live:
         result['default_drift'] = True  # observation, not a short-mode ancestry requirement
     return result
@@ -297,7 +370,7 @@ class GitHubQuery:
             head = pr['head_sha'] if pr else self.head
             if not sha(head) or not ref(self.branch):
                 raise ValueError()
-            branch_tip = self.git('rev-parse', '--verify', 'refs/heads/' + self.branch) if self.number is None else head
+            branch_tip = self.git('rev-parse', '--verify', 'refs/heads/' + self.branch) if self.head is not None else None
             target = pr['base_ref'] if pr else default['name']
             if not ref(target):
                 raise ValueError()
@@ -308,7 +381,7 @@ class GitHubQuery:
                 if raw.get('ref') != 'refs/heads/' + target or raw['object'].get('type') != 'commit':
                     raise ValueError()
                 base = raw['object']['sha']
-            if not sha(base) or not sha(default['sha']) or branch_tip != head:
+            if not sha(base) or not sha(default['sha']):
                 raise ValueError()
             for oid in {head, base, default['sha']}:
                 self.git('cat-file', '-e', oid + '^{commit}')
@@ -320,6 +393,16 @@ class GitHubQuery:
             checkout = self.git('rev-parse', 'HEAD')
             if not sha(checkout):
                 raise ValueError()
+            value['local_head'] = checkout
+            if self.head is not None:
+                value['branch_head'] = branch_tip
+                value['local_branch'] = self.git('branch', '--show-current')
+            value['local_default_is_ancestor'] = self.git(
+                'merge-base', '--is-ancestor', default['sha'], checkout, predicate=True)
+            value['local_base_is_ancestor'] = self.git(
+                'merge-base', '--is-ancestor', base, checkout, predicate=True)
+            value['published_is_ancestor_of_local'] = self.git(
+                'merge-base', '--is-ancestor', head, checkout, predicate=True) if pr else None
             value['checked_commit'] = checkout
             value['checked_parents'] = self.git('show', '-s', '--format=%P', checkout).split()
             value['checked_tree'] = self.git('show', '-s', '--format=%T', checkout)
@@ -369,7 +452,7 @@ def accepted_from_git(cwd, default_sha, *, run=invoke, check_runner=False):
         return receipt('blocked', ['accepted_objects_unavailable'], 'policy_source')
     names = listing.stdout.splitlines()
     if not names:
-        return receipt('bootstrap_required', ['accepted_policy_not_deployed'], 'none', formal=False, observed_default_commit=default_sha)
+        return receipt('bootstrap_required', ['accepted_policy_not_deployed'], 'none', phase='policy_source', formal=False, observed_default_commit=default_sha)
     if set(names) != {POLICY_PATH, RUNNER_PATH}:
         return receipt('blocked', ['accepted_files_incomplete'], 'policy_source')
     data, code = read(POLICY_PATH), read(RUNNER_PATH)
@@ -441,7 +524,8 @@ def resolve_registration(state, task_id, accepted, default, seen=None):
             if old[key] != r[key]:
                 return None
         origin = old.get('origin_registration_id', old['registration_id'])
-        if r.get('origin_registration_id') != origin:
+        if (r.get('origin_registration_id') != origin or
+                ('starting_point' in old and r.get('starting_point') != old['starting_point'])):
             return None
         if r['mode'] == 'legacy':
             if r['registration_id'] != old['registration_id'] or r['anchor'] != old['anchor']:
@@ -484,11 +568,11 @@ def plan_task(store, task_id, metadata, *, query, accepted, predecessor=None):
     """New planning entry, using existing RunStore persistence without new permissions."""
     state = store.load()
     if not valid_policy(accepted):
-        return receipt('blocked', ['accepted_policy_unavailable'])
+        return receipt('blocked', ['accepted_policy_unavailable'], 'root_work', phase='register')
     pin = state.get('scope', {}).get('delivery_policy')
     result = collect(state['scope']['repo'], query=query)
     if result['status'] != 'pass':
-        return result
+        return at_phase(result, 'register')
     f = result['facts']; old = None
     if predecessor is not None:
         old_task = state.get('tasks', {}).get(predecessor)
@@ -502,18 +586,18 @@ def plan_task(store, task_id, metadata, *, query, accepted, predecessor=None):
     r = dict(schema=1, policy_version=accepted['version'], mode='short', repository=REPOSITORY,
              registration_id=state['run_id'] + '/' + task_id,
              ticket_branch=metadata.get('source', {}).get('branch'), expected_target=f['default']['name'],
-             default=copy.deepcopy(f['default']), starting_point=f.get('source_head'), fixed_head=metadata.get('head'))
+             default=copy.deepcopy(f['default']), starting_point=f.get('branch_head', f.get('source_head')), fixed_head=metadata.get('head'))
     if old:
         r.update(mode=old['mode'], expected_target=old['expected_target'],
                  starting_point=old.get('starting_point', old['default']['sha']),
                  continuation_of=predecessor, origin_registration_id=old.get('origin_registration_id', old['registration_id']))
         if old['mode'] == 'legacy':
             r.update(registration_id=old['registration_id'], anchor=old['anchor'])
-    decision = evaluate(r, f, accepted, phase='register')
+    decision = evaluate(r, f, accepted, phase='register', continuation_verified=old is not None)
     if decision['status'] == 'pass':
         current_base = f.get('base_sha') if r['mode'] == 'legacy' else f['default']['sha']
         if metadata.get('base') != current_base:
-            return receipt('blocked', ['registered_base_changed'])
+            return receipt('blocked', ['registered_base_changed'], 'root_work', phase='register')
         value = copy.deepcopy(metadata); value['delivery'] = r
         store.register_task(task_id, value)
         decision['registration'] = r
@@ -551,9 +635,11 @@ def verification_bindings(task, task_id):
 
 def check_root(store, task_id, *, cwd, phase='pr', run=invoke, query=None):
     """Read persistent intent and receipts. No task mutation and no merge action."""
+    if not isinstance(phase, str) or phase not in {'dispatch', 'pr'}:
+        return receipt('blocked', ['invalid_phase'], 'none', phase='invalid')
     state = store.load(); task = state['tasks'].get(task_id)
     if not isinstance(task, dict):
-        return receipt('blocked', ['task_unavailable'])
+        return receipt('blocked', ['task_unavailable'], phase_assurance(phase), phase=phase)
     source = task.get('source', {})
     adapter = query or GitHubQuery(cwd, state['scope']['repo'], branch=source.get('branch'),
         head=task.get('head'), pr=task.get('pr'), run=run)
@@ -561,29 +647,33 @@ def check_root(store, task_id, *, cwd, phase='pr', run=invoke, query=None):
         live = adapter('default_ref', state['scope']['repo'])
         trusted = accepted_from_git(cwd, live['sha'], run=run)
         if trusted['status'] != 'pass':
-            return trusted
+            return at_phase(trusted, phase)
         accepted = trusted['policy']
         r = resolve_registration(state, task_id, accepted, live)
         if not valid_registration(r):
-            return receipt('blocked', ['task_snapshot_unavailable'])
+            return receipt('blocked', ['task_snapshot_unavailable'], phase_assurance(phase), phase=phase)
         if isinstance(adapter, GitHubQuery):
             adapter.accepted, adapter.registration = accepted, r
             # These are root's existing persisted verification bindings, not CI inputs.
             adapter.evidence = verification_bindings(task, task_id) if phase == 'pr' else {}
         gathered = collect(state['scope']['repo'], query=adapter)
         if gathered['status'] != 'pass':
-            return gathered
-        result = evaluate(r, gathered['facts'], accepted, phase=phase)
+            return at_phase(gathered, phase)
+        result = evaluate(r, gathered['facts'], accepted, phase=phase,
+                          continuation_verified=text(r.get('continuation_of')))
         result.update(accepted_commit=trusted['accepted_commit'], policy_sha256=trusted['policy_sha256'])
+        if phase == 'pr' and result['status'] == 'pass' and not is_final_policy_pass(
+                result, head=task.get('head'), base=task.get('base')):
+            return receipt('blocked', ['final_binding_mismatch'], 'root_policy', phase='pr')
         return result
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
-        return receipt('blocked', ['root_collection_unavailable'])
+        return receipt('blocked', ['root_collection_unavailable'], phase_assurance(phase), phase=phase)
 
 
 def ci_check(cwd, event, *, repository=REPOSITORY, run=invoke):
     """Formal routing only; execute this file from the accepted default Git blob."""
     if not isinstance(event, dict) or not isinstance(event.get('pull_request'), dict):
-        return receipt('not_applicable', ['no_pr_context'], 'none', formal=False)
+        return receipt('not_applicable', ['no_pr_context'], 'none', phase='routing', formal=False)
     pr = event['pull_request']
     number = event.get('number', pr.get('number'))
     adapter = GitHubQuery(cwd, repository, pr=number, run=run)
@@ -591,11 +681,11 @@ def ci_check(cwd, event, *, repository=REPOSITORY, run=invoke):
         live = adapter('default_ref', repository)
         trusted = accepted_from_git(cwd, live['sha'], run=run, check_runner=True)
         if trusted['status'] != 'pass':
-            return trusted
+            return at_phase(trusted, 'routing')
         adapter.accepted = trusted['policy']
         gathered = collect(repository, query=adapter)
         if gathered['status'] != 'pass':
-            return gathered
+            return at_phase(gathered, 'routing')
         f = gathered['facts']
         if (pr.get('head', {}).get('sha') != f['pr']['head_sha'] or
                 pr.get('base', {}).get('ref') != f['pr']['base_ref']):
@@ -617,24 +707,29 @@ def main(argv=None):
     parser.add_argument('--event', type=Path)
     parser.add_argument('--store', type=Path)
     parser.add_argument('--task')
-    parser.add_argument('--phase', choices=('dispatch', 'pr', 'restore'), default='pr')
+    parser.add_argument('--phase')
     args = parser.parse_args(argv)
+    phase = args.phase if args.phase is not None else ('routing' if args.event else 'pr')
+    allowed = {'routing'} if args.event else {'dispatch', 'pr', 'restore'}
+    if phase not in allowed:
+        print(json.dumps(receipt('blocked', ['invalid_phase'], 'none', phase='invalid'), sort_keys=True))
+        return 1
     try:
         if args.event:
             result = ci_check(args.cwd, json.loads(args.event.read_text()), repository=args.repository)
         elif args.store and args.task:
             sys.path.insert(0, str(args.cwd / '.agents/skills/koe-delegator/scripts'))
             from runtime import RunStore
-            if args.phase == 'restore':
+            if phase == 'restore':
                 state = RunStore(args.store).load()
                 result = receipt('legacy_recoverable' if args.task in state['tasks'] else 'blocked',
-                                 assurance='none', formal=False)
+                                 assurance='none', phase='restore', formal=False)
             else:
-                result = check_root(RunStore(args.store), args.task, cwd=args.cwd, phase=args.phase)
+                result = check_root(RunStore(args.store), args.task, cwd=args.cwd, phase=phase)
         else:
-            result = receipt('blocked', ['entry_context_required'])
+            result = receipt('blocked', ['entry_context_required'], phase_assurance(phase), phase=phase)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
-        result = receipt('blocked', ['invalid_input'])
+        result = receipt('blocked', ['invalid_input'], phase_assurance(phase), phase=phase)
     print(json.dumps(result, sort_keys=True))
     # bootstrap is an explicit non-gate observation, never a policy PASS.
     return 0 if result['status'] in {'pass', 'bootstrap_required', 'not_applicable', 'legacy_recoverable'} else 1
