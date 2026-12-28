@@ -80,12 +80,21 @@ public actor KoeLibrary {
         database = nil; lease = nil
         ownedDatabase?.close(); ownedLease?.release()
     }
+    // Synchronous actor turn: no public connection, root lease or FD export.
+    func withValidatedDatabase<Value: Sendable>(
+        _ body: @Sendable (LibraryDatabase) throws -> Value
+    ) throws -> Value {
+        do {
+            let (database, _) = try resources()
+            return try body(database)
+        } catch { throw Self.issue(error) }
+    }
     private func resources() throws -> (LibraryDatabase, LibraryRootLease) {
         guard let database, let lease else { throw StoreIssue.closed }
         try lease.validate()
         return (database, lease)
     }
-    private static func validateSource(_ source: RecordingSource) throws {
+    static func validateSource(_ source: RecordingSource) throws {
         guard !source.verifiedSerial.isEmpty, !source.originalName.isEmpty, !source.recordedTime.isEmpty,
               source.byteCount > 0, source.byteCount <= 128 * 1024 * 1024 else { throw StoreIssue.invalidRequest }
     }
