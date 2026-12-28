@@ -102,3 +102,51 @@ safe pair 事实保存在该 TestCase 的 `last_pair_evidence` 类属性，root 
 另选既有 diagnostics46、workflow6、timing8 共60个纯/mock方法全部通过，0错误/跳过。
 新增 native 类的1个方法明确未选择、未执行，故本纯组不是把native skip算零跳过的全量
 discovery。其真实失败/撤销正例、写入器的后续私有目录与快照断言，仍需root在对应阶段执行。
+
+## 最小 GREEN 实现与实际纯组验证
+
+本轮起点为 `e386e11f578066eadf1ca04e93f709247c859384`。上述 RED 保留为历史；13个新增
+方法及全部旧断言、timeout、生产诊断器和限额逐字冻结，没有修改测试来获得通过。
+
+**root提供的真实RED来源，不是本轮实施者执行：** 纯12方法有7个失败方法/10次断言失败，
+0错误/跳过。真实Swift类1方法已经实际完成两阶段：唯一失败方法的编译、发现、started和
+failure testcase见证成立；只改false→true后，同入口唯一方法通过；shell分别1/0且CLI继续。
+唯一RED是诊断frame为0。实际macOS27.0.1 / Xcode27.3 / Swift6.4.4 / SDK27.3；仅shared
+build/test真实，metadata/CLI适配仍合成。它不是实际26/完整生产端到端，亦不解释52301766422。
+
+本轮实现仅在标准shared进程非零分支调用 `shared_failure_summary.py`。先保存
+`run_captured` 的实际失败状态并设置原聚合失败，再于CLI覆盖日志前执行helper；后续CLI和
+原非零聚合保持。成功路径及Store域校验路径不新增失败诊断。两套helper、C5聚合退出、
+iOS目标、owner和timing函数不改。
+
+新增helper仅做本地快照传输：
+
+- descriptor-relative逐级 `O_NOFOLLOW` 打开repo/证据/源目录；父项为文件或链接、越界、
+  非属主或不安全可写目录时固定失败，不chmod既有用户文件。
+- 每次独占新建 `.koe-evidence/shared-failure-<uuid>/`（0700），summary/log使用
+  `O_EXCL|O_NOFOLLOW`（0600、普通文件、单链接），不复用或覆盖旧证据。
+- 源是本轮私有scratch的command.log；最多读取既有1MiB上限+1哨兵字节，核对读前后状态，
+  保留真实输入不新增Swift解析。caller只为新建scratch取物理路径，避免macOS系统TMPDIR
+  别名被当作可疑父链接；证据树及任意源链接仍按descriptor规则拒绝。
+- schema1绑定本轮checkout SHA与现有koekit-tests、swift kind和捕获的检查退出码，不编造
+  实际方法/域/测试数量。消费者仍对符号/路径/记录分类作唯一裁决；超限为其LOG_TOO_LARGE。
+- 只调用未改的消费者 `--summary`，捕获stderr和异常，公开既有有界JSON envelope；
+  available结果必须匹配本轮HEAD。消费者unavailable保留安全状态，异常/缺失组件仅输出
+  固定 `SHARED_FAILURE_DIAGNOSTICS_UNAVAILABLE`，绝不cat/tee原文或路径。
+
+没有新parser、runner、编排、第三方依赖、workflow/job、附件或权限服务；私有附件白名单与
+限额不变。diagnostic的非零不覆盖产品失败，也不取消CLI；helper自身未能启动时shell同样
+仅给固定安全unavailable状态。原native/平台门禁没有放宽。
+
+本轮实施者实际执行的纯组为12方法全部通过（10个成功subtest），所有后置的安全目录、
+快照存活、新叶唯一性、哨兵/外部目录不变、消费者失败、链接/越界/坏HEAD与超限路径
+已实际触达。既有diagnostics/workflow/timing60方法及其他fixture/组合/checker保留192方法
+也全部通过；总计264方法，0失败/错误/跳过。新增native类明确未选、未开启opt-in。
+
+额外17个直接fixture探针单独记录，不另算unittest方法。它们包含缺helper、helper启动崩溃、
+缺消费者和消费者崩溃；均只给固定unavailable、shell1、CLI继续、原timing7/0。具体reason
+及退出映射见私有 `negative-control-map.json`。
+
+真实Swift/native/签名、完整discovery、生产原生、新头目标26CI与性能本轮均 **NOT_RUN**。
+root应在实际GREEN候选复跑同一真实失败/撤销因果对照，再做完整验收和双审；PR49仍Draft。
+本轮补齐观测能力，不把原UNKNOWN产品失败说成已修复或flaky，也不声称提速收益。

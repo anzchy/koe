@@ -158,12 +158,26 @@ else
   fi
   # Fresh report directories prevent accepting stale or convenient receipts.
   mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"
-  if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}" --xunit-output "$scratch/shared-xunit/execution.xml"; then
+  if run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}" --xunit-output "$scratch/shared-xunit/execution.xml"; then
+    if [[ $store_required == true ]]; then
+      if ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/shared-xunit/execution.xml" --domain KoeStoreTests --domain KoeKitTests; then
+        printf 'FAIL: shared-macos-test-products (raw output withheld)\n'
+        failed=1
+      fi
+    fi
+  else
+    shared_exit=$?
     failed=1
-  elif [[ $store_required == true ]]; then
-    if ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/shared-xunit/execution.xml" --domain KoeStoreTests --domain KoeKitTests; then
-      printf 'FAIL: shared-macos-test-products (raw output withheld)\n'
-      failed=1
+    # Snapshot this failed command before CLI reuses command.log. The helper
+    # emits only existing bounded diagnostics; its failure cannot replace ours.
+    shared_diagnostics=
+    if [[ -f "$ci_dir/shared_failure_summary.py" && ! -L "$ci_dir/shared_failure_summary.py" ]]; then
+      shared_diagnostics=$(python3 -B "$ci_dir/shared_failure_summary.py" --repo . --log "$(cd "$scratch" 2>/dev/null && pwd -P)/command.log" --head "$commit" --exit-code "$shared_exit" 2>/dev/null) || :
+    fi
+    if [[ -n $shared_diagnostics ]]; then
+      printf '%s\n' "$shared_diagnostics"
+    else
+      printf '{"schema":1,"checkout_head":"%s","status":"unavailable","reason":"SHARED_FAILURE_DIAGNOSTICS_UNAVAILABLE","failures":[],"truncated":false}\n' "$commit"
     fi
   fi
   if ! run_captured cli-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeCLI "${common[@]}" --xunit-output "$scratch/cli-xunit/execution.xml"; then
