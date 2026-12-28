@@ -340,3 +340,34 @@ Python/mock 用例通过，均 0 failure/error/skip。完整 Python 发现数为
 本轮不运行真实原生、App 或远端 CI，不授予 Ready、部署或 master 合并权限。
 Root 继续负责独立复跑、原生与集成验证及后续 PR/双审。旧 blob、语义差异、原始
 日志、17 项未运行清单和所有 SHA 在 `.koe-evidence/delivery50-r7-permissions-green/`。
+
+## PR51 DP51R1-F1：CLI 登记路径 RED（待修）
+
+在固定 HEAD `0538ac0d558c6f11f5959cb29f3c2f0e985024f0`，Root 已报告本机
+323/234 通过、PR51 以 Draft 面向 master。Opus 首轮 CHANGES 与 Agy 首轮分别指出
+同一个 CLI --store 丢失问题；本轮独立运行真实 dispatch.main 参数入口确认，未把
+静态推导当成实测，也未重派模型或修改生产实现。当前评审与 CI 只针对该固定头，
+不能作为后续修复头的签字。
+
+当前 main 在 dry-run 分支把 store 置 None，即使传入 --store：持久新模式 task 的
+action/caller 同时缺 delivery 时，CLI 误报 ready，而真实派工以 task_delivery_changed
+拒绝；若仅 caller 删除或篡改，则真实原因是 action_payload_changed。跨票/未知
+动作真实拒绝为 action_not_registered。真实同票 pending_sync 在同步前及冲突中
+可由内层带 store 预演和真实派工接手，CLI 反而因 default_not_in_source blocked。
+
+新增 audit 配对显示：合法 subject 与独立 actor 头可预演；错误 subject 对象头已
+由现有 preflight 拒绝，但坏 subject 登记指针仍因 CLI 未核 store 而误报 ready，
+真实派工以 subject_delivery_changed 拒绝。非法 audit 模式另有内层差异：即使直接
+传真实 store，dry-run 仍跳过 if not dry_run 下的 audit-kind 校验而 ready，真实派工
+为 invalid_payload blocked。仅修 CLI 构造 store 未必消除这一补充反例。
+
+本轮只新增 tests/test_delivery_policy_cli.py，并追加本节。测试包装实际 executor
+仅注入既有 GET/Herdr/listener mock，绝不换成固定 ready；预演逐文件字节、任务、
+action 与 revision 不变，无 claim/listener/prompt。真实非法 audit 拒绝会按既有协议
+记录 action blocked，单独报告为真实拒绝记账，不混称预演副作用或隐藏为零写入。
+无 store 的纯预演兼容、actor 拒绝、真实发送及最终发布/验证门禁保留为配对控制。
+
+后续 GREEN 由 Root 另行授权：显式 --store 时构造 RunStore，无 store 时保留纯预演；
+同时核查带 store 的 audit 校验不应因 dry-run 跳过。不得预先改 dispatch.py、旧断言
+或生成私有生产 patch，也不扩授权设施。方法/subtest、具体原因、无副作用和未达
+路径分别留证于 `.koe-evidence/delivery51-f1-cli-red/`。本轮无 Ready/发布/master 合并。
