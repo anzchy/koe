@@ -212,3 +212,49 @@ test_delivery_policy.py 原 10 个行为预期和 11 个契约预期保留，契
 原生、设备、远端 CI、仓库保护部署均未执行；root 负责受保护集成、独立 forward test、
 Opus/Agy 双审、提交和独立 PR。主树 briefs 可读性改动属 root 来源，本轮未复制它或
 访问其他工作树。完成本轮后停止写入。
+
+## R4 实景闭环缺口与待修边界（尚未修复）
+
+检查点 `3e5583bcd44f777d16d618b193790cc35da94038` 已由 root 集成五份 protected
+patch 和此前要求的 briefs 可读性修改；此前 60 个策略方法、234 个旧技能通过不代表
+闭环目标已成立。DELIVERY50-R4-FLOW-RED 仅新增
+`tests/test_delivery_policy_repair.py`，本节仅追加实景问题和待修约束，不修改政策实现、
+既有测试、workflow、policy 数据或 runtime/advance/check，不宣称 Ready 或已发布。
+
+DP50-F1：默认从 M0 前进到 M1 后，真实同票 predecessor 的同步/冲突修复新轮次仍
+因 default_not_in_source 无法登记。新回归先从真实登记开始，再制造同文件 merge
+conflict；现状在冲突前、冲突中均 blocked。工作阶段需要允许以真实持久 predecessor
+新建轮次，观察 M1、固定当前本地 HEAD，明确标记待同步，才能派实施者完成同步。
+旧 snapshot 不得直接变新鲜，初票仍须 tip=live default，伪造/跨票 predecessor 不可
+绕过。最终 PR/routing 仍要求已真正吸收当前默认头。
+
+DP50-F2：Draft 的 B1 尚未更新时，本地已解决冲突的 B2 不能登记；Draft 已到 B2、
+本地又有 B3 时同样受阻。显式 PR 路径取远端 head 作工作源，导致 fixed_head_changed；
+自动发现 PR 路径还会因本地 branch tip 与旧 PR head 不同而 collection_unavailable。
+工作阶段必须分别绑定本地 actor HEAD 和已观察 PR source，允许已知远端旧 head 是
+本地祖先的同票工作继续；不得把外部重写、分叉或未知对象当成本地领先。最终 root
+验收仍必须匹配已发布 source 和新验证回执；CI routing 只能说明实际已发布 source 的
+路由/默认关系，不能证明本地未发布提交。有效的旧 published B2 routing PASS 不代表
+本地 B3 已交付。
+
+DP50-F3：check_root 在 dispatch 无验证回执时 PASS，加入匹配 verification 后 pr
+也 PASS，两个 JSON 完全相同；真实 CLI 同样缺 phase。待修必须保留明确阶段信息，
+使消费者不能把工作许可当成最终证明。最小契约是回执 phase=dispatch/pr（规划为
+register），最终消费者只接受 pr 阶段的 root policy 结果，并继续执行现有双审、验收
+与权限门禁；routing PASS、工作 PASS 都不授予默认分支合入权限。
+
+本回归建议的最小可观察字段为 collector 的 local_head（独立于 pr.head_sha），工作
+登记回执的 pending_sync=true，以及 root/CLI 回执的 phase。local_head 是实际本地
+固定头，不能用旧 PR head 代替；CI 的 source_head 仍代表真实已发布源。字段断言是
+本次 RED 提议的可复核接口边界，不表示生产已存在这些字段。pending_sync 与后续
+工作派发断言依赖新轮次登记成功；当前被上游 RED 阻断的部分在证据中标 not_reached，
+不计 PASS、不使用 unittest skip 或 expectedFailure 消除反例。
+
+测试仅在自建 TemporaryDirectory 中创建 repo、bare origin 和外部 writer；同步、
+冲突、提交、push 都是真实临时 Git 操作，GitHub ref/PR 观察投影自临时 origin，
+herdr/listener 为 mock。调用真实 register_plan、collector/evaluator、preflight、持久
+RunStore/dispatcher、check_root 和 CLI；没有替代政策算法或手造最终通过 facts。
+对照覆盖旧 snapshot、初票 tip、predecessor 伪造/跨票、actor 漂移、远端未知对象与
+已知重写、发布后缺/有/损坏证据、CI merge checkout/source 区分及 merge_default 拒绝。
+实际计数、subtest 失败事件与未达路径分开记录于
+`.koe-evidence/delivery50-r4-flow-red/`，由 root 独立复现、提交 RED 后再安排受限修复。
