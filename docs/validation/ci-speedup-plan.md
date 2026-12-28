@@ -313,3 +313,75 @@ verdict rejects even a spurious zero process exit. Overall pilot wall time is
 separate from parent-observed per-case elapsed time. CLI path stdout is kept
 separate from stderr warnings. Incidental bytecode from early mock shell tests was
 removed, and the shell now suppresses bytecode generation for its Python helpers.
+
+## R4: public execution summary
+
+Task: `CI-SPEEDUP-R4-SUMMARY`. Parent checkpoint:
+`ee2651ec7e59828f5eb2cc500ac6a97a49a2d684`.
+
+The earlier protected-test blocker above is historical. Root reports that it applied
+the exact compatibility patch, verified both hashes, and validated 250 skills
+methods and 317 full Python methods without errors or skips. The native launcher
+9 methods, builder 2 methods and reporting fixture 3 methods genuinely ran in that
+root validation. Its actual host was macOS 27.0.1 / Xcode 27.3 / iOS SDK 27.3.
+This is root-provided checkpoint evidence, not an implementor rerun and not target
+26 CI evidence. No PR or target 26 CI/double-review result is claimed here.
+
+The R4 gap was that successful `ci_plan.py` logs lacked the execution counts held
+only in the private report. The wrapper now emits one independent line:
+
+```text
+koe-ci-execution {"schema":1,"head":"<actual checked SHA>","status":"passed|failed|blocked","checks":[...]}
+```
+
+The actual head is taken from the executor's `environment.head`, already checked by
+the execution wrapper, never from a proposed plan or expected-domain list. Rows
+publish only `name`, `status`, `kind`, `exit_code`, `executed`, `skipped` and actual
+Swift `domains` when present. Current allowed names are `probe-tests`,
+`native-app-build` and `python-native-regressions`. The only allowed Swift domain is
+`KoeProbeTests`. Any future owner name/domain requires an explicit allowlist update.
+
+Counts require actual nonnegative integers, rejecting booleans and coercion.
+Successful rows require positive execution, zero skips and exit zero; successful
+summaries require all three owners. Passed Swift counts must have the actual
+nonempty domain receipt and match its counts. Build/static execution units retain
+their kind and are never relabelled or aggregated as Swift test counts. A failed
+Swift process without a verified domain receipt leaves domains absent; it cannot
+borrow planned requirements. An unstarted blocked row may retain `exit_code: null`
+only with zero executed/skipped, rather than inventing process success.
+
+The projection discards command/argv, evidence paths, raw output, arbitrary reasons,
+test names, private log hashes and all unknown fields. Invalid head, row/field type,
+name/domain, missing data or inconsistent success fails before any success summary
+is printed. The fixed safe format-failure reason is
+`CI_EXECUTION_SUMMARY_INVALID`. Private result writing remains in its original
+position, preserving existing failure diagnostics. Normal failed executions retain
+their failed state and actual row exit code; the wrapper retains its aggregate
+nonzero CLI exit. Timing lines and their field set are unchanged; counts are never
+inserted into timing records. The general local checker is unchanged.
+
+`tests/test_ci_speedup_summary.py` exercises the actual `main()` with a mocked
+executor and captures stdout. The test file was fixed before implementation:
+
+| Run | Methods | Assertion failures | Errors | Skips | main() calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before fix, actual checkpoint CLI | 12 | 79 events across 12 methods | 0 | 0 | 79 |
+| After fix | 12 | 0 | 0 | 0 | 79 |
+
+There are 71 paired subtest controls within those methods; they are not additional
+methods. A further 180 existing pure Python/mock methods pass, including all 28
+frozen RED methods, the applied shared checker route and timing controls. Final
+targeted total: 192 methods, zero failures/errors/skips. The 37 Probe and 11 native
+Python counts used by the new mock fixture are illustrative executor inputs, not
+new native execution evidence.
+
+Only `ci_plan.py`, the new summary test and this append were changed. Workflow,
+policy, timing module, local checker, existing assertions and production locks
+remain frozen. Unselected-job reducer suggestions were not included. Red/green
+logs, source hashes and root requests are saved privately under
+`.koe-evidence/ci-speedup-r4-summary/`.
+
+Implementor native, performance, full discovery and CI execution for R4 are all
+`NOT_RUN`. Root next reproduces the new tests against the old checkpoint, verifies
+the fixed candidate, and checks real target 26 success logs against actual private
+executor counts before PR and independent reviews. No speed benefit is claimed.

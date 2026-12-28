@@ -17,6 +17,72 @@ from apple_environment import tool_environment
 NATIVE_CLASSES = ('test_pr7_native.NativeLauncherTests', 'test_pr7_builders.BuilderIntegrationTests')
 SHARED = frozenset(('cli-replay', 'koekit-tests', 'cli-tests', 'ios-shared-build',
                     'contracts', 'command-safety', 'credentials', 'swift-credentials', 'python-regressions'))
+SUMMARY_PREFIX = 'koe-ci-execution '
+SUMMARY_KINDS = {'probe-tests': frozenset(('swift',)),
+                 'native-app-build': frozenset(('build', 'static')),
+                 'python-native-regressions': frozenset(('python',))}
+SUMMARY_STATES = frozenset(('passed', 'failed', 'blocked'))
+SUMMARY_DOMAINS = frozenset(('KoeProbeTests',))
+
+
+class ExecutionSummaryFailure(ValueError):
+    """Invalid public receipt. Never embed the offending value in an exception."""
+
+
+def execution_summary(result):
+    """Project verified executor data, never planned domains or private evidence.
+
+    An absent domain receipt on a failed/blocked Swift process is left absent.
+    A passed Swift check must carry the actual fresh domain receipt. Build/static
+    counts remain execution units, not Swift test counts. Validate every row
+    before publishing any successful summary.
+    """
+    if not isinstance(result, dict):
+        raise ExecutionSummaryFailure()
+    environment = result.get('environment')
+    head = environment.get('head') if isinstance(environment, dict) else None
+    status = result.get('status')
+    checks = result.get('checks')
+    if (not isinstance(head, str) or not re.fullmatch(r'[a-f0-9]{40}', head)
+            or not isinstance(status, str) or status not in SUMMARY_STATES
+            or not isinstance(checks, list) or not 0 < len(checks) <= len(SUMMARY_KINDS)):
+        raise ExecutionSummaryFailure()
+    rows, names = [], set()
+    for item in checks:
+        if not isinstance(item, dict):
+            raise ExecutionSummaryFailure()
+        name, state, kind = (item.get(key) for key in ('name', 'status', 'kind'))
+        if (not isinstance(name, str) or name not in SUMMARY_KINDS or name in names
+                or not isinstance(state, str) or state not in SUMMARY_STATES
+                or not isinstance(kind, str) or kind not in SUMMARY_KINDS[name]
+                or 'exit_code' not in item):
+            raise ExecutionSummaryFailure()
+        executed, skipped, code = (item.get(key) for key in ('executed', 'skipped', 'exit_code'))
+        if (type(executed) is not int or executed < 0
+                or type(skipped) is not int or skipped < 0):
+            raise ExecutionSummaryFailure()
+        # A blocked prerequisite has no process exit. Do not invent exit zero.
+        if type(code) is not int and not (code is None and state == 'blocked' and executed == skipped == 0):
+            raise ExecutionSummaryFailure()
+        if state == 'passed' and (code != 0 or executed == 0 or skipped != 0):
+            raise ExecutionSummaryFailure()
+        row = dict(name=name, status=state, kind=kind, exit_code=code, executed=executed, skipped=skipped)
+        if 'domains' in item:
+            domains = item['domains']
+            if (kind != 'swift' or not isinstance(domains, dict)
+                    or any(not isinstance(domain, str) or domain not in SUMMARY_DOMAINS
+                           or type(count) is not int or count < 0 for domain, count in domains.items())):
+                raise ExecutionSummaryFailure()
+            if state == 'passed' and (not domains or not all(domains.values()) or sum(domains.values()) != executed):
+                raise ExecutionSummaryFailure()
+            row['domains'] = dict(domains)
+        elif kind == 'swift' and state == 'passed':
+            raise ExecutionSummaryFailure()
+        names.add(name)
+        rows.append(row)
+    if status == 'passed' and (names != set(SUMMARY_KINDS) or any(row['status'] != 'passed' for row in rows)):
+        raise ExecutionSummaryFailure()
+    return dict(schema=1, head=head, status=status, checks=rows)
 
 
 def plan_checks(repo, tools=None, python=sys.executable):
@@ -142,11 +208,17 @@ def main(argv=None):
         local_check.output_relative(repo, args.output)
         result = real_run(plan, strict_26=True)
         local_check.write_output(repo, args.output, json.dumps(result, sort_keys=True))
+        summary = execution_summary(result)
         for row in result.get('timing', []):
             print('koe-ci-timing ' + json.dumps(row, sort_keys=True))
+        print(SUMMARY_PREFIX + json.dumps(summary, sort_keys=True))
         print(json.dumps(dict(check='ci-probe-app', status=result['status'],
                               **safe_context(result.get('environment', {})))))
         return 0 if result['status'] == 'passed' else 1
+    except ExecutionSummaryFailure:
+        print(SUMMARY_PREFIX + '{"schema":1,"status":"blocked","reason":"CI_EXECUTION_SUMMARY_INVALID"}')
+        print('{"check":"ci-probe-app","status":"blocked","reason":"CI_EXECUTION_SUMMARY_INVALID"}')
+        return 1
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         print('{"check":"ci-probe-app","status":"blocked","reason":"CI_PLAN_OR_EXECUTION_FAILED"}')
         return 1
