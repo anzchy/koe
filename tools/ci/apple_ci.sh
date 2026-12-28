@@ -92,7 +92,14 @@ else
   # Synthetic process tests require a fresh actual host, not an ignored
   # developer artifact. Preparation archives only its own marked prior output.
   # A failed resolve/pin/build is a prerequisite failure and full tests NEVER run.
-  if [[ -f "$ci_dir/prepare_pr46_host.py" ]]; then
+  pr46_support=apps/apple/KoeKit/Tests/KoeStoreTests/PR46RegressionSupport.swift
+  pr46_host=apps/apple/KoeCLI/Tests/KoeCLITests/PR46FailureHost.swift
+  # Applicability belongs to the current checkout, not this installed script.
+  # -L also detects dangling links: an incomplete/unsafe feature cannot pretend
+  # to be an older checkout. The bootstrap retains deeper path/pin/owner checks.
+  if [[ -e "$pr46_support" || -L "$pr46_support" || -e "$pr46_host" || -L "$pr46_host" ]]; then
+    [[ -f "$pr46_support" && ! -L "$pr46_support" && -f "$pr46_host" && ! -L "$pr46_host" ]] || fail PR46_HOST_SOURCE_INCOMPLETE_OR_UNSAFE
+    [[ -f "$ci_dir/prepare_pr46_host.py" && ! -L "$ci_dir/prepare_pr46_host.py" ]] || fail PR46_HOST_BOOTSTRAP_REQUIRED
     run_captured pr46-host-build "${clean_env[@]}" python3 "$ci_dir/prepare_pr46_host.py" --repo . --build --logs "$scratch" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" || fail PR46_HOST_PREREQUISITE_FAILED
   fi
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi

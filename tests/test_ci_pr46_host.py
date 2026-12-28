@@ -144,4 +144,67 @@ class PR46AppleEntryTests(unittest.TestCase):
         self.assertIn('|| fail PR46_HOST_PREREQUISITE_FAILED',line)
         self.assertIn('--build',line)
 
+class PR46ShellApplicabilityTests(unittest.TestCase):
+    """Run the actual shell with synthetic tools; never execute native Swift."""
+    def run_case(self, source_kind, bootstrap=True, helper_code=0):
+        import subprocess
+        root_repo=Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            spec=importlib.util.spec_from_file_location('pr46_legacy_fixture',root_repo/'tests/test_ci_workflow.py')
+            legacy=importlib.util.module_from_spec(spec);spec.loader.exec_module(legacy)
+            environment,calls=legacy.AppleScriptOrchestrationTests().fixture(root)
+            ci=root/'ci';ci.mkdir()
+            for name in ('apple_ci.sh','verify_package_locks.py','replay_summary.py','verify_swift_execution.py'):
+                (ci/name).write_bytes((root_repo/'tools/ci'/name).read_bytes())
+            if bootstrap:(ci/'prepare_pr46_host.py').write_text('# synthetic prerequisite adapter; not a native host')
+            if bootstrap=='symlink':
+                (ci/'prepare_pr46_host.py').unlink();(ci/'prepare_pr46_host.py').symlink_to(ci/'apple_ci.sh')
+            for index,name in enumerate(host.INPUTS):
+                path=root/name
+                if source_kind=='absent' or (source_kind=='partial' and index==1) or (source_kind=='partial-host' and index==0):continue
+                path.parent.mkdir(parents=True,exist_ok=True)
+                if source_kind in ('symlink','dangling') and index==0:
+                    target=root/('missing' if source_kind=='dangling' else 'synthetic-target')
+                    if source_kind=='symlink':target.write_text('synthetic input')
+                    path.symlink_to(target)
+                else:path.write_text('synthetic tracked input')
+            # Approved interpreter adapter avoids the unrelated system Python
+            # SDK locator. Only the prerequisite is mocked; other Python gates
+            # run their actual code and original privacy/replay controls.
+            adapter=root/'bin/python3'
+            adapter.write_text('#!'+sys.executable+'\nimport os,sys,json\n'
+                'if len(sys.argv)>1 and sys.argv[1].endswith("prepare_pr46_host.py"):\n'
+                ' with open('+repr(str(calls))+',"a") as stream:stream.write(json.dumps(["pr46-bootstrap"])+"\\n")\n'
+                ' raise SystemExit('+str(helper_code)+')\n'
+                'os.execv('+repr(sys.executable)+',['+repr(sys.executable)+',*sys.argv[1:]])\n')
+            adapter.chmod(0o700)
+            process=subprocess.run(['bash',str(ci/'apple_ci.sh'),'macos'],cwd=root,env=environment,capture_output=True,text=True)
+            rows=[json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            self.assertNotIn('ab'*16,process.stdout+process.stderr)
+            return process,rows
+    def test_both_sources_absent_preserves_legacy_flow_even_with_installed_script(self):
+        process,calls=self.run_case('absent',helper_code=1)
+        self.assertEqual(process.returncode,0,process.stdout)
+        self.assertNotIn(['pr46-bootstrap'],calls)
+        self.assertTrue(any(c[0]=='test' for c in calls))
+        self.assertIn('cli-replay-without-python-path',process.stdout)
+    def test_complete_feature_requires_helper_before_full_tests(self):
+        process,calls=self.run_case('complete')
+        self.assertEqual(process.returncode,0,process.stdout)
+        self.assertLess(calls.index(['pr46-bootstrap']),next(i for i,c in enumerate(calls) if c[0]=='test'))
+    def test_failed_helper_blocks_every_full_test(self):
+        process,calls=self.run_case('complete',helper_code=1)
+        self.assertEqual(process.returncode,78)
+        self.assertIn(['pr46-bootstrap'],calls)
+        self.assertFalse(any(c[0]=='test' for c in calls))
+        self.assertIn('PR46_HOST_PREREQUISITE_FAILED',process.stdout)
+    def test_partial_symlink_dangling_and_missing_bootstrap_fail_closed(self):
+        for kind,script in [('partial',True),('partial-host',True),('symlink',True),('dangling',True),('complete',False),('complete','symlink')]:
+            with self.subTest(kind=kind,script=script):
+                process,calls=self.run_case(kind,bootstrap=script)
+                self.assertEqual(process.returncode,78,process.stdout)
+                self.assertFalse(any(c[0]=='test' for c in calls))
+                self.assertNotIn(['pr46-bootstrap'],calls)
+
 if __name__=='__main__':unittest.main()
