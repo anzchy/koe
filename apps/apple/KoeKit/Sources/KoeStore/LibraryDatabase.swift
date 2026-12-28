@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import CryptoKit
 
 // Only actor-private value-producing reads/writes escape this wrapper. GRDB's
 // serialized queue and its rows/connections never enter the public contract.
@@ -22,10 +23,24 @@ final class LibraryDatabase: @unchecked Sendable {
         } catch { try? queue.close(); throw error }
     }
     func close() { try? queue.close() }
+    func validatedRead<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
+        try queue.read { db in
+            try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+            return try body(db)
+        }
+    }
+    func validatedWrite<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
+        try queue.write { db in
+            try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+            let value = try body(db)
+            try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+            return value
+        }
+    }
     func validate() throws {
         try queue.read { db in try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID) }
     }
-    private static func key<D: StoreIDDomain>(_ id: StoreID<D>) -> String { id.rawValue.uuidString.lowercased() }
+    static func key<D: StoreIDDomain>(_ id: StoreID<D>) -> String { id.rawValue.uuidString.lowercased() }
     private static func uuid(_ value: String) throws -> UUID {
         guard let id = UUID(uuidString: value) else { throw StoreIssue.storageUnavailable }; return id
     }
@@ -51,7 +66,7 @@ final class LibraryDatabase: @unchecked Sendable {
         try db.execute(sql: "INSERT INTO library_header VALUES(1, ?, 1)", arguments: [key(libraryID)])
         try db.execute(sql: "INSERT INTO migration_registrations VALUES('c1.initial.v1', 'C1', 1)")
     }
-    private static func checkHeader(_ db: Database, libraryID: LibraryID) throws {
+    private static func checkHeader(_ db: Database, libraryID: LibraryID, catalog: [LibraryBusinessMigration]? = nil) throws {
         guard try Int.fetchOne(db, sql: "PRAGMA user_version") == 1 else { throw StoreIssue.unsupportedVersion }
         let tables = try Int.fetchOne(db, sql: """
             SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
@@ -65,6 +80,7 @@ final class LibraryDatabase: @unchecked Sendable {
         guard let initial = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier='c1.initial.v1'") else { throw StoreIssue.storageUnavailable }
         let owner: String = initial["owner"], sequence: Int64 = initial["sequence"]
         guard owner == "C1", sequence == 1 else { throw StoreIssue.storageUnavailable }
+        try checkBusinessHeader(db, catalog: catalog ?? businessMigrations)
     }
     private func load(_ db: Database, predicate: String, arguments: StatementArguments) throws -> RegisteredRecording? {
         guard let row = try Row.fetchOne(db, sql: """
@@ -103,54 +119,71 @@ final class LibraryDatabase: @unchecked Sendable {
     }
     func register(_ request: CompleteCopyRegistration, inspected: LibraryInspectedFile,
                   observation: (@Sendable (LibraryRegistrationObservation) -> Void)? = nil) throws -> RegisteredRecording {
-        try queue.write { db in
-            try root.validate(); try inspected.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
-            let op = Self.key(request.operationID), attempt = Self.key(request.attemptID), recording = Self.key(request.recordingID)
-            let source = Self.key(request.source.id), copy = Self.key(request.copy.id)
-            if let data = try Data.fetchOne(db, sql: "SELECT request_json FROM registration_operations WHERE operation_id=?", arguments: [op]) {
-                guard let prior = try? JSONDecoder().decode(CompleteCopyRegistration.self, from: data) else { throw StoreIssue.storageUnavailable }
-                guard prior == request else { throw StoreIssue.operationConflict }
-                guard let result = try load(db, predicate: "o.operation_id=?", arguments: [op]) else { throw StoreIssue.storageUnavailable }
-                return result
-            }
-            guard try String.fetchOne(db, sql: "SELECT operation_id FROM registration_operations WHERE attempt_id=?", arguments: [attempt]) == nil else { throw StoreIssue.operationConflict }
-            if let row = try Row.fetchOne(db, sql: "SELECT title FROM logical_recordings WHERE recording_id=?", arguments: [recording]) {
-                let title: String? = row["title"]
-                guard request.title == nil || title == request.title else { throw StoreIssue.operationConflict } // never overwrite an existing title
-                guard let prior = try load(db, predicate: "o.recording_id=?", arguments: [recording]) else { throw StoreIssue.storageUnavailable }
-                let old = prior.registration
-                guard old.source.verifiedSerial == request.source.verifiedSerial, old.source.originalName == request.source.originalName,
-                      old.source.recordedTime == request.source.recordedTime, old.source.byteCount == request.source.byteCount,
-                      old.copy.sha256 == request.copy.sha256 else { throw StoreIssue.operationConflict }
-            } else {
-                try db.execute(sql: "INSERT INTO logical_recordings(recording_id, title) VALUES(?, ?)", arguments: [recording, request.title])
-            }
-            if let row = try Row.fetchOne(db, sql: "SELECT * FROM recording_sources WHERE source_id=?", arguments: [source]) {
-                let oldRecording: String = row["recording_id"], serial: String = row["verified_serial"], name: String = row["original_name"], time: String = row["recorded_time"], bytes: Int64 = row["byte_count"]
-                guard oldRecording == recording, serial == request.source.verifiedSerial, name == request.source.originalName,
-                      time == request.source.recordedTime, bytes == Int64(request.source.byteCount) else { throw StoreIssue.operationConflict }
-            } else {
-                try db.execute(sql: "INSERT INTO recording_sources VALUES(?, ?, ?, ?, ?, ?)",
-                    arguments: [source, recording, request.source.verifiedSerial, request.source.originalName, request.source.recordedTime, Int64(request.source.byteCount)])
-            }
-            if let row = try Row.fetchOne(db, sql: "SELECT * FROM local_copies WHERE copy_id=?", arguments: [copy]) {
-                let oldRecording: String = row["recording_id"], oldSource: String = row["source_id"], path: String = row["relative_path"], bytes: Int64 = row["byte_count"], sha: String = row["sha256"]
-                guard oldRecording == recording, oldSource == source, path == request.copy.relativePath.value,
-                      bytes == Int64(request.copy.byteCount), sha == request.copy.sha256 else { throw StoreIssue.operationConflict }
-            } else {
-                guard try String.fetchOne(db, sql: "SELECT copy_id FROM local_copies WHERE relative_path=?", arguments: [request.copy.relativePath.value]) == nil else { throw StoreIssue.operationConflict }
-                try db.execute(sql: "INSERT INTO local_copies VALUES(?, ?, ?, ?, ?, ?, ?)",
-                    arguments: [copy, recording, source, request.copy.relativePath.value, Int64(request.copy.byteCount), request.copy.sha256, request.copy.evidence.rawValue])
-            }
-            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            try db.execute(sql: "INSERT INTO registration_operations VALUES(?, ?, ?, ?, ?, ?)",
-                arguments: [op, attempt, recording, source, copy, try encoder.encode(request)])
-            observation?(.transactionBeforeFinalValidation)
-            try inspected.validate()
-            observation?(.transactionAfterFinalValidation)
+        try validatedWrite { db in
+            try registerWithinTransaction(request, inspected: inspected, db: db, observation: observation)
+        }
+    }
+    func registerWithinTransaction(_ request: CompleteCopyRegistration, inspected: LibraryInspectedFile, db: Database,
+                  observation: (@Sendable (LibraryRegistrationObservation) -> Void)? = nil) throws -> RegisteredRecording {
+        try root.validate(); try inspected.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+        let op = Self.key(request.operationID), attempt = Self.key(request.attemptID), recording = Self.key(request.recordingID)
+        let source = Self.key(request.source.id), copy = Self.key(request.copy.id)
+        if let data = try Data.fetchOne(db, sql: "SELECT request_json FROM registration_operations WHERE operation_id=?", arguments: [op]) {
+            guard let prior = try? JSONDecoder().decode(CompleteCopyRegistration.self, from: data) else { throw StoreIssue.storageUnavailable }
+            guard prior == request else { throw StoreIssue.operationConflict }
             guard let result = try load(db, predicate: "o.operation_id=?", arguments: [op]) else { throw StoreIssue.storageUnavailable }
             return result
         }
+        guard try String.fetchOne(db, sql: "SELECT operation_id FROM registration_operations WHERE attempt_id=?", arguments: [attempt]) == nil else { throw StoreIssue.operationConflict }
+        if let row = try Row.fetchOne(db, sql: "SELECT title FROM logical_recordings WHERE recording_id=?", arguments: [recording]) {
+            let title: String? = row["title"]
+            guard request.title == nil || title == request.title else { throw StoreIssue.operationConflict } // never overwrite an existing title
+            guard let prior = try load(db, predicate: "o.recording_id=?", arguments: [recording]) else { throw StoreIssue.storageUnavailable }
+            let old = prior.registration
+            guard old.source.verifiedSerial == request.source.verifiedSerial, old.source.originalName == request.source.originalName,
+                  old.source.recordedTime == request.source.recordedTime, old.source.byteCount == request.source.byteCount,
+                  old.copy.sha256 == request.copy.sha256 else { throw StoreIssue.operationConflict }
+        } else {
+            try db.execute(sql: "INSERT INTO logical_recordings(recording_id, title) VALUES(?, ?)", arguments: [recording, request.title])
+        }
+        if let row = try Row.fetchOne(db, sql: "SELECT * FROM recording_sources WHERE source_id=?", arguments: [source]) {
+            let oldRecording: String = row["recording_id"], serial: String = row["verified_serial"], name: String = row["original_name"], time: String = row["recorded_time"], bytes: Int64 = row["byte_count"]
+            guard oldRecording == recording, serial == request.source.verifiedSerial, name == request.source.originalName,
+                  time == request.source.recordedTime, bytes == Int64(request.source.byteCount) else { throw StoreIssue.operationConflict }
+        } else {
+            try db.execute(sql: "INSERT INTO recording_sources VALUES(?, ?, ?, ?, ?, ?)",
+                arguments: [source, recording, request.source.verifiedSerial, request.source.originalName, request.source.recordedTime, Int64(request.source.byteCount)])
+        }
+        if let row = try Row.fetchOne(db, sql: "SELECT * FROM local_copies WHERE copy_id=?", arguments: [copy]) {
+            let oldRecording: String = row["recording_id"], oldSource: String = row["source_id"], path: String = row["relative_path"], bytes: Int64 = row["byte_count"], sha: String = row["sha256"]
+            guard oldRecording == recording, oldSource == source, path == request.copy.relativePath.value,
+                  bytes == Int64(request.copy.byteCount), sha == request.copy.sha256 else { throw StoreIssue.operationConflict }
+        } else {
+            guard try String.fetchOne(db, sql: "SELECT copy_id FROM local_copies WHERE relative_path=?", arguments: [request.copy.relativePath.value]) == nil else { throw StoreIssue.operationConflict }
+            try db.execute(sql: "INSERT INTO local_copies VALUES(?, ?, ?, ?, ?, ?, ?)",
+                arguments: [copy, recording, source, request.copy.relativePath.value, Int64(request.copy.byteCount), request.copy.sha256, request.copy.evidence.rawValue])
+        }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        try db.execute(sql: "INSERT INTO registration_operations VALUES(?, ?, ?, ?, ?, ?)",
+            arguments: [op, attempt, recording, source, copy, try encoder.encode(request)])
+        observation?(.transactionBeforeFinalValidation)
+        try inspected.validate()
+        observation?(.transactionAfterFinalValidation)
+        guard let result = try load(db, predicate: "o.operation_id=?", arguments: [op]) else { throw StoreIssue.storageUnavailable }
+        return result
+    }
+    func registeredWithinTransaction(_ operation: OperationID, db: Database) throws -> RegisteredRecording? {
+        try load(db, predicate: "o.operation_id=?", arguments: [Self.key(operation)])
+    }
+    var rootReferenceID: LibraryID { root.reference.libraryID }
+    func inspectDownloadPart(_ receipt: DownloadPublicationReceipt, unpublished: Bool) throws -> LibraryInspectedFile {
+        try root.inspectDownloadReceipt(receipt, published: false, requireUnpublished: unpublished)
+    }
+    func inspectDownloadPublished(_ receipt: DownloadPublicationReceipt) throws -> LibraryInspectedFile {
+        try root.inspectDownloadReceipt(receipt, published: true, requireUnpublished: false)
+    }
+    func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
+        try root.inspectExistingDownloadCopy(copy)
     }
     func candidates(_ source: RecordingSource) throws -> [LibraryCandidate] {
         try queue.read { db in
@@ -185,6 +218,95 @@ final class LibraryDatabase: @unchecked Sendable {
                 let last = try Int64.fetchOne(db, sql: "SELECT max(sequence) FROM migration_registrations") ?? 0
                 guard last >= 0, last < Int64(UInt32.max), Int64(registration.sequence) == last + 1 else { throw StoreIssue.operationConflict }
                 try db.execute(sql: "INSERT INTO migration_registrations VALUES(?, ?, ?)", arguments: [registration.identifier, registration.owner, Int64(registration.sequence)])
+            }
+        }
+    }
+}
+
+// The C1 file-format/user_version remains 1. Business sequences are separately
+// applied, not confused with C1's declarative migration_registrations table.
+// Root integrates C5 by extending ONE catalog here, never by copying its DDL.
+struct LibraryBusinessMigration: Sendable {
+    let registration: LibraryMigrationRegistration
+    let checksum: String
+    let apply: @Sendable (Database) throws -> Void
+    let validate: @Sendable (Database) throws -> Void
+}
+extension LibraryDatabase {
+    static var businessMigrations: [LibraryBusinessMigration] { [.downloadRegistration] }
+    func ensureBusinessMigrations() throws { try applyBusinessMigrations(Self.businessMigrations) }
+    func applyBusinessMigrations(_ catalog: [LibraryBusinessMigration]) throws {
+        try queue.write { db in
+            try root.validate()
+            try Self.checkHeader(db, libraryID: root.reference.libraryID, catalog: catalog)
+            try Self.validateCatalog(catalog)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS business_migrations (
+                    identifier TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL,
+                    sequence INTEGER NOT NULL UNIQUE, checksum TEXT NOT NULL);
+                """)
+            if try Int.fetchOne(db, sql: "SELECT count(*) FROM business_migrations") == 0 {
+                try db.execute(sql: "INSERT INTO business_migrations VALUES('c1.initial.v1','C1',1,?)", arguments: [Self.initialBusinessChecksum])
+            }
+            for migration in catalog {
+                let value = migration.registration
+                if let row = try Row.fetchOne(db, sql: "SELECT * FROM business_migrations WHERE sequence=? OR identifier=?",
+                                              arguments: [Int64(value.sequence), value.identifier]) {
+                    try Self.matchMigration(row, registration: value, checksum: migration.checksum)
+                    try migration.validate(db)
+                    continue
+                }
+                let last = try Int64.fetchOne(db, sql: "SELECT max(sequence) FROM business_migrations") ?? 0
+                guard Int64(value.sequence) == last + 1 else { throw StoreIssue.operationConflict }
+                if let declared = try Row.fetchOne(db, sql: "SELECT identifier, owner, sequence FROM migration_registrations WHERE sequence=? OR identifier=?",
+                                                    arguments: [Int64(value.sequence), value.identifier]) {
+                    let identifier: String = declared["identifier"], owner: String = declared["owner"], sequence: Int64 = declared["sequence"]
+                    guard identifier == value.identifier, owner == value.owner, sequence == Int64(value.sequence) else { throw StoreIssue.operationConflict }
+                } else {
+                    try db.execute(sql: "INSERT INTO migration_registrations VALUES(?,?,?)", arguments: [value.identifier, value.owner, Int64(value.sequence)])
+                }
+                try migration.apply(db)
+                try migration.validate(db)
+                try db.execute(sql: "INSERT INTO business_migrations VALUES(?,?,?,?)",
+                               arguments: [value.identifier, value.owner, Int64(value.sequence), migration.checksum])
+            }
+            try root.validate()
+            try Self.checkHeader(db, libraryID: root.reference.libraryID, catalog: catalog)
+        }
+    }
+    private static var initialBusinessChecksum: String {
+        SHA256.hash(data: Data("c1.initial.v1".utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+    private static func validateCatalog(_ catalog: [LibraryBusinessMigration]) throws {
+        var names = Set<String>()
+        for (index, entry) in catalog.enumerated() {
+            let value = entry.registration
+            guard value.sequence == UInt32(index + 2), !value.identifier.isEmpty, !value.owner.isEmpty,
+                  names.insert(value.identifier).inserted, entry.checksum.utf8.count == 64,
+                  entry.checksum.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw StoreIssue.operationConflict }
+        }
+    }
+    private static func matchMigration(_ row: Row, registration: LibraryMigrationRegistration, checksum: String) throws {
+        let identifier: String = row["identifier"], owner: String = row["owner"], sequence: Int64 = row["sequence"], stored: String = row["checksum"]
+        guard identifier == registration.identifier, owner == registration.owner, sequence == Int64(registration.sequence), stored == checksum else {
+            throw StoreIssue.operationConflict
+        }
+    }
+    private static func checkBusinessHeader(_ db: Database, catalog: [LibraryBusinessMigration]) throws {
+        guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='business_migrations'") == 1 else { return }
+        try validateCatalog(catalog)
+        let rows = try Row.fetchAll(db, sql: "SELECT * FROM business_migrations ORDER BY sequence")
+        guard !rows.isEmpty else { throw StoreIssue.storageUnavailable }
+        if rows.count > catalog.count + 1 { throw StoreIssue.unsupportedVersion }
+        for (index, row) in rows.enumerated() {
+            let sequence: Int64 = row["sequence"]
+            guard sequence == Int64(index + 1) else { throw StoreIssue.storageUnavailable }
+            if index == 0 {
+                try matchMigration(row, registration: .init(identifier: "c1.initial.v1", owner: "C1", sequence: 1), checksum: initialBusinessChecksum)
+            } else {
+                let entry = catalog[index - 1]
+                try matchMigration(row, registration: entry.registration, checksum: entry.checksum)
+                try entry.validate(db)
             }
         }
     }

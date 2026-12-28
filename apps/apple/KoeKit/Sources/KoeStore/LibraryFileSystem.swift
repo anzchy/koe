@@ -162,6 +162,60 @@ final class LibraryRootLease: @unchecked Sendable {
         try inspected.verifyContent(copy)
         return inspected
     }
+    // C2 alone may inspect the two names of a receipt-proven publication.
+    // Ordinary C1 inspection stays single-link and never follows aliases.
+    func inspectDownloadReceipt(_ receipt: DownloadPublicationReceipt, published: Bool,
+                                requireUnpublished: Bool) throws -> LibraryInspectedFile {
+        try validate()
+        guard receipt.intent.libraryID == reference.libraryID else { throw StoreIssue.rootIdentityMismatch }
+        let part = receipt.part.value.split(separator: "/").map(String.init)
+        let destination = receipt.proposedCopy.relativePath.value.split(separator: "/").map(String.init)
+        guard part.count == 2, destination.count == 2, part[0] == "audio", destination[0] == "audio",
+              part[1].hasPrefix(".partial-"), !destination[1].hasPrefix("."), destination[1].hasSuffix(".ogg"),
+              part[1] != destination[1] else { throw StoreIssue.unsafeRelativePath }
+        let name = published ? destination[1] : part[1], other = published ? part[1] : destination[1]
+        let fd = try Self.openFile(audioFD, name, flags: O_RDONLY)
+        var value = stat()
+        guard fstat(fd, &value) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+        var names = [name], alias = stat()
+        let found = fstatat(audioFD, other, &alias, AT_SYMLINK_NOFOLLOW)
+        if found == 0 {
+            guard !requireUnpublished else { Darwin.close(fd); throw StoreIssue.operationConflict }
+            guard alias.st_mode & S_IFMT == S_IFREG, alias.st_uid == geteuid(),
+                  alias.st_dev == value.st_dev, alias.st_ino == value.st_ino else {
+                Darwin.close(fd); throw StoreIssue.linkedObject
+            }
+            names.append(other)
+        } else if errno != ENOENT { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+        guard UInt64(truncatingIfNeeded: value.st_dev) == receipt.partObject.device,
+              UInt64(value.st_ino) == receipt.partObject.inode,
+              UInt64(value.st_nlink) == UInt64(names.count) else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
+        let result = LibraryInspectedFile(root: self, fd: fd, name: name, before: value, boundNames: names)
+        try result.verifyContent(receipt.proposedCopy)
+        return result
+    }
+    func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
+        try validate()
+        let parts = copy.relativePath.value.split(separator: "/").map(String.init)
+        guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
+        var before = stat()
+        if fstatat(audioFD, parts[1], &before, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return .missing }
+            throw StoreIssue.storageUnavailable
+        }
+        guard before.st_mode & S_IFMT == S_IFREG, before.st_uid == geteuid(), before.st_nlink == 1 else { throw StoreIssue.linkedObject }
+        do { return .verified(try inspect(copy)) }
+        catch StoreIssue.invalidCompleteFile {
+            var after = stat()
+            guard fstatat(audioFD, parts[1], &after, AT_SYMLINK_NOFOLLOW) == 0,
+                  before.st_dev == after.st_dev, before.st_ino == after.st_ino, before.st_size == after.st_size,
+                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else {
+                throw StoreIssue.storageUnavailable // drifting attributes are not proof of corruption
+            }
+            return .damaged
+        }
+    }
     private static func normalizedPath(_ url: URL) throws -> String {
         guard url.isFileURL, url.query == nil, url.fragment == nil,
               url.host == nil || url.host == "" || url.host == "localhost" else { throw StoreIssue.invalidRequest }
@@ -220,12 +274,14 @@ final class LibraryInspectedFile: @unchecked Sendable {
     private let fd: Int32
     private let name: String
     private let before: stat
-    init(root: LibraryRootLease, fd: Int32, name: String, before: stat) {
+    private let boundNames: [String]
+    init(root: LibraryRootLease, fd: Int32, name: String, before: stat, boundNames: [String]? = nil) {
         self.root = root; self.fd = fd; self.name = name; self.before = before
+        self.boundNames = boundNames ?? [name]
     }
     func verifyContent(_ copy: LibraryCopy) throws {
         let info = before
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink > 0,
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), UInt64(info.st_nlink) == UInt64(boundNames.count),
               info.st_size > 0, info.st_size <= 128 * 1024 * 1024, UInt64(info.st_size) == copy.byteCount else { throw StoreIssue.invalidCompleteFile }
         var bytes = Data(), hash = SHA256(), chunk = [UInt8](repeating: 0, count: 65_536)
         while true {
@@ -252,5 +308,17 @@ final class LibraryInspectedFile: @unchecked Sendable {
               before.st_size == after.st_size,
               before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
               before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw StoreIssue.invalidCompleteFile }
+        guard UInt64(after.st_nlink) == UInt64(boundNames.count), after.st_uid == geteuid() else { throw StoreIssue.invalidCompleteFile }
+        for alias in boundNames {
+            var object = stat()
+            guard fstatat(root.audioFD, alias, &object, AT_SYMLINK_NOFOLLOW) == 0,
+                  object.st_mode & S_IFMT == S_IFREG, object.st_uid == geteuid(),
+                  object.st_dev == after.st_dev, object.st_ino == after.st_ino else { throw StoreIssue.invalidCompleteFile }
+        }
     }
+}
+
+// Only fresh strict inspection, never stale metadata flags, yields verified.
+enum LibraryCopyInspection: Sendable {
+    case missing, damaged, verified(LibraryInspectedFile)
 }
