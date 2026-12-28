@@ -30,6 +30,7 @@ private struct LibraryObjectID: Codable, Equatable, Sendable {
 private struct LibraryIdentityFile: Codable, Equatable, Sendable {
     let version: Int
     let libraryID: LibraryID
+    let volumeUUID: String? // absent only in the legacy-v1 format
     let root: LibraryObjectID
     let state: LibraryObjectID
     let audio: LibraryObjectID
@@ -50,20 +51,28 @@ final class LibraryRootLease: @unchecked Sendable {
     private let identity: LibraryIdentityFile
     private let lockID: LibraryObjectID
     private let databaseID: LibraryObjectID
+    private let identityTesting: LibraryIdentityTestHooks?
     private let releaseLock = NSLock()
     private var released = false
 
-    private init(reference: ManagedLibraryRoot, path: String, root: Int32, state: Int32, audio: Int32, lock: Int32) throws {
+    private init(reference: ManagedLibraryRoot, path: String, root: Int32, state: Int32, audio: Int32, lock: Int32,
+                 identityTesting: LibraryIdentityTestHooks?) throws {
         self.reference = reference; self.path = path; self.databasePath = path + "/state/library.sqlite"
+        self.identityTesting = identityTesting
         rootFD = root; stateFD = state; audioFD = audio; lockFD = lock
         let lockID = try LibraryObjectID(Self.regular(lock, singleLink: true))
         let db = try Self.openFile(state, "library.sqlite", flags: O_RDONLY)
         defer { Darwin.close(db) }
         let databaseID = try LibraryObjectID(Self.regular(db, singleLink: true))
         self.lockID = lockID; self.databaseID = databaseID
-        identity = try LibraryIdentityFile(version: 1, libraryID: reference.libraryID,
-            root: LibraryObjectID(Self.directory(root)), state: LibraryObjectID(Self.directory(state)), audio: LibraryObjectID(Self.directory(audio)),
-            lock: lockID, database: databaseID)
+        let rootID = try LibraryObjectID(Self.directory(root))
+        let stateID = try LibraryObjectID(Self.directory(state)), audioID = try LibraryObjectID(Self.directory(audio))
+        guard [stateID, audioID, lockID, databaseID].allSatisfy({ $0.device == rootID.device }) else { throw StoreIssue.rootIdentityMismatch }
+        let volumeUUID = try LibraryVolumeIdentity.read(root, provider: identityTesting?.volumeUUID)
+        // These object IDs keep CURRENT mount identity for this lease. Durable
+        // v2 matching below compares its volume UUID/inodes explicitly instead.
+        identity = LibraryIdentityFile(version: 2, libraryID: reference.libraryID, volumeUUID: volumeUUID,
+            root: rootID, state: stateID, audio: audioID, lock: lockID, database: databaseID)
     }
     deinit { release() }
     func release() {
@@ -72,7 +81,7 @@ final class LibraryRootLease: @unchecked Sendable {
         _ = libraryFileLock(lockFD, LOCK_UN)
         for fd in [lockFD, audioFD, stateFD, rootFD] { Darwin.close(fd) }
     }
-    static func acquire(_ intent: LibraryOpenIntent) throws -> (LibraryRootLease, Bool) {
+    static func acquire(_ intent: LibraryOpenIntent, identityTesting: LibraryIdentityTestHooks? = nil) throws -> (LibraryRootLease, Bool) {
         let reference: ManagedLibraryRoot, create: Bool
         switch intent { case .createNew(let root): reference = root; create = true
         case .openExisting(let root): reference = root; create = false }
@@ -84,6 +93,8 @@ final class LibraryRootLease: @unchecked Sendable {
         let rootFD: Int32
         if create {
             let parent = try walk(Array(parts.dropLast())); defer { Darwin.close(parent) }
+            // Reject missing stable-volume capability before creating anything.
+            _ = try LibraryVolumeIdentity.read(parent, provider: identityTesting?.volumeUUID)
             guard mkdirat(parent, name, 0o700) == 0 else {
                 if errno == EEXIST { throw StoreIssue.operationConflict }; throw StoreIssue.storageUnavailable
             }
@@ -104,7 +115,8 @@ final class LibraryRootLease: @unchecked Sendable {
             let db = try openFile(state, "library.sqlite", flags: O_RDWR | O_CREAT | O_EXCL)
             Darwin.close(db)
         }
-        let lease = try LibraryRootLease(reference: reference, path: path, root: rootFD, state: state, audio: audio, lock: lock)
+        let lease = try LibraryRootLease(reference: reference, path: path, root: rootFD, state: state, audio: audio, lock: lock,
+                                         identityTesting: identityTesting)
         owned = [] // lease now owns every FD, including failure cleanup below
         try lease.validate(requireIdentity: !create)
         return (lease, create)
@@ -114,20 +126,118 @@ final class LibraryRootLease: @unchecked Sendable {
         let fd = try Self.openFile(stateFD, "library-id.json", flags: O_WRONLY | O_CREAT | O_EXCL)
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
+            let info = try Self.regular(fd, singleLink: true)
+            guard UInt64(truncatingIfNeeded: info.st_dev) == identity.root.device else { throw StoreIssue.rootIdentityMismatch }
             try file.write(contentsOf: JSONEncoder().encode(identity)); try file.synchronize(); try file.close()
             for dir in [stateFD, audioFD, rootFD] { guard fsync(dir) == 0 else { throw StoreIssue.storageUnavailable } }
         } catch { throw StoreIssue.storageUnavailable }
         try validate()
     }
+    // Only KoeLibrary.open calls this, after the real SQLite header/schema
+    // constructor has succeeded. Acquire/validate never rewrite legacy metadata.
+    func upgradeLegacyIdentityAfterValidatedDatabase() throws {
+        try validate()
+        let previous = try readIdentity()
+        if previous.record.version == 2 { return }
+        guard previous.record.version == 1, matchesPersistentIdentity(previous.record) else { throw StoreIssue.rootIdentityMismatch }
+        let name = ".identity-v2-" + UUID().uuidString.lowercased()
+        let fd = try Self.openFile(stateFD, name, flags: O_WRONLY | O_CREAT | O_EXCL)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var temporaryID: LibraryObjectID?, renamed = false
+        defer {
+            if !renamed, let temporaryID { removeOwnedIdentityTemporary(name, expected: temporaryID) }
+            try? file.close()
+        }
+        let info = try Self.regular(fd, singleLink: true)
+        temporaryID = LibraryObjectID(info)
+        guard UInt64(truncatingIfNeeded: info.st_dev) == identity.root.device,
+              info.st_mode & 0o777 == 0o600 else { throw StoreIssue.storageUnavailable }
+        do {
+            try file.write(contentsOf: JSONEncoder().encode(identity)); try file.synchronize()
+            try identityTesting?.upgrade?(.temporarySynced)
+            try validate()
+            let current = try readIdentity()
+            guard current.object == previous.object, current.data == previous.data else { throw StoreIssue.rootIdentityMismatch }
+            let temporary = try Self.regular(fd, singleLink: true)
+            var named = stat()
+            guard fstatat(stateFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  LibraryObjectID(temporary) == temporaryID,
+                  LibraryObjectID(named) == temporaryID,
+                  named.st_mode & S_IFMT == S_IFREG, named.st_nlink == 1, named.st_uid == geteuid() else {
+                throw StoreIssue.storageUnavailable
+            }
+            try identityTesting?.upgrade?(.beforeReplacement)
+            guard renameat(stateFD, name, stateFD, "library-id.json") == 0 else { throw StoreIssue.storageUnavailable }
+            renamed = true
+            // Commit point: on a later failure the valid v2 may already be at
+            // the identity name. Do not roll it back or claim v1 survived.
+            try identityTesting?.upgrade?(.afterReplacement)
+            guard fsync(stateFD) == 0 else { throw StoreIssue.storageUnavailable }
+            try validate()
+        } catch let issue as StoreIssue { throw issue }
+        catch { throw StoreIssue.storageUnavailable }
+    }
+    private struct ReadIdentity {
+        let record: LibraryIdentityFile
+        let data: Data
+        let object: LibraryObjectID
+    }
+    private func readIdentity() throws -> ReadIdentity {
+        let fd = try Self.openFile(stateFD, "library-id.json", flags: O_RDONLY)
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        let before = try Self.regular(fd, singleLink: true)
+        guard before.st_size > 0, before.st_size <= 4096,
+              UInt64(truncatingIfNeeded: before.st_dev) == identity.root.device else { throw StoreIssue.rootIdentityMismatch }
+        let data: Data
+        do { data = try file.readToEnd() ?? Data() } catch { throw StoreIssue.storageUnavailable }
+        let after = try Self.regular(fd, singleLink: true)
+        var named = stat()
+        guard data.count == Int(before.st_size), LibraryObjectID(before) == LibraryObjectID(after), before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              fstatat(stateFD, "library-id.json", &named, AT_SYMLINK_NOFOLLOW) == 0,
+              named.st_mode & S_IFMT == S_IFREG, named.st_nlink == 1, named.st_uid == geteuid(),
+              LibraryObjectID(named) == LibraryObjectID(after),
+              let record = try? JSONDecoder().decode(LibraryIdentityFile.self, from: data) else { throw StoreIssue.rootIdentityMismatch }
+        return ReadIdentity(record: record, data: data, object: LibraryObjectID(after))
+    }
+    private func matchesPersistentIdentity(_ record: LibraryIdentityFile) -> Bool {
+        guard record.libraryID == identity.libraryID else { return false }
+        let pairs = [(record.root, identity.root), (record.state, identity.state), (record.audio, identity.audio),
+                     (record.lock, identity.lock), (record.database, identity.database)]
+        switch record.version {
+        case 1:
+            // The legacy format has no durable volume proof. It is admissible
+            // only while EVERY old current-device/inode proof still matches.
+            return record.volumeUUID == nil && pairs.allSatisfy { $0.0 == $0.1 }
+        case 2:
+            guard let value = record.volumeUUID, let uuid = UUID(uuidString: value),
+                  uuid.uuidString.lowercased() == identity.volumeUUID else { return false }
+            return pairs.allSatisfy { $0.0.inode == $0.1.inode }
+        default: return false
+        }
+    }
+    private func removeOwnedIdentityTemporary(_ name: String, expected: LibraryObjectID) {
+        // Only the exact metadata temporary allocated above, never audio or
+        // unknown remnants, can be removed on a pre-commit failure.
+        var value = stat()
+        if fstatat(stateFD, name, &value, AT_SYMLINK_NOFOLLOW) == 0,
+           value.st_mode & S_IFMT == S_IFREG, value.st_nlink == 1, value.st_uid == geteuid(),
+           LibraryObjectID(value) == expected { _ = unlinkat(stateFD, name, 0) }
+    }
     func validate(requireIdentity: Bool = true) throws {
         releaseLock.lock(); let closed = released; releaseLock.unlock()
         guard !closed else { throw StoreIssue.closed }
         let reopened = try Self.walk(path.split(separator: "/").map(String.init)); defer { Darwin.close(reopened) }
-        guard try LibraryObjectID(Self.directory(reopened)) == identity.root else { throw StoreIssue.rootIdentityMismatch }
-        for (name, expected) in [("state", identity.state), ("audio", identity.audio)] {
+        guard try LibraryObjectID(Self.directory(rootFD)) == identity.root,
+              try LibraryObjectID(Self.directory(reopened)) == identity.root else { throw StoreIssue.rootIdentityMismatch }
+        for (name, expected, held) in [("state", identity.state, stateFD), ("audio", identity.audio, audioFD)] {
             let fd = try Self.openDirectory(rootFD, name); defer { Darwin.close(fd) }
-            guard try LibraryObjectID(Self.directory(fd)) == expected else { throw StoreIssue.rootIdentityMismatch }
+            guard try LibraryObjectID(Self.directory(held)) == expected,
+                  try LibraryObjectID(Self.directory(fd)) == expected else { throw StoreIssue.rootIdentityMismatch }
         }
+        guard try LibraryObjectID(Self.regular(lockFD, singleLink: true)) == lockID else { throw StoreIssue.rootIdentityMismatch }
         for (name, expected) in [("writer.lock", lockID), ("library.sqlite", databaseID)] {
             let fd = try Self.openFile(stateFD, name, flags: O_RDONLY); defer { Darwin.close(fd) }
             guard try LibraryObjectID(Self.regular(fd, singleLink: true)) == expected else { throw StoreIssue.rootIdentityMismatch }
@@ -136,17 +246,12 @@ final class LibraryRootLease: @unchecked Sendable {
         for name in ["library.sqlite-wal", "library.sqlite-shm", "library.sqlite-journal"] {
             var value = stat()
             if fstatat(stateFD, name, &value, AT_SYMLINK_NOFOLLOW) == 0 {
-                guard value.st_mode & S_IFMT == S_IFREG, value.st_nlink == 1, value.st_uid == geteuid() else { throw StoreIssue.linkedObject }
+                guard value.st_mode & S_IFMT == S_IFREG, value.st_nlink == 1, value.st_uid == geteuid(),
+                      UInt64(truncatingIfNeeded: value.st_dev) == identity.root.device else { throw StoreIssue.linkedObject }
             } else if errno != ENOENT { throw StoreIssue.storageUnavailable }
         }
         if requireIdentity {
-            let fd = try Self.openFile(stateFD, "library-id.json", flags: O_RDONLY)
-            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            let info = try Self.regular(fd, singleLink: true)
-            guard info.st_size > 0, info.st_size <= 4096 else { throw StoreIssue.rootIdentityMismatch }
-            let data: Data
-            do { data = try file.readToEnd() ?? Data(); try file.close() } catch { throw StoreIssue.storageUnavailable }
-            guard let decoded = try? JSONDecoder().decode(LibraryIdentityFile.self, from: data), decoded == identity else { throw StoreIssue.rootIdentityMismatch }
+            guard try matchesPersistentIdentity(readIdentity().record) else { throw StoreIssue.rootIdentityMismatch }
         }
     }
     func inspect(_ copy: LibraryCopy) throws -> LibraryInspectedFile {
@@ -158,6 +263,7 @@ final class LibraryRootLease: @unchecked Sendable {
         catch StoreIssue.rootMissing { throw StoreIssue.invalidCompleteFile }
         var before = stat()
         guard fstat(fd, &before) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+        guard UInt64(truncatingIfNeeded: before.st_dev) == identity.audio.device else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
         let inspected = LibraryInspectedFile(root: self, fd: fd, name: parts[1], before: before)
         try inspected.verifyContent(copy)
         return inspected
@@ -187,9 +293,21 @@ final class LibraryRootLease: @unchecked Sendable {
             }
             names.append(other)
         } else if errno != ENOENT { Darwin.close(fd); throw StoreIssue.storageUnavailable }
-        guard UInt64(truncatingIfNeeded: value.st_dev) == receipt.partObject.device,
+        var audio = stat()
+        guard fstat(audioFD, &audio) == 0,
+              audio.st_dev == value.st_dev, UInt64(truncatingIfNeeded: audio.st_dev) == identity.audio.device,
               UInt64(value.st_ino) == receipt.partObject.inode,
               UInt64(value.st_nlink) == UInt64(names.count) else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
+        if published && !requireUnpublished {
+            // Only the already-durable published recovery path may disregard
+            // historical mount numbering, and only after a real v2 anchor.
+            do {
+                let record = try readIdentity().record
+                guard record.version == 2, matchesPersistentIdentity(record) else { throw StoreIssue.rootIdentityMismatch }
+            } catch { Darwin.close(fd); throw error }
+        } else if UInt64(truncatingIfNeeded: value.st_dev) != receipt.partObject.device {
+            Darwin.close(fd); throw StoreIssue.invalidCompleteFile
+        }
         let result = LibraryInspectedFile(root: self, fd: fd, name: name, before: value, boundNames: names)
         try result.verifyContent(receipt.proposedCopy)
         return result

@@ -21,12 +21,16 @@ public actor KoeLibrary {
     }
     deinit { database?.close(); lease?.release() }
     public static func open(_ intent: LibraryOpenIntent) async throws -> KoeLibrary {
+        try await open(intent, identityTesting: nil)
+    }
+    static func open(_ intent: LibraryOpenIntent, identityTesting: LibraryIdentityTestHooks?) async throws -> KoeLibrary {
         do {
-            let (lease, create) = try LibraryRootLease.acquire(intent)
+            let (lease, create) = try LibraryRootLease.acquire(intent, identityTesting: identityTesting)
             do {
                 let database = try LibraryDatabase(root: lease, create: create)
                 do {
                     if create { try lease.publishIdentity() }
+                    else { try lease.upgradeLegacyIdentityAfterValidatedDatabase() }
                     try lease.validate()
                     return KoeLibrary(root: lease.reference, database: database, lease: lease)
                 } catch { database.close(); throw error }
