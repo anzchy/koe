@@ -233,7 +233,7 @@ struct LibraryBusinessMigration: Sendable {
     let validate: @Sendable (Database) throws -> Void
 }
 extension LibraryDatabase {
-    static var businessMigrations: [LibraryBusinessMigration] { [.downloadRegistration] }
+    static var businessMigrations: [LibraryBusinessMigration] { [.downloadRegistration, .retentionObservations] }
     func ensureBusinessMigrations() throws { try applyBusinessMigrations(Self.businessMigrations) }
     func applyBusinessMigrations(_ catalog: [LibraryBusinessMigration]) throws {
         try queue.write { db in

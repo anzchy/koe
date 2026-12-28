@@ -75,7 +75,7 @@ private func storageRegisterOriginal(_ fixture: C1Fixture, library: KoeLibrary) 
                  try Int.fetchOne(db, sql: "PRAGMA user_version") ?? -1]
             }
         }
-        #expect(counts == [2,1,0,1]) // intent does not invent a logical recording
+        #expect(counts == [LibraryDatabase.businessMigrations.count + 1,1,0,1]) // seed + applied catalog; intent invents no logical recording
         await library.close()
         let reopened = try await KoeLibrary.open(.openExisting(fixture.root))
         #expect(try await DownloadRegistrationHandoff(library: reopened).resolution(for: intent.operationID)?.state == .intended)
@@ -85,18 +85,25 @@ private func storageRegisterOriginal(_ fixture: C1Fixture, library: KoeLibrary) 
     @Test func appliedDescriptorConflictCannotExecuteDDLAndFutureBusinessVersionRefusesOpen() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         try await DownloadRegistrationHandoff(library: library).persistIntent(storageIntent(fixture))
-        let bad = LibraryBusinessMigration(registration: .init(identifier: "c2.download-registration.v1", owner: "WrongOwner", sequence: 2),
+        let knownCatalog = LibraryDatabase.businessMigrations
+        let appliedC2 = try #require(knownCatalog.first { $0.registration.identifier == "c2.download-registration.v1" })
+        let bad = LibraryBusinessMigration(registration: .init(identifier: appliedC2.registration.identifier,
+            owner: "WrongOwner", sequence: appliedC2.registration.sequence),
             checksum: String(repeating: "f", count: 64), apply: { db in try db.execute(sql: "CREATE TABLE synthetic_forbidden(value INTEGER)") }, validate: { _ in })
+        // Preserve the complete known catalog so truncation cannot mask the
+        // intended already-applied owner/checksum conflict with a future error.
+        let conflictingCatalog = knownCatalog.map { $0.registration.identifier == appliedC2.registration.identifier ? bad : $0 }
         await #expect(throws: StoreIssue.operationConflict) {
-            try await library.withValidatedDatabase { try $0.applyBusinessMigrations([bad]) }
+            try await library.withValidatedDatabase { try $0.applyBusinessMigrations(conflictingCatalog) }
         }
         #expect(try await library.withValidatedDatabase { database in
             try database.validatedRead { try Int.fetchOne($0, sql: "SELECT count(*) FROM sqlite_master WHERE name='synthetic_forbidden'") == 0 }
         })
-        let future = LibraryBusinessMigration(registration: .init(identifier: "synthetic.future.3", owner: "Synthetic", sequence: 3),
+        let nextSequence = (knownCatalog.map { $0.registration.sequence }.max() ?? 1) + 1
+        let future = LibraryBusinessMigration(registration: .init(identifier: "synthetic.future.\(nextSequence)", owner: "Synthetic", sequence: nextSequence),
             checksum: String(repeating: "c", count: 64), apply: { db in try db.execute(sql: "CREATE TABLE synthetic_future(value INTEGER)") },
             validate: { db in guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE name='synthetic_future'") == 1 else { throw StoreIssue.storageUnavailable } })
-        try await library.withValidatedDatabase { try $0.applyBusinessMigrations([.downloadRegistration, future]) }
+        try await library.withValidatedDatabase { try $0.applyBusinessMigrations(knownCatalog + [future]) }
         await library.close()
         let location = LibraryLayout(root: fixture.root).databaseLocation, before = try Data(contentsOf: location)
         await #expect(throws: StoreIssue.unsupportedVersion) { try await KoeLibrary.open(.openExisting(fixture.root)) }
