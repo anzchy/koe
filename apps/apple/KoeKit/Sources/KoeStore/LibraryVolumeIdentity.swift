@@ -9,9 +9,11 @@ enum LibraryIdentityUpgradeStep: Equatable, Sendable {
 struct LibraryIdentityTestHooks: Sendable {
     let volumeUUID: (@Sendable (Int32) throws -> String?)?
     let upgrade: (@Sendable (LibraryIdentityUpgradeStep) throws -> Void)?
+    let inspection: (@Sendable (_ releaseLockAvailable: Bool) throws -> Void)?
     init(volumeUUID: (@Sendable (Int32) throws -> String?)? = nil,
-         upgrade: (@Sendable (LibraryIdentityUpgradeStep) throws -> Void)? = nil) {
-        self.volumeUUID = volumeUUID; self.upgrade = upgrade
+         upgrade: (@Sendable (LibraryIdentityUpgradeStep) throws -> Void)? = nil,
+         inspection: (@Sendable (_ releaseLockAvailable: Bool) throws -> Void)? = nil) {
+        self.volumeUUID = volumeUUID; self.upgrade = upgrade; self.inspection = inspection
     }
 }
 

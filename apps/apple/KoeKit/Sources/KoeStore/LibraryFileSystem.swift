@@ -228,6 +228,11 @@ final class LibraryRootLease: @unchecked Sendable {
     }
     func validate(requireIdentity: Bool = true) throws {
         releaseLock.lock(); defer { releaseLock.unlock() }
+        try validateLocked(requireIdentity: requireIdentity)
+    }
+    // Caller already owns releaseLock. Never call the locking wrapper from
+    // inside a descriptor scope: NSLock is intentionally nonrecursive.
+    private func validateLocked(requireIdentity: Bool) throws {
         guard !released else { throw StoreIssue.closed }
         let reopened = try Self.walk(path.split(separator: "/").map(String.init)); defer { Darwin.close(reopened) }
         guard try LibraryObjectID(Self.directory(rootFD)) == identity.root,
@@ -254,17 +259,33 @@ final class LibraryRootLease: @unchecked Sendable {
             guard try matchesPersistentIdentity(readIdentity().record) else { throw StoreIssue.rootIdentityMismatch }
         }
     }
+    // File-private, nonescaping and synchronous. Callers borrow the directory
+    // FD only in this scope, returning owned inspectors/stat values, not the FD.
+    fileprivate func withValidatedAudioFD<Result>(_ body: (Int32) throws -> Result) throws -> Result {
+        releaseLock.lock(); defer { releaseLock.unlock() }
+        try validateLocked(requireIdentity: true)
+        return try body(audioFD)
+    }
+    // Inert unless this instance has a test observer. This is an actual mutex
+    // availability measurement, not an authorization flag or an FD export.
+    func observeInspectionBoundary() throws {
+        guard let observe = identityTesting?.inspection else { return }
+        let available = releaseLock.try()
+        if available { releaseLock.unlock() }
+        try observe(available) // a throwing RED observer aborts before audioFD use
+    }
     func inspect(_ copy: LibraryCopy) throws -> LibraryInspectedFile {
-        try validate()
-        let parts = copy.relativePath.value.split(separator: "/").map(String.init)
-        guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
-        let fd: Int32
-        do { fd = try Self.openFile(audioFD, parts[1], flags: O_RDONLY) }
-        catch StoreIssue.rootMissing { throw StoreIssue.invalidCompleteFile }
-        var before = stat()
-        guard fstat(fd, &before) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
-        guard UInt64(truncatingIfNeeded: before.st_dev) == identity.audio.device else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
-        let inspected = LibraryInspectedFile(root: self, fd: fd, name: parts[1], before: before)
+        let inspected = try withValidatedAudioFD { audioFD in
+            let parts = copy.relativePath.value.split(separator: "/").map(String.init)
+            guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
+            let fd: Int32
+            do { fd = try Self.openFile(audioFD, parts[1], flags: O_RDONLY) }
+            catch StoreIssue.rootMissing { throw StoreIssue.invalidCompleteFile }
+            var before = stat()
+            guard fstat(fd, &before) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+            guard UInt64(truncatingIfNeeded: before.st_dev) == identity.audio.device else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
+            return LibraryInspectedFile(root: self, fd: fd, name: parts[1], before: before)
+        }
         try inspected.verifyContent(copy)
         return inspected
     }
@@ -272,64 +293,71 @@ final class LibraryRootLease: @unchecked Sendable {
     // Ordinary C1 inspection stays single-link and never follows aliases.
     func inspectDownloadReceipt(_ receipt: DownloadPublicationReceipt, published: Bool,
                                 requireUnpublished: Bool) throws -> LibraryInspectedFile {
-        try validate()
-        guard receipt.intent.libraryID == reference.libraryID else { throw StoreIssue.rootIdentityMismatch }
-        let part = receipt.part.value.split(separator: "/").map(String.init)
-        let destination = receipt.proposedCopy.relativePath.value.split(separator: "/").map(String.init)
-        guard part.count == 2, destination.count == 2, part[0] == "audio", destination[0] == "audio",
-              part[1].hasPrefix(".partial-"), !destination[1].hasPrefix("."), destination[1].hasSuffix(".ogg"),
-              part[1] != destination[1] else { throw StoreIssue.unsafeRelativePath }
-        let name = published ? destination[1] : part[1], other = published ? part[1] : destination[1]
-        let fd = try Self.openFile(audioFD, name, flags: O_RDONLY)
-        var value = stat()
-        guard fstat(fd, &value) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
-        var names = [name], alias = stat()
-        let found = fstatat(audioFD, other, &alias, AT_SYMLINK_NOFOLLOW)
-        if found == 0 {
-            guard !requireUnpublished else { Darwin.close(fd); throw StoreIssue.operationConflict }
-            guard alias.st_mode & S_IFMT == S_IFREG, alias.st_uid == geteuid(),
-                  alias.st_dev == value.st_dev, alias.st_ino == value.st_ino else {
-                Darwin.close(fd); throw StoreIssue.linkedObject
+        let result = try withValidatedAudioFD { audioFD in
+            guard receipt.intent.libraryID == reference.libraryID else { throw StoreIssue.rootIdentityMismatch }
+            let part = receipt.part.value.split(separator: "/").map(String.init)
+            let destination = receipt.proposedCopy.relativePath.value.split(separator: "/").map(String.init)
+            guard part.count == 2, destination.count == 2, part[0] == "audio", destination[0] == "audio",
+                  part[1].hasPrefix(".partial-"), !destination[1].hasPrefix("."), destination[1].hasSuffix(".ogg"),
+                  part[1] != destination[1] else { throw StoreIssue.unsafeRelativePath }
+            let name = published ? destination[1] : part[1], other = published ? part[1] : destination[1]
+            let fd = try Self.openFile(audioFD, name, flags: O_RDONLY)
+            var value = stat()
+            guard fstat(fd, &value) == 0 else { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+            var names = [name], alias = stat()
+            let found = fstatat(audioFD, other, &alias, AT_SYMLINK_NOFOLLOW)
+            if found == 0 {
+                guard !requireUnpublished else { Darwin.close(fd); throw StoreIssue.operationConflict }
+                guard alias.st_mode & S_IFMT == S_IFREG, alias.st_uid == geteuid(),
+                      alias.st_dev == value.st_dev, alias.st_ino == value.st_ino else {
+                    Darwin.close(fd); throw StoreIssue.linkedObject
+                }
+                names.append(other)
+            } else if errno != ENOENT { Darwin.close(fd); throw StoreIssue.storageUnavailable }
+            var audio = stat()
+            guard fstat(audioFD, &audio) == 0,
+                  audio.st_dev == value.st_dev, UInt64(truncatingIfNeeded: audio.st_dev) == identity.audio.device,
+                  UInt64(value.st_ino) == receipt.partObject.inode,
+                  UInt64(value.st_nlink) == UInt64(names.count) else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
+            if published && !requireUnpublished {
+                // Only the already-durable published recovery path may disregard
+                // historical mount numbering, and only after a real v2 anchor.
+                do {
+                    let record = try readIdentity().record
+                    guard record.version == 2, matchesPersistentIdentity(record) else { throw StoreIssue.rootIdentityMismatch }
+                } catch { Darwin.close(fd); throw error }
+            } else if UInt64(truncatingIfNeeded: value.st_dev) != receipt.partObject.device {
+                Darwin.close(fd); throw StoreIssue.invalidCompleteFile
             }
-            names.append(other)
-        } else if errno != ENOENT { Darwin.close(fd); throw StoreIssue.storageUnavailable }
-        var audio = stat()
-        guard fstat(audioFD, &audio) == 0,
-              audio.st_dev == value.st_dev, UInt64(truncatingIfNeeded: audio.st_dev) == identity.audio.device,
-              UInt64(value.st_ino) == receipt.partObject.inode,
-              UInt64(value.st_nlink) == UInt64(names.count) else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
-        if published && !requireUnpublished {
-            // Only the already-durable published recovery path may disregard
-            // historical mount numbering, and only after a real v2 anchor.
-            do {
-                let record = try readIdentity().record
-                guard record.version == 2, matchesPersistentIdentity(record) else { throw StoreIssue.rootIdentityMismatch }
-            } catch { Darwin.close(fd); throw error }
-        } else if UInt64(truncatingIfNeeded: value.st_dev) != receipt.partObject.device {
-            Darwin.close(fd); throw StoreIssue.invalidCompleteFile
+            return LibraryInspectedFile(root: self, fd: fd, name: name, before: value, boundNames: names)
         }
-        let result = LibraryInspectedFile(root: self, fd: fd, name: name, before: value, boundNames: names)
         try result.verifyContent(receipt.proposedCopy)
         return result
     }
     func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
-        try validate()
-        let parts = copy.relativePath.value.split(separator: "/").map(String.init)
-        guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
-        var before = stat()
-        if fstatat(audioFD, parts[1], &before, AT_SYMLINK_NOFOLLOW) != 0 {
-            if errno == ENOENT { return .missing }
-            throw StoreIssue.storageUnavailable
+        let before = try withValidatedAudioFD { audioFD -> stat? in
+            let parts = copy.relativePath.value.split(separator: "/").map(String.init)
+            guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
+            var value = stat()
+            if fstatat(audioFD, parts[1], &value, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return nil }
+                throw StoreIssue.storageUnavailable
+            }
+            guard value.st_mode & S_IFMT == S_IFREG, value.st_uid == geteuid(), value.st_nlink == 1 else { throw StoreIssue.linkedObject }
+            return value
         }
-        guard before.st_mode & S_IFMT == S_IFREG, before.st_uid == geteuid(), before.st_nlink == 1 else { throw StoreIssue.linkedObject }
+        guard let before else { return .missing }
         do { return .verified(try inspect(copy)) }
         catch StoreIssue.invalidCompleteFile {
-            var after = stat()
-            guard fstatat(audioFD, parts[1], &after, AT_SYMLINK_NOFOLLOW) == 0,
-                  before.st_dev == after.st_dev, before.st_ino == after.st_ino, before.st_size == after.st_size,
-                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else {
-                throw StoreIssue.storageUnavailable // drifting attributes are not proof of corruption
+            try withValidatedAudioFD { audioFD in
+                let name = copy.relativePath.value.split(separator: "/")[1]
+                var after = stat()
+                guard fstatat(audioFD, String(name), &after, AT_SYMLINK_NOFOLLOW) == 0,
+                      before.st_dev == after.st_dev, before.st_ino == after.st_ino, before.st_size == after.st_size,
+                      before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+                      before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else {
+                    throw StoreIssue.storageUnavailable // drifting attributes are not proof of corruption
+                }
             }
             return .damaged
         }
@@ -418,20 +446,22 @@ final class LibraryInspectedFile: @unchecked Sendable {
     }
     deinit { Darwin.close(fd) }
     func validate() throws {
-        try root.validate()
-        var after = stat(), named = stat()
-        guard fstat(fd, &after) == 0, fstatat(root.audioFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
-              named.st_mode & S_IFMT == S_IFREG, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
-              after.st_dev == named.st_dev, after.st_ino == named.st_ino,
-              before.st_size == after.st_size,
-              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw StoreIssue.invalidCompleteFile }
-        guard UInt64(after.st_nlink) == UInt64(boundNames.count), after.st_uid == geteuid() else { throw StoreIssue.invalidCompleteFile }
-        for alias in boundNames {
-            var object = stat()
-            guard fstatat(root.audioFD, alias, &object, AT_SYMLINK_NOFOLLOW) == 0,
-                  object.st_mode & S_IFMT == S_IFREG, object.st_uid == geteuid(),
-                  object.st_dev == after.st_dev, object.st_ino == after.st_ino else { throw StoreIssue.invalidCompleteFile }
+        try root.withValidatedAudioFD { audioFD in
+            try root.observeInspectionBoundary()
+            var after = stat(), named = stat()
+            guard fstat(fd, &after) == 0, fstatat(audioFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+                  named.st_mode & S_IFMT == S_IFREG, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+                  after.st_dev == named.st_dev, after.st_ino == named.st_ino,
+                  before.st_size == after.st_size,
+                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw StoreIssue.invalidCompleteFile }
+            guard UInt64(after.st_nlink) == UInt64(boundNames.count), after.st_uid == geteuid() else { throw StoreIssue.invalidCompleteFile }
+            for alias in boundNames {
+                var object = stat()
+                guard fstatat(audioFD, alias, &object, AT_SYMLINK_NOFOLLOW) == 0,
+                      object.st_mode & S_IFMT == S_IFREG, object.st_uid == geteuid(),
+                      object.st_dev == after.st_dev, object.st_ino == after.st_ino else { throw StoreIssue.invalidCompleteFile }
+            }
         }
     }
 }
