@@ -11,6 +11,7 @@ public actor DownloadQueue: DownloadProviding {
     private let timing: DownloadTiming
     private let publicationProbe: DownloadPublicationProbe?
     private var preparedObservation: DownloadPreparedPublication?
+    private var experimentalPublicationOwner: UUID?
     private var active: UUID?
     private var attempt: UUID?
     private var reception: DownloadReception?
@@ -43,8 +44,15 @@ public actor DownloadQueue: DownloadProviding {
     private var controlEpoch = UUID()
 
     public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming(), publicationProbe: DownloadPublicationProbe? = nil) {
-        self.source = source; self.directory = directory; self.clock = clock; self.timing = timing
+        self.source = source; self.directory = directory.forExperiment(publicationProbe?.experiment); self.clock = clock; self.timing = timing
         self.publicationProbe = publicationProbe
+    }
+    private func observePublicationProbe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
+        guard let publicationProbe else { return }
+        if publicationProbe.experiment == .synchronousThreadBridge {
+            publicationProbe.synchronous?(phase, context)
+            await publicationProbe.asynchronous?(phase, context)
+        } else { await publicationProbe.observe(phase, context) }
     }
     @discardableResult public func enqueue(_ request: DownloadRequest) throws -> UUID {
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
@@ -210,7 +218,7 @@ public actor DownloadQueue: DownloadProviding {
             try await verify(item.request)
             guard !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
             if let publicationProbe {
-                await publicationProbe.observe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root))
+                await observePublicationProbe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root))
                 guard !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
             }
             let transfer = try await source.begin(item.request, attempt: token)
@@ -262,9 +270,10 @@ public actor DownloadQueue: DownloadProviding {
                     guard let item = ledger.items.first(where: { $0.id == id }) else { throw DownloadIssue.stateUnknown }
                     let prepared = try reception.prepareWindow(at: now)
                     preparedObservation = prepared
+                    if publicationProbe.experiment != nil { experimentalPublicationOwner = owner }
                     let context = DownloadPublicationProbeContext(itemID: id, attemptID: owner, request: item.request,
                                                                   directory: directory.root, prepared: prepared)
-                    await publicationProbe.observe(.prepared, context)
+                    await observePublicationProbe(.prepared, context)
                     // Preserve old-attempt isolation across this new suspension.
                     // No durable-retention/cancel barrier is supplied by a probe.
                     guard owner == attempt, !ending, !terminalStarted else { return }
@@ -337,16 +346,16 @@ public actor DownloadQueue: DownloadProviding {
         if let publicationProbe, let item = ledger.items.first(where: { $0.id == id }) {
             let context = DownloadPublicationProbeContext(itemID: id, attemptID: token, request: item.request,
                 directory: directory.root, prepared: preparedObservation, report: report)
-            await publicationProbe.observe(.beforeResult, context)
+            await observePublicationProbe(.beforeResult, context)
             publishReport(id, report)
-            await publicationProbe.observe(.afterResult, context)
+            await observePublicationProbe(.afterResult, context)
         } else { publishReport(id, report) }
-        reception = nil; pendingCopy = nil; preparedObservation = nil; active = nil; attempt = nil; ending = false; cancellationRequested = false; terminalStarted = false
+        reception = nil; pendingCopy = nil; preparedObservation = nil; experimentalPublicationOwner = nil; active = nil; attempt = nil; ending = false; cancellationRequested = false; terminalStarted = false
         let waiters = closeWaiters; closeWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
         await publishProgress()
         if let publicationProbe, let item = ledger.items.first(where: { $0.id == id }) {
-            await publicationProbe.observe(.queueSettled, .init(itemID: id, attemptID: token, request: item.request,
+            await observePublicationProbe(.queueSettled, .init(itemID: id, attemptID: token, request: item.request,
                 directory: directory.root, report: report, automaticContinuationPlanned: !paused && !selectionsInvalid))
         }
         if !paused, !selectionsInvalid { Task { await self.advance() } }
@@ -383,13 +392,22 @@ public actor DownloadQueue: DownloadProviding {
     }
     public func cancelItem(_ id: UUID) async { await cancelItem(id, owning: nil) }
     private func cancelItem(_ id: UUID, owning lease: UUID?) async {
-        guard let item = ledger.items.first(where: { $0.id == id }), item.state != .saved else { return }
+        guard let item = ledger.items.first(where: { $0.id == id }) else { return }
+        let experimentOwns = publicationProbe?.experiment != nil && active == id && attempt != nil && experimentalPublicationOwner == attempt
+        guard item.state != .saved || experimentOwns else { return }
         if active == id {
             if lease == nil || control?.id != lease { controlEpoch = UUID() }
             paused = true
             if let attempt {
                 publicationProbe?.synchronous?(.cancellationObserved, .init(itemID: id, attemptID: attempt, request: item.request,
                     directory: directory.root, prepared: preparedObservation))
+            }
+            if let attempt, experimentalPublicationOwner == attempt, publicationProbe?.experiment != nil {
+                // Actual in-Queue prototype barrier: cancellation joins the
+                // owner; it cannot cancel/discard the prepared file or reader.
+                cancellationRequested = true
+                await withCheckedContinuation { closeWaiters.append($0) }
+                return
             }
             if pendingCopy == nil { cancellationRequested = true; reception?.cancel(); try? ledger.cancel(id); emit(.state(id, .cancelled)) }
             if starting || ending || terminalStarted { await withCheckedContinuation { closeWaiters.append($0) }; return }

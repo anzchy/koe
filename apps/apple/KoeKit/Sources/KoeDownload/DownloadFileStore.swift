@@ -8,6 +8,10 @@ public enum DownloadDiskFault: Equatable, Sendable { case none, noSpace, writeFa
 public struct DownloadDirectory: Sendable {
     public let root: URL
     public let fault: DownloadDiskFault
+    var experimentRetainsPrepared = false
+    func forExperiment(_ mode: DownloadHandoffExperimentMode?) -> Self {
+        var value = self; value.experimentRetainsPrepared = mode != nil; return value
+    }
     public init(root: URL, fault: DownloadDiskFault = .none) throws {
         guard root.isFileURL else { throw DownloadIssue.storageFailure }
         self.root = root.standardizedFileURL; self.fault = fault
@@ -46,6 +50,7 @@ final class DownloadStagingFile {
     let destination: URL
     private let handle: FileHandle
     private var published = false
+    private var experimentRetained = false
     private let owner = UUID()
     private var written = 0
     init(directory: DownloadDirectory) throws {
@@ -62,7 +67,7 @@ final class DownloadStagingFile {
             handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } catch { throw DownloadIssue.storageFailure }
     }
-    deinit { try? handle.close(); if !published { try? FileManager.default.removeItem(at: partial) } }
+    deinit { try? handle.close(); if !published && !experimentRetained { try? FileManager.default.removeItem(at: partial) } }
     func read(offset: UInt64, count: Int) throws -> Data {
         do { try handle.seek(toOffset: offset); return try handle.read(upToCount: count) ?? Data() }
         catch { throw DownloadIssue.storageFailure }
@@ -73,7 +78,10 @@ final class DownloadStagingFile {
         do { try handle.seek(toOffset: offset); try handle.write(contentsOf: data); written += data.count }
         catch { throw DownloadIssue.storageFailure }
     }
-    func discard() { try? handle.close(); try? FileManager.default.removeItem(at: partial) }
+    func discard() {
+        try? handle.close()
+        if !experimentRetained { try? FileManager.default.removeItem(at: partial) }
+    }
 
     func finish(request: DownloadRequest) throws -> LocalCopy {
         try publish(prepare(request: request), revalidate: false)
@@ -113,6 +121,9 @@ final class DownloadStagingFile {
         guard fstat(handle.fileDescriptor, &object) == 0, lstat(partial.path, &named) == 0,
               object.st_mode & S_IFMT == S_IFREG, named.st_mode & S_IFMT == S_IFREG,
               object.st_dev == named.st_dev, object.st_ino == named.st_ino else { throw DownloadIssue.storageFailure }
+        // Prototype ownership starts only after actual strict complete material
+        // exists and before any Queue suspension. Never inferred for plain probes.
+        experimentRetained = directory.experimentRetainsPrepared
         return DownloadPreparedPublication(partial: fresh, destination: destination,
             device: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino), disposition: disposition, owner: owner)
     }
@@ -141,7 +152,7 @@ final class DownloadStagingFile {
         published = true
         observe?(.linkedBeforeTemporaryUnlink, prepared)
         try? handle.close()
-        try? FileManager.default.removeItem(at: partial)
+        if !experimentRetained { try? FileManager.default.removeItem(at: partial) }
         observe?(.afterTemporaryCleanupAttempt, prepared)
         return LocalCopy(location: destination, byteCount: prepared.byteCount, contentDigest: prepared.contentDigest)
     }

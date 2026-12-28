@@ -60,12 +60,18 @@ public struct DownloadPublicationProbeContext: Sendable {
         self.automaticContinuationPlanned = automaticContinuationPlanned
     }
 }
+// Explicit fixture-only prototypes. Neither is the selected managed API.
+public enum DownloadHandoffExperimentMode: String, Codable, Equatable, Sendable {
+    case synchronousThreadBridge, asyncCriticalSection
+}
 public struct DownloadPublicationProbe: Sendable {
+    public let experiment: DownloadHandoffExperimentMode?
     public let synchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) -> Void)?
     public let asynchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) async -> Void)?
     public init(synchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) -> Void)? = nil,
-                asynchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) async -> Void)? = nil) {
-        self.synchronous = synchronous; self.asynchronous = asynchronous
+                asynchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) async -> Void)? = nil,
+                experiment: DownloadHandoffExperimentMode? = nil) {
+        self.synchronous = synchronous; self.asynchronous = asynchronous; self.experiment = experiment
     }
     func observe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
         synchronous?(phase, context)
