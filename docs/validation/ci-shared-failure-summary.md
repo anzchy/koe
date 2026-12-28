@@ -180,3 +180,38 @@ checker对真实unittest skip日志的拒绝、对纯Python零skip控制的接�
 `check.py`零skip规则不得放宽。root下一阶段需要不设变量跑真正Swift因果对照及标准
 默认full/checker。本轮真实Swift/native、完整默认full/CI与性能均 **NOT_RUN**。
 不套用旧395/257或未核的新头CI作为本轮结果；PR49仍Draft，无Spec/master或PR51权限。
+
+## CI49R3-F1：默认条件最小 GREEN
+
+本轮从独立RED提交 `b0a7ad256fbab8e31e29bc4c51f8a32ea4357b4c` 开始。前文opt-in执行
+说明及其结果保留为历史，不是当前受支持Mac的默认契约；过去395使用了变量，不能改写成
+默认验收，也不能反驳已复现的零skip兼容回归。
+
+唯一测试修复是stdlib `shutil` import、class级darwin+`shutil.which('swift')`条件及相关注释，
+删除方法开头的环境变量skip块。条件与现有Swift reporting fixture一致。支持Mac默认会
+真实进入原native因果fixture；Linux或缺Swift正常平台skip。旧变量已不参与选择，设1也
+不能绕过unsupported条件。没有新runner、workflow、owner或备用路线。
+
+原13方法中，另外12个测试方法及全部fixture函数AST不变；native保留last_pair重置、
+平台assert和完整两阶段体。将旧方法只去掉原环境guard后，其AST与新方法完全相等，
+21个核心assert调用保持相同。冻结的8个gating方法、checker零skip规则及全部生产脚本、
+限额/白名单、Apps/locks/skills均未修改。不能宣称全部13个方法AST完全不变。
+
+实施者只显式运行纯/mock类，不运行默认广泛discovery suite。新的8个纯gating方法已通过，
+模拟平台/工具只用于fixture-entry sentinel条件验证，不算实际支持平台/原生验收。
+独立只做discovery的计数实际为403（loader无错误，执行0），不是把395+8当执行结果；
+确实仍发现原native类，而非移至默认不发现的位置。
+
+Root仍需清除 `CI_SHARED_FAILURE_NATIVE`，在实际受支持Mac运行原native类、完整默认403及
+标准local auto，记录真正编译/发现/started/xUnit/退出/privacy/timing/CLI/frame见证和零skip
+收据。本轮上述native、真实Swift/clang/codesign、默认full/checker、目标26CI与性能均
+**NOT_RUN**。原SDK/metadata/CLI适配范围不变，局部因果对照仍不是实际26或生产端到端。
+PR49仍Draft；需Root独立GREEN提交、新头复审/CI后再评估Ready，无Spec/master、关票或
+PR51发布权限。本轮仅处理CI49R3-F1，没有追加可选加固。
+
+本轮精确纯组结果：gating8、原诊断纯12/消费者控制、diagnostics/workflow/timing60及其余
+fixture/组合/checker纯192，共272个方法全部通过，0failure/error/skip。gating中的fixture
+入口仍由sentinel阻断，不是native PASS。另以子进程tripwire保护的discovery实际收集403个
+方法，loader错误0，执行0，native执行0。原13方法/新8及整个模块（仅gate/import例外）的
+AST和字节证明、精确diff、命令及Root无变量构建请求见
+`.koe-evidence/ci49-r3-native-gate-green/`。本轮未执行完整默认403或local auto。

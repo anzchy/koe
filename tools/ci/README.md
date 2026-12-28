@@ -41,10 +41,12 @@ is unchanged. Dependency compilation or safety prerequisites may build overlappi
 code; distinct independent safety evidence is preserved. P1 prepares genuine test
 helpers before full Kit/Store/CLI tests. Already integrated PR46 bootstrap code is
 called with `--build` and the current private cache locations. Incomplete or unsafe
-host source/bootstrap fails. C5's `RetentionProcessHarness` preparation contract is
-not in this baseline; its declaration in a production package manifest blocks with
-`RETENTION_HARNESS_INTEGRATION_REQUIRED` until root integrates the actual contract.
-No old binary or another worker's implementation is copied.
+host source/bootstrap fails. The current integrated shell and full local checker
+also prepare C5's `RetentionProcessHarness` once before the real Kit consumer;
+declaration/source/link/lock/build failures remain fatal. Probe/App CI-only plans
+do not acquire Store helpers. The legacy `ci_plan.py --prepare-test-helpers` entry
+does not support retention and is not used by this route; no new fallback or owner
+is introduced. No old binary or another worker's implementation is copied.
 
 Root must check these **new required final status names** in addition to the
 existing independent safety/context names:
@@ -162,6 +164,15 @@ swift test --package-path apps/apple/KoeKit
 Mac job 显式使用 Python 3.12，真实运行 `test_ci_swift_reports.py` 的通过、零匹配、失败及本地依赖夹具；这些只验证报告机制，不代替产品 CommandSafety。过滤零测试、任何跳过、无关套件或报告缺失/损坏均不放行。
 
 **发布验收必备**：在 Mac 的 Python 3.12 虚拟环境运行完整 `python -B -m unittest discover -s tests -v`，包括原 P0 的 `test_pr7_native.py` 和 `test_pr7_builders.py` 两组原生回归。若 CI 环境无法运行这两组，须由发布负责人记录同提交的本机完整回归版本、命令、通过与跳过情况；未补证据即待验收。Linux 的平台跳过（早期为 17 项，数量会随测试增长）绝不能称作全部验收通过。Swift/iOS 验收同样须匹配的实际平台。
+
+本地 `check.py --profile apple/auto` 的完整 Python discovery 在 darwin 且 `swift` 可用时，
+会默认真实执行 shared 失败/撤销因果对照，不再需要 `CI_SHARED_FAILURE_NATIVE` opt-in。
+旧变量不能覆盖平台或工具条件。Linux/缺Swift仅作平台skip，不能算原生通过，也不放宽
+本地零skip收据契约。该因果对照仍只有shared生产者用真实Swift，其metadata/CLI适配
+不构成实际26或完整生产端到端证明。
+
+实施者纯验证必须显式选择已知纯/mock类；受支持Mac上不能以“未设置变量”为理由执行
+广泛discovery并假设不会编译。完整默认discovery和标准local auto由root统一构建验证。
 
 ## 安全检查边界
 

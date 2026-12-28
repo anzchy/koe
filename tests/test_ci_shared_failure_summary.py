@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -407,11 +408,12 @@ class ExistingConsumerControlTests(unittest.TestCase):
                                     for row in frame['failures'] for r in row['records']))
 
 
+# Match the existing Swift report fixture: supported Macs run by default. Pure
+# implementor checks must explicitly select the non-native classes, not an env opt-in.
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('swift'), 'host Swift shared failure fixture requires Swift')
 class NativeSharedFailureIntegrationTests(unittest.TestCase):
     def test_real_expectation_failure_then_reverted_source_same_standard_entry(self):
         type(self).last_pair_evidence = None
-        if os.environ.get('CI_SHARED_FAILURE_NATIVE') != '1':
-            self.skipTest('Root-only native opt-in; pure group excludes this class')
         self.assertEqual(sys.platform, 'darwin', 'native causal control requires a real macOS Swift toolchain')
         with StandardEntryFixture(native=True) as fixture:
             failed = fixture.run()
