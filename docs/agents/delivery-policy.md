@@ -298,3 +298,22 @@ dispatch.py 的上下文参数传递、三个阶段说明文件；不修改实�
 advance.py、check.py、workflow、policy JSON、briefs 和被冻结测试均不改。Root 应用后
 才进行实际树 GREEN 验证与独立 forward test；私有镜像结果不替代实际树。实际结果、
 SHA 与应用请求见 `.koe-evidence/delivery50-r5-flow-green/handoff.md`。
+
+## R6 权限范围契约冲突（RED，待修）
+
+Root 在 `ba90d4af421b15d0e97fef8381fe1c0c195f770f` 已应用 R5；83 个策略方法、
+234 个旧技能及独立 forward 演练通过，不代表全量契约无冲突。Root 的完整 Python
+312 回归仍有一项失败：旧 diagnostics 断言顶层 permissions 精确为 contents:read，
+本功能 flow 的 loader 断言却要求顶层同时有 pull-requests:read，实际为后者。
+这是权限位置的契约冲突，当前不 Ready；本节仅记录历史和待修边界，未修改实现。
+
+目标为顶层精确 contents:read，仅 inspect job 显式声明 contents:read 与
+pull-requests:read。其他 job 不继承 PR 读取权，任何层级都不得获得 write 权限；
+GH_TOKEN 仍仅在既有可信 routing loader step。Apple failure summary、private-only
+bundle、runner、strict26 与退出门禁保持原样。新增权限范围测试消费实际 workflow，
+同一纯校验用于临时 JSON 正反控制；不执行 workflow，不读取真实 token。
+
+后续 GREEN 由 Root 另行安排，仅调整 workflow 两处权限位置，并校正本功能 flow
+测试那一条位置断言为“顶层与 inspect 均精确比较”。必须保存该旧 blob 与具体断言
+差异，不能再概称全部冻结 72 方法字节未变。原 diagnostics 断言及其他 83/234 行为
+断言继续保持；本轮没有提前修改。证据在 `.koe-evidence/delivery50-r6-permissions-red/`。
