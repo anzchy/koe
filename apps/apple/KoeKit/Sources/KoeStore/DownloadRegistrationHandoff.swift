@@ -2,24 +2,30 @@ import Foundation
 import CryptoKit
 import GRDB
 import KoeProtocol
+import KoeDownload
 
 // Storage operations only: no publication, cleanup, card I/O, queue advancement,
 // or choice of the later transport-side synchronous/asynchronous hook signature.
 public struct DownloadRegistrationHandoff: Sendable {
     private let library: KoeLibrary
-    public init(library: KoeLibrary) { self.library = library }
+    private let observer: ManagedPublicationObserver?
+    public init(library: KoeLibrary, observer: ManagedPublicationObserver? = nil) { self.library = library; self.observer = observer }
     public func persistIntent(_ intent: DownloadRegistrationIntent) async throws {
+        observer?(.intentBefore, intent.operationID.rawValue)
         try await library.withValidatedDatabase { db in
             try db.validateDownloadIntent(intent)
             try db.ensureBusinessMigrations()
             try db.persistDownloadIntent(intent)
         }
+        observer?(.intentAfter, intent.operationID.rawValue)
     }
     public func persistValidatedReceipt(_ receipt: DownloadPublicationReceipt) async throws {
+        observer?(.receiptBefore, receipt.intent.operationID.rawValue)
         try await library.withValidatedDatabase { db in
             try db.validateReceiptValues(receipt)
             try db.persistDownloadReceipt(receipt)
         }
+        observer?(.receiptAfter, receipt.intent.operationID.rawValue)
     }
     public func resolution(for operation: OperationID) async throws -> DownloadRegistrationResolution? {
         try await library.withValidatedDatabase { db in
@@ -28,7 +34,7 @@ public struct DownloadRegistrationHandoff: Sendable {
     }
     public func reconcile() async throws -> [DownloadRegistrationResolution] {
         try await library.withValidatedDatabase { db in
-            return try db.reconcileDownloads()
+            return try db.reconcileDownloads(observer: observer)
         }
     }
 }
@@ -253,11 +259,11 @@ extension LibraryDatabase {
             let registration = try validatedRead { try dispositionRegistration(receipt, db: $0) }
             switch receipt.disposition {
             case .reuseVerifiedOriginal:
-                guard case .verified(let original) = try inspectExistingDownloadCopy(registration.copy) else { throw StoreIssue.invalidCompleteFile }
+                guard case .verified(let original) = try inspectReusableDownloadCopy(registration.copy) else { throw StoreIssue.invalidCompleteFile }
                 return original
             case .replaceConfirmedUnusable(let id, let previous, let reason):
                 let old = try validatedRead { try uniquelyAttributedOriginal(receipt, recordingID: id, copyID: previous, db: $0) }
-                switch (reason, try inspectExistingDownloadCopy(old.copy)) {
+                switch (reason, try inspectReusableDownloadCopy(old.copy)) {
                 case (.missing, .missing), (.damaged, .damaged): return nil
                 default: throw StoreIssue.invalidCompleteFile
                 }
@@ -299,7 +305,7 @@ extension LibraryDatabase {
             guard record.recordingID == handoff.intent.recordingID else { throw StoreIssue.operationConflict }
         }
     }
-    func reconcileDownloads() throws -> [DownloadRegistrationResolution] {
+    func reconcileDownloads(observer: ManagedPublicationObserver? = nil) throws -> [DownloadRegistrationResolution] {
         let operations: [OperationID] = try validatedRead { db in
             guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1 else { return [] }
             return try String.fetchAll(db, sql: "SELECT operation_id FROM download_registration_handoffs ORDER BY rowid").map {
@@ -335,7 +341,7 @@ extension LibraryDatabase {
             }
             _ = try setDownloadState(current, state: .savedPendingRegistration, recovered: false)
             do {
-                return try validatedWrite { db in
+                let committed = try validatedWrite { db in
                     guard let latest = try storedDownload(operation, db: db), latest.intent == current.intent,
                           latest.receipt == receipt else { throw StoreIssue.operationConflict }
                     let request = try dispositionRegistration(receipt, db: db)
@@ -349,9 +355,15 @@ extension LibraryDatabase {
                     let registered = try registerWithinTransaction(request, inspected: inspected, db: db)
                     try db.execute(sql: "UPDATE download_registration_handoffs SET state='registered',recovered=1,registered_operation_id=? WHERE operation_id=?",
                                    arguments: [Self.key(operation),Self.key(operation)])
+                    try inspected.validate()
+                    observer?(.transactionBeforeCommit, operation.rawValue)
                     return DownloadRegistrationResolution(operationID: operation, attemptID: current.intent.attemptID,
                         state: .registered, registered: registered, recovered: true)
                 }
+                // queue.write has REALLY committed. Killing here loses the
+                // Store return, not the transaction: operation lookup resolves it.
+                observer?(.transactionCommitted, operation.rawValue)
+                return committed
             } catch {
                 // The physical copy is still complete and never deleted. SQL
                 // errors do not become a false unsaved/cancelled result.
@@ -382,5 +394,57 @@ extension LibraryDatabase {
             guard let updated = try storedDownload(current.intent.operationID, db: db) else { throw StoreIssue.storageUnavailable }
             return try resolutionValue(updated, db: db)
         }
+    }
+}
+
+
+struct DownloadDispositionSelection: Sendable {
+    let disposition: DownloadPublicationDisposition
+    let physical: ManagedPublicationDisposition
+    let validateOriginal: (@Sendable () throws -> Void)?
+}
+extension LibraryDatabase {
+    func inspectReusableDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
+        do { return try inspectExistingDownloadCopy(copy) }
+        catch StoreIssue.linkedObject {
+            // A previous completed C2 publication may still have its receipt-
+            // bound redundant name. Never relax the general multilink guard.
+            let receipts: [DownloadPublicationReceipt] = try validatedRead { db in
+                try String.fetchAll(db, sql: "SELECT operation_id FROM download_registration_handoffs WHERE target_path=?", arguments: [copy.relativePath.value]).compactMap {
+                    guard let id = UUID(uuidString: $0) else { throw StoreIssue.storageUnavailable }
+                    return try storedDownload(OperationID(id), db: db)?.receipt
+                }
+            }
+            guard receipts.count == 1, let receipt = receipts.first, receipt.proposedCopy == copy else { throw StoreIssue.linkedObject }
+            return .verified(try inspectDownloadPublished(receipt))
+        }
+    }
+    func selectDownloadDisposition(_ intent: DownloadRegistrationIntent, proposed: LibraryCopy) throws -> DownloadDispositionSelection {
+        try validateDownloadIntent(intent)
+        let candidates: [CompleteCopyRegistration] = try validatedRead { db in
+            let ids = try String.fetchAll(db, sql: "SELECT o.operation_id FROM registration_operations o JOIN recording_sources s ON s.source_id=o.source_id WHERE s.verified_serial=? AND s.byte_count=? ORDER BY o.rowid DESC", arguments: [intent.source.verifiedSerial,Int64(intent.source.byteCount)])
+            return try ids.compactMap {
+                guard let id = UUID(uuidString: $0), let value = try registeredWithinTransaction(OperationID(id), db: db) else { throw StoreIssue.storageUnavailable }
+                return try c2SameSource(value.registration.source, intent.source) ? value.registration : nil
+            }
+        }
+        let same = candidates.filter { $0.copy.sha256 == proposed.sha256 && $0.copy.byteCount == proposed.byteCount }
+        if same.isEmpty { return .init(disposition: candidates.isEmpty ? .publishNew : .preserveDifferentContent, physical: .publishNew, validateOriginal: nil) }
+        guard Set(same.map(\.recordingID)).count == 1 else { throw StoreIssue.operationConflict }
+        var seen = Set<CopyID>(), unusable: (CompleteCopyRegistration, DownloadConfirmedUnusableCopy)?
+        var uncertain = false
+        for old in same where seen.insert(old.copy.id).inserted {
+            do {
+                switch try inspectReusableDownloadCopy(old.copy) {
+                case .verified(let inspected):
+                    let copy = LocalCopy(location: managedCopyLocation(old.copy), byteCount: old.copy.byteCount, contentDigest: old.copy.sha256)
+                    return .init(disposition: .reuseVerifiedOriginal(recordingID: old.recordingID, copy: old.copy), physical: .reuseVerifiedOriginal(copy), validateOriginal: { try inspected.validate() })
+                case .missing: if unusable == nil { unusable = (old,.missing) }
+                case .damaged: if unusable == nil { unusable = (old,.damaged) }
+                }
+            } catch { uncertain = true }
+        }
+        guard !uncertain, let (old, reason) = unusable else { throw StoreIssue.storageUnavailable }
+        return .init(disposition: .replaceConfirmedUnusable(recordingID: old.recordingID, previousCopyID: old.copy.id, reason: reason), physical: .publishNew, validateOriginal: nil)
     }
 }

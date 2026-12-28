@@ -120,8 +120,8 @@ final class LibraryRootLease: @unchecked Sendable {
         try validate()
     }
     func validate(requireIdentity: Bool = true) throws {
-        releaseLock.lock(); let closed = released; releaseLock.unlock()
-        guard !closed else { throw StoreIssue.closed }
+        releaseLock.lock(); defer { releaseLock.unlock() }
+        guard !released else { throw StoreIssue.closed }
         let reopened = try Self.walk(path.split(separator: "/").map(String.init)); defer { Darwin.close(reopened) }
         guard try LibraryObjectID(Self.directory(reopened)) == identity.root else { throw StoreIssue.rootIdentityMismatch }
         for (name, expected) in [("state", identity.state), ("audio", identity.audio)] {

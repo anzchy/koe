@@ -14,6 +14,7 @@ enum PublicationBoundaryFixture {
     static let marker = ".koe-c2-publication-test-v1"
     static let markerBytes = Data("koe-c2-publication-test-v1\n".utf8)
     static func run(_ arguments: [String]) async -> Int32? {
+        if arguments.first == "--c2-managed-publication-test-v1" { return await ManagedPublicationFixture.run(arguments) }
         guard arguments.first == "--c2-publication-test-v1" else { return nil }
         let acquired: (PublicationFixtureRoot, PublicationFixtureRequest)
         do { acquired = try PublicationFixtureRoot.acquire(arguments) }
@@ -21,6 +22,7 @@ enum PublicationBoundaryFixture {
             FileHandle.standardError.write(Data("C2_PUBLICATION_REFUSED\n".utf8)); return 78
         }
         let (root, request) = acquired
+        guard request.scenario.original else { FileHandle.standardError.write(Data("C2_PUBLICATION_REFUSED\n".utf8)); return 78 }
         do {
             let result = try await PublicationExperiment.run(root: root.location, request: request)
             try root.writeResult(JSONEncoder().encode(result))
@@ -34,6 +36,28 @@ enum PublicationBoundaryFixture {
 private enum PublicationFixtureFailure: Error { case invalidFixture, setup }
 private enum PublicationScenario: String, Codable, Sendable {
     case ordinary, getterReentry, cancelReceipt, cancelRegistration, heldDatabase
+    case crashIntentBefore, crashIntentAfter, crashReceiptBefore, crashReceiptAfter, crashBeforePublication
+    case crashLinkedBeforeUnlink, crashDirectorySynced, crashReuseBeforeDiscard, crashTransactionBeforeCommit, crashTransactionCommitted
+    case crashCompletionBefore, crashCompletionAfter, recover1, recover2
+    var original: Bool { [.ordinary,.getterReentry,.cancelReceipt,.cancelRegistration,.heldDatabase].contains(self) }
+    var recovery: Bool { self == .recover1 || self == .recover2 }
+    var boundary: ManagedPublicationBoundary? {
+        switch self {
+        case .crashIntentBefore: return .intentBefore
+        case .crashIntentAfter: return .intentAfter
+        case .crashReceiptBefore: return .receiptBefore
+        case .crashReceiptAfter: return .receiptAfter
+        case .crashBeforePublication: return .beforePublication
+        case .crashLinkedBeforeUnlink: return .linkedBeforeUnlink
+        case .crashDirectorySynced: return .directorySynced
+        case .crashReuseBeforeDiscard: return .reuseBeforeDiscard
+        case .crashTransactionBeforeCommit: return .transactionBeforeCommit
+        case .crashTransactionCommitted: return .transactionCommitted
+        case .crashCompletionBefore: return .beforeCompletion
+        case .crashCompletionAfter: return .completionAfter
+        default: return nil
+        }
+    }
     var cancellation: Bool { self == .cancelReceipt || self == .cancelRegistration }
 }
 private struct PublicationFixtureRequest: Codable, Sendable {
@@ -41,7 +65,8 @@ private struct PublicationFixtureRequest: Codable, Sendable {
     let mode: DownloadHandoffExperimentMode
     let scenario: PublicationScenario
 }
-private final class PublicationFixtureRoot {
+private final class PublicationFixtureRoot: @unchecked Sendable {
+    private let outputLock = NSLock()
     let location: URL
     private let fd: Int32
     private let identity: stat
@@ -63,13 +88,20 @@ private final class PublicationFixtureRoot {
               info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700,
               named.st_mode & S_IFMT == S_IFDIR, info.st_dev == named.st_dev, info.st_ino == named.st_ino else { throw PublicationFixtureFailure.invalidFixture }
         let names = try FileManager.default.contentsOfDirectory(atPath: canonical)
-        guard Set(names) == Set([PublicationBoundaryFixture.marker, "request.json"]) else { throw PublicationFixtureFailure.invalidFixture }
+        // Names are checked after decoding the bounded explicit mode below.
         guard try readFile(fd, PublicationBoundaryFixture.marker, limit: 128) == PublicationBoundaryFixture.markerBytes else { throw PublicationFixtureFailure.invalidFixture }
         let bytes = try readFile(fd, "request.json", limit: 4096)
         guard let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               Set(object.keys) == Set(["version", "mode", "scenario"]) else { throw PublicationFixtureFailure.invalidFixture }
         let request = try JSONDecoder().decode(PublicationFixtureRequest.self, from: bytes)
         guard request.version == 1 else { throw PublicationFixtureFailure.invalidFixture }
+        if args.first == "--c2-managed-publication-test-v1" && request.scenario.recovery {
+            let allowed: Set<String> = [PublicationBoundaryFixture.marker,"request.json","library","producer.json","result.json","recovery-1.json","recovery-2.json","producer.stdout","producer.stderr","recover1.stdout","recover1.stderr","recover2.stdout","recover2.stderr"]
+            guard Set(names).isSubset(of: allowed), Set(names).isSuperset(of: [PublicationBoundaryFixture.marker,"request.json","library","producer.json"]),
+                  request.mode == .asyncCriticalSection else { throw PublicationFixtureFailure.invalidFixture }
+        } else {
+            guard Set(names) == Set([PublicationBoundaryFixture.marker,"request.json"]) else { throw PublicationFixtureFailure.invalidFixture }
+        }
         let root = PublicationFixtureRoot(location: location, fd: fd, identity: info)
         accepted = true; return (root, request)
     }
@@ -91,12 +123,24 @@ private final class PublicationFixtureRoot {
               before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw PublicationFixtureFailure.invalidFixture }
         return bytes
     }
-    func writeResult(_ bytes: Data) throws {
+    func readProducer() throws -> Data { try Self.readFile(fd, "producer.json", limit: 4096) }
+    func writeProducer(_ bytes: Data) throws {
+        outputLock.lock(); defer { outputLock.unlock() }
+        let temp = ".producer-next.json"
+        let output = openat(fd, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard output >= 0 else { throw PublicationFixtureFailure.setup }
+        let file = FileHandle(fileDescriptor: output, closeOnDealloc: true)
+        try file.write(contentsOf: bytes); try file.synchronize(); try file.close()
+        guard renameat(fd, temp, fd, "producer.json") == 0, fsync(fd) == 0 else { throw PublicationFixtureFailure.setup }
+    }
+    func writeResult(_ bytes: Data, name: String = "result.json") throws {
+        guard ["result.json","recovery-1.json","recovery-2.json"].contains(name) else { throw PublicationFixtureFailure.invalidFixture }
+        outputLock.lock(); defer { outputLock.unlock() }
         var current = stat(), named = stat()
         guard fstat(fd, &current) == 0, lstat(location.path, &named) == 0,
               current.st_dev == identity.st_dev, current.st_ino == identity.st_ino,
               named.st_mode & S_IFMT == S_IFDIR, named.st_dev == identity.st_dev, named.st_ino == identity.st_ino else { throw PublicationFixtureFailure.invalidFixture }
-        let output = openat(fd, "result.json", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let output = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard output >= 0 else { throw PublicationFixtureFailure.invalidFixture }
         let file = FileHandle(fileDescriptor: output, closeOnDealloc: true)
         try file.write(contentsOf: bytes); try file.synchronize(); try file.close()
@@ -189,6 +233,8 @@ private final class PublicationTrace: @unchecked Sendable {
         if phase == .cancellationObserved { cancelObserved.release() }
         if finished { done.release() }
     }
+    func startCount() -> Int { lock.lock(); defer { lock.unlock() }; return starts }
+    func databaseWasHeld() -> Bool { lock.lock(); defer { lock.unlock() }; return heldDatabase }
     func began() {
         lock.lock(); starts += 1
         if starts > 1 { nextAfterCancel = nextAfterCancel || cancellationRequested; nextAfterObserved = nextAfterObserved || cancellationObserved; nextWithoutRegistration = nextWithoutRegistration || firstRegistered != true }
@@ -241,6 +287,7 @@ private final class PublicationTrace: @unchecked Sendable {
         case .getterReentry, .cancelReceipt: gateLocation = "afterReceiptWriteBeforeCallbackReturn"
         case .cancelRegistration: gateLocation = "beforeRegistrationCall"
         case .heldDatabase: gateLocation = "aroundRegistrationCallWithRawContender"
+        default: gateLocation = nil
         }
         return .init(version: 1, libraryID: libraryID, candidate: request.mode, scenario: request.scenario, outcome: outcome,
             wallSeconds: elapsed(), callbacks: callbackIntervals, adapterCalls: adapterIntervals, manualGateSeconds: gate, gateLocation: gateLocation,
@@ -417,6 +464,211 @@ private enum PublicationExperiment {
             trace.getterSubmitted.release(); trace.getterDone.release(); trace.cancelSubmitted.release(); trace.cancelObserved.release(); trace.storeReturned.release()
             controller.cancel(); await queue.shutdown(); await controller.value; queueReference.set(nil); await library.close(); throw error
         }
+    }
+}
+#endif
+
+#if os(macOS)
+private struct ManagedProducerInfo: Codable, Sendable {
+    let version: Int
+    let libraryID: LibraryID
+    let reuse: Bool
+    var operationID: UUID?
+    var successfulPublicationSyncs = 0
+}
+private final class ManagedProducerObserver: @unchecked Sendable {
+    private let lock = NSLock()
+    private let root: PublicationFixtureRoot
+    private let target: ManagedPublicationBoundary?
+    private var info: ManagedProducerInfo
+    private var held = false
+    init(root: PublicationFixtureRoot, info: ManagedProducerInfo, target: ManagedPublicationBoundary?) throws {
+        self.root = root; self.info = info; self.target = target
+        try root.writeProducer(JSONEncoder().encode(info))
+    }
+    func syncCount() -> Int { lock.lock(); defer { lock.unlock() }; return info.successfulPublicationSyncs }
+    func observe(_ boundary: ManagedPublicationBoundary, _ operation: UUID) {
+        lock.lock()
+        if info.operationID == nil { info.operationID = operation }
+        if boundary == .directorySynced { info.successfulPublicationSyncs += 1 }
+        let selected = info.operationID == operation && boundary == target && !held
+        if selected { held = true }
+        let snapshot = info
+        lock.unlock()
+        do { try root.writeProducer(JSONEncoder().encode(snapshot)) }
+        catch { FileHandle.standardError.write(Data("C2_MANAGED_OBSERVER_FAILED\n".utf8)); exit(1) }
+        if selected {
+            FileHandle.standardOutput.write(Data("C2_MANAGED_READY \(boundary.rawValue)\n".utf8))
+            // Real boundary, owned CHILD only. Parent records READY then SIGKILLs
+            // this exact PID; no invented after-return transaction checkpoint.
+            _ = try? FileHandle.standardInput.read(upToCount: 1)
+        }
+    }
+}
+private struct ManagedOperationFact: Codable {
+    let operationID: UUID
+    let attemptID: UUID
+    let state: String
+    let recordingID: UUID?
+    let copyID: UUID?
+}
+private struct ManagedFixtureResult: Codable {
+    let version: Int
+    let libraryID: LibraryID
+    let status: String
+    let sourceStarts: Int
+    let registeredRecords: Int
+    let registeredCopies: Int
+    let completeFiles: Int
+    let uniqueCompleteInodes: Int
+    let allBytesMatch: Bool
+    let titlePreserved: Bool
+    let successfulPublicationSyncs: Int
+    let operations: [ManagedOperationFact]
+}
+private enum ManagedPublicationFixture {
+    static func run(_ args: [String]) async -> Int32 {
+        let acquired: (PublicationFixtureRoot, PublicationFixtureRequest)
+        do {
+            acquired = try PublicationFixtureRoot.acquire(args)
+            guard acquired.1.mode == .asyncCriticalSection, acquired.1.scenario != .getterReentry else { throw PublicationFixtureFailure.invalidFixture }
+        } catch { FileHandle.standardError.write(Data("C2_PUBLICATION_REFUSED\n".utf8)); return 78 }
+        let (root, request) = acquired
+        do {
+            let result: ManagedFixtureResult
+            if request.scenario.recovery { result = try await recover(root) }
+            else { result = try await produce(root, request) }
+            try root.writeResult(JSONEncoder().encode(result), name: request.scenario == .recover1 ? "recovery-1.json" : (request.scenario == .recover2 ? "recovery-2.json" : "result.json"))
+            print("C2_MANAGED status=\(result.status)")
+            return 0 // status pending is NOT registered/success.
+        } catch { FileHandle.standardError.write(Data("C2_MANAGED_FAILED\n".utf8)); return 1 }
+    }
+    private static func entries() -> [RecordingEntry] {
+        (1...2).map { .init(index: String($0), originalName: "synthetic-publication-\($0)", recordedTime: "20260101000000", byteCount: 73) }
+    }
+    private static let serial = "SYNTHETIC-C1-PUBLICATION-EXPERIMENT"
+    private static func produce(_ root: PublicationFixtureRoot, _ request: PublicationFixtureRequest) async throws -> ManagedFixtureResult {
+        let reference = try ManagedLibraryRoot(location: root.location.appendingPathComponent("library"), libraryID: LibraryID())
+        let library = try await KoeLibrary.open(.createNew(reference))
+        let bytes = try DownloadSyntheticOgg.exactSize(73), session = SessionContext(generation: UUID(), identity: .verifiedSerial(serial),
+            firmware: .init(advertisementVersion: "0.2.5", deviceInformationVersion: "0.2.5"))
+        let sessions = SessionStub(context: session), records = entries(), trace = PublicationTrace()
+        let reused = request.scenario == .crashReuseBeforeDiscard
+        var inventory: [CandidateCopy] = []
+        if reused {
+            // Actual P1 Queue/FileStore seed; never manually place an alleged
+            // producer crash file. Register its real complete bytes with a title.
+            let source = try PublicationSource(bytes: bytes, trace: PublicationTrace())
+            let seed = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: reference).audioDirectory))
+            let selected = DownloadRequest(session: session, entry: records[0], candidate: .none)
+            let id = try await seed.enqueue(selected), stream = await seed.events(for: id)
+            try await seed.start()
+            var saved: LocalCopy?
+            for try await event in stream { if case .finished(let report) = event, case .saved(let copy) = report.download { saved = copy } }
+            await seed.shutdown()
+            guard let saved else { await library.close(); throw PublicationFixtureFailure.setup }
+            let copy = LibraryCopy(id: CopyID(), relativePath: try ManagedRelativePath("audio/" + saved.location.lastPathComponent), byteCount: saved.byteCount, sha256: saved.contentDigest, evidence: .p1StrictOgg)
+            _ = try await library.registerCompleteCopy(.init(operationID: OperationID(), attemptID: AttemptID(), recordingID: RecordingID(),
+                source: .init(id: SourceID(), verifiedSerial: serial, originalName: records[0].originalName, recordedTime: records[0].recordedTime, byteCount: 73),
+                copy: copy, title: "synthetic-preserved-title"))
+            inventory = [.init(sourceIdentity: session.identity, location: saved.location, entry: records[0], state: .verified, contentDigest: saved.contentDigest)]
+        }
+        let listing = RecordingListing(sessions: sessions, adapter: PublicationListingWire(entries: records), inventory: SuppliedCandidateInventory(inventory))
+        _ = try await listing.refresh()
+        var choices = [try await listing.prepareSelection(records[0], forceDownload: reused)]
+        if request.scenario.boundary == nil { choices.append(try await listing.prepareSelection(records[1])) }
+        let observer = try ManagedProducerObserver(root: root, info: .init(version: 1, libraryID: reference.libraryID, reuse: reused, operationID: nil), target: request.scenario.boundary)
+        let policy = DownloadRegistrationPolicy(library: library, selections: choices, sessions: sessions, lists: listing,
+            observer: { stage, operation in observer.observe(stage, operation) })
+        let done = PublicationLatch(), preparedGate = PublicationLatch(), releaseGate = PublicationLatch(), registrationGate = PublicationLatch(), afterStore = PublicationLatch()
+        let probe = DownloadPublicationProbe(synchronous: { phase, context in trace.note(phase, context: context, cancellation: request.scenario.cancellation) }, asynchronous: { phase, context in
+            let first = context.request.entry.originalName.hasSuffix("-1")
+            if first && phase == .prepared && request.scenario == .cancelReceipt { preparedGate.release(); await releaseGate.wait() }
+            if first && phase == .beforeResult && (request.scenario == .cancelRegistration || request.scenario == .heldDatabase) { registrationGate.release(); await releaseGate.wait() }
+            if first && phase == .afterResult && request.scenario == .heldDatabase { afterStore.release() }
+            if phase == .queueSettled {
+                if context.report?.registration?.permitsContinuation == false || request.scenario.cancellation || context.request.entry.originalName.hasSuffix("-2") { done.release() }
+                if request.scenario.boundary != nil { done.release() }
+            }
+        })
+        let queue = DownloadQueue(source: try PublicationSource(bytes: bytes, trace: trace), directory: try DownloadDirectory(root: LibraryLayout(root: reference).audioDirectory), publicationProbe: probe, managedPolicy: policy)
+        let hold = PublicationDatabaseHold()
+        let controller = Task {
+            if request.scenario == .cancelReceipt || request.scenario == .cancelRegistration {
+                if request.scenario == .cancelReceipt { await preparedGate.wait() } else { await registrationGate.wait() }
+                let cancellation = Task { await queue.cancelRemaining() }
+                await trace.cancelObserved.wait(); _ = await queue.snapshot()
+                releaseGate.release(); await cancellation.value
+            } else if request.scenario == .heldDatabase {
+                await registrationGate.wait()
+                do { try hold.begin(LibraryLayout(root: reference).databaseLocation); trace.held() }
+                catch { trace.problem("databaseHoldSetupFailed"); releaseGate.release(); return }
+                releaseGate.release(); await afterStore.wait(); hold.release()
+            }
+        }
+        do {
+            for choice in choices { _ = try await queue.enqueue(.init(session: choice.session, entry: choice.entry, candidate: choice.candidate, forceDownload: choice.forceDownload)) }
+            try await queue.start(); await done.wait(); await controller.value; await queue.shutdown()
+            // No local retry/reconcile here: a failed registration must remain
+            // paused in the report, not be silently turned into final success.
+            if request.scenario == .heldDatabase && !trace.databaseWasHeld() { throw PublicationFixtureFailure.setup }
+            let snapshots = await queue.snapshot(), observed = try await facts(library: library, reference: reference, bytes: bytes, reuse: reused)
+            let pending = snapshots.items.contains { item in item.state == .failed }
+            var registrationPending = false
+            for item in snapshots.items where item.state == .saved {
+                if await queue.managedRegistration(for: item.id)?.permitsContinuation != true { registrationPending = true }
+            }
+            await library.close()
+            let status = pending || registrationPending ? "pending" : (snapshots.items.contains { $0.state == .cancelled } ? "cancelled" : "registered")
+            return .init(version: 1, libraryID: reference.libraryID, status: status, sourceStarts: trace.startCount(),
+                registeredRecords: observed.records, registeredCopies: observed.copies, completeFiles: observed.files, uniqueCompleteInodes: observed.inodes,
+                allBytesMatch: observed.bytes, titlePreserved: observed.title, successfulPublicationSyncs: observer.syncCount(), operations: [])
+        } catch { releaseGate.release(); preparedGate.release(); registrationGate.release(); afterStore.release(); hold.release(); controller.cancel(); await queue.shutdown(); await library.close(); throw error }
+    }
+    private struct Facts { let records: Int; let copies: Int; let files: Int; let inodes: Int; let bytes: Bool; let title: Bool }
+    private static func facts(library: KoeLibrary, reference: ManagedLibraryRoot, bytes: Data, reuse: Bool) async throws -> Facts {
+        var recordingIDs = Set<RecordingID>(), copyIDs = Set<CopyID>(), title = true
+        for entry in entries() {
+            let candidates = try await library.candidates(matching: .init(id: SourceID(), verifiedSerial: serial, originalName: entry.originalName, recordedTime: entry.recordedTime, byteCount: 73))
+            for candidate in candidates {
+                recordingIDs.insert(candidate.recordingID); copyIDs.insert(candidate.copy.id)
+                if reuse {
+                    let value = try await library.recording(candidate.recordingID)
+                    title = title && value?.registration.title == "synthetic-preserved-title"
+                }
+            }
+        }
+        let path = LibraryLayout(root: reference).audioDirectory, fd = Darwin.open(path.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PublicationFixtureFailure.setup }; defer { Darwin.close(fd) }
+        let names = try FileManager.default.contentsOfDirectory(atPath: path.path)
+        var nodes = Set<String>(), valid = true, files = 0
+        for name in names {
+            let input = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard input >= 0 else { valid = false; continue }
+            let file = FileHandle(fileDescriptor: input, closeOnDealloc: true)
+            var info = stat()
+            if fstat(input, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 73 {
+                let actual = try file.read(upToCount: 74) ?? Data()
+                valid = valid && actual == bytes; files += 1; nodes.insert("\(info.st_dev):\(info.st_ino)")
+            } else { valid = false }
+            try? file.close()
+        }
+        return .init(records: recordingIDs.count, copies: copyIDs.count, files: files, inodes: nodes.count, bytes: valid, title: title)
+    }
+    private static func recover(_ root: PublicationFixtureRoot) async throws -> ManagedFixtureResult {
+        let info = try JSONDecoder().decode(ManagedProducerInfo.self, from: root.readProducer())
+        guard info.version == 1 else { throw PublicationFixtureFailure.invalidFixture }
+        let reference = try ManagedLibraryRoot(location: root.location.appendingPathComponent("library"), libraryID: info.libraryID)
+        let library = try await KoeLibrary.open(.openExisting(reference))
+        do {
+            let values = try await DownloadRegistrationHandoff(library: library).reconcile()
+            let raw = try await facts(library: library, reference: reference, bytes: DownloadSyntheticOgg.exactSize(73), reuse: info.reuse)
+            await library.close()
+            return .init(version: 1, libraryID: info.libraryID, status: "reconciled", sourceStarts: 0, registeredRecords: raw.records, registeredCopies: raw.copies,
+                completeFiles: raw.files, uniqueCompleteInodes: raw.inodes, allBytesMatch: raw.bytes, titlePreserved: raw.title, successfulPublicationSyncs: info.successfulPublicationSyncs,
+                operations: values.map { .init(operationID: $0.operationID.rawValue, attemptID: $0.attemptID.rawValue, state: $0.state.rawValue,
+                    recordingID: $0.registered?.registration.recordingID.rawValue, copyID: $0.registered?.registration.copy.id.rawValue) })
+        } catch { await library.close(); throw error }
     }
 }
 #endif

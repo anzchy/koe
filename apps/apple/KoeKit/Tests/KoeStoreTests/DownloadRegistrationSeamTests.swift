@@ -134,16 +134,16 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
     @Test func aDurableReceiptCannotLoseItsActualCompletePartWhenCancellationReentersPreparedAwait() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)
-        let adapter = DownloadRegistrationAdapter(library: library, selection: choices[0], sessions: sessions, lists: lists)
+        let adapter = DownloadRegistrationPolicy(library: library, selection: choices[0], sessions: sessions, lists: lists)
         let source = R3Source(), gate = R3Gate(), journal = R3Journal()
         let probe = DownloadPublicationProbe(synchronous: { phase, context in journal.emit(phase, context) }, asynchronous: { phase, context in
-            await adapter.observe(phase, context)
+            // Managed policy already acknowledged this boundary; observer only gates.
             if phase == .prepared {
                 journal.emit(.prepared, context) // occurrence2: real receipt callback completed
                 try? await gate.wait()
             }
         })
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe)
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe, managedPolicy: adapter)
         do {
             _ = try await queue.enqueue(r3Request(choices[0])); try await queue.start()
             let attempt = try #require(await source.attempts().first)
@@ -168,14 +168,13 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)
         let batch = BatchID()
-        let first = DownloadRegistrationAdapter(library: library, selection: choices[0], sessions: sessions, lists: lists, batchID: batch)
-        let second = DownloadRegistrationAdapter(library: library, selection: choices[1], sessions: sessions, lists: lists, batchID: batch)
+        let first = DownloadRegistrationPolicy(library: library, selection: choices[0], sessions: sessions, lists: lists, batchID: batch)
+        let second = DownloadRegistrationPolicy(library: library, selection: choices[1], sessions: sessions, lists: lists, batchID: batch)
         let source = R3Source(), journal = R3Journal()
         let probe = DownloadPublicationProbe(asynchronous: { phase, context in
-            let adapter = context.request.entry.originalName == choices[0].entry.originalName ? first : second
-            await adapter.observe(phase, context); journal.emit(phase, context)
+            journal.emit(phase, context)
         })
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe)
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe, managedPolicy: DownloadRegistrationPolicyRouter([first, second]))
         do {
             _ = try await queue.enqueue(r3Request(choices[0])); _ = try await queue.enqueue(r3Request(choices[1]))
             try await queue.start(); let attempt = try #require(await source.attempts().first)
@@ -198,16 +197,16 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
     @Test func lastPublicationCheckCannotFollowAReplacedManagedAudioRootEvenForTheSamePartInode() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)
-        let adapter = DownloadRegistrationAdapter(library: library, selection: choices[0], sessions: sessions, lists: lists)
+        let adapter = DownloadRegistrationPolicy(library: library, selection: choices[0], sessions: sessions, lists: lists)
         let source = R3Source(), journal = R3Journal(), gate = R3Gate()
         let probe = DownloadPublicationProbe(asynchronous: { phase, context in
-            await adapter.observe(phase, context); journal.emit(phase, context)
+            journal.emit(phase, context)
             if phase == .prepared { try? await gate.wait() }
         })
         let audio = LibraryLayout(root: fixture.root).audioDirectory
         let moved = fixture.root.location.appendingPathComponent("audio-moved-synthetic")
         let outside = fixture.sandbox.appendingPathComponent("outside-synthetic-audio")
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: audio), publicationProbe: probe)
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: audio), publicationProbe: probe, managedPolicy: adapter)
         var swapped = false
         func restoreRoot() throws {
             if swapped {
@@ -247,11 +246,11 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
     @Test func aMintedSelectionMustBeFreshlyReverifiedRatherThanTrustingSourceUnchangedFlag() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)
-        let adapter = DownloadRegistrationAdapter(library: library, selection: choices[0], sessions: sessions, lists: lists)
+        let adapter = DownloadRegistrationPolicy(library: library, selection: choices[0], sessions: sessions, lists: lists)
         let source = R3Source(), journal = R3Journal()
         let probe = DownloadPublicationProbe(synchronous: { phase, context in journal.emit(phase, context) },
-            asynchronous: { phase, context in await adapter.observe(phase, context) })
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe)
+            asynchronous: { _, _ in })
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe, managedPolicy: adapter)
         let old = choices[0].session
         await sessions.replace(.init(generation: UUID(), identity: old.identity, firmware: old.firmware))
         _ = try await queue.enqueue(r3Request(choices[0])); do { try await queue.start() } catch {}
@@ -266,11 +265,11 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
     @Test func managedRequestMustNotStartAfterItsExistingLibraryRootDisappears() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)
-        let adapter = DownloadRegistrationAdapter(library: library, selection: choices[0], sessions: sessions, lists: lists)
+        let adapter = DownloadRegistrationPolicy(library: library, selection: choices[0], sessions: sessions, lists: lists)
         let source = R3Source(), journal = R3Journal()
         let probe = DownloadPublicationProbe(synchronous: { phase, context in journal.emit(phase, context) },
-            asynchronous: { phase, context in await adapter.observe(phase, context) })
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe)
+            asynchronous: { _, _ in })
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: fixture.root).audioDirectory), publicationProbe: probe, managedPolicy: adapter)
         let moved = fixture.sandbox.appendingPathComponent("moved-synthetic-managed-root")
         try FileManager.default.moveItem(at: fixture.root.location, to: moved)
         _ = try await queue.enqueue(r3Request(choices[0])); do { try await queue.start() } catch {}

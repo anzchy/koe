@@ -28,6 +28,7 @@ public final class DownloadReception {
     private var allBytesAt: Duration?
     private var saved: LocalCopy?
     private var prepared: DownloadPreparedPublication?
+    private var managedFinalized = false
 
     public init(request: DownloadRequest, directory: DownloadDirectory, at: Duration = .zero, timing: DownloadTiming = DownloadTiming()) throws {
         guard request.entry.byteCount > 0, request.entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw DownloadIssue.invalidSize }
@@ -105,6 +106,26 @@ public final class DownloadReception {
             return copy
         } catch let issue as DownloadIssue { try reject(issue) }
         catch { try reject(.storageFailure) }
+    }
+
+    public func publishManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
+                               permit: ManagedDownloadPermit, at time: Duration) throws -> ManagedPhysicalPublication {
+        do {
+            try checkTime(at: time)
+            guard let file, prepared != nil, saved == nil else { throw DownloadIssue.missingCompletion }
+            let physical = try file.publishManaged(material, plan: plan, permit: permit)
+            saved = physical.copy; return physical
+        } catch ManagedPublicationWriteFailure.physicalSaved(let physical) {
+            saved = physical.copy; throw ManagedPublicationWriteFailure.physicalSaved(physical)
+        } catch let issue as DownloadIssue { try reject(issue) }
+        catch { try reject(.storageFailure) }
+    }
+    public func finalizeManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan, permit: ManagedDownloadPermit) throws {
+        guard saved != nil else { throw DownloadIssue.stateUnknown }
+        if managedFinalized { return }
+        guard let file else { throw DownloadIssue.stateUnknown }
+        try file.finalizeManaged(material, plan: plan, permit: permit)
+        self.file = nil; prepared = nil; managedFinalized = true
     }
 
     private func consume(_ frame: Frame, at time: Duration) throws {

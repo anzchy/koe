@@ -9,6 +9,11 @@ public struct DownloadDirectory: Sendable {
     public let root: URL
     public let fault: DownloadDiskFault
     var experimentRetainsPrepared = false
+    var managedAuthority: ManagedPublicationDirectory?
+    func forManaged(_ authority: ManagedPublicationDirectory) throws -> Self {
+        guard authority.matches(root) else { throw DownloadIssue.storageFailure }
+        var value = self; value.managedAuthority = authority; return value
+    }
     func forExperiment(_ mode: DownloadHandoffExperimentMode?) -> Self {
         var value = self; value.experimentRetainsPrepared = mode != nil; return value
     }
@@ -34,6 +39,7 @@ public struct DownloadPreparedPublication: Sendable {
     public let inode: UInt64
     public let disposition: DownloadPreparedDisposition
     fileprivate let owner: UUID
+    public var identifier: UUID { owner }
     fileprivate init(partial: LocalCopy, destination: URL, device: UInt64, inode: UInt64,
                      disposition: DownloadPreparedDisposition, owner: UUID) {
         self.partialLocation = partial.location; self.byteCount = partial.byteCount; self.contentDigest = partial.contentDigest
@@ -59,15 +65,20 @@ final class DownloadStagingFile {
         partial = directory.root.appendingPathComponent(".partial-\(token)")
         destination = directory.root.appendingPathComponent("recording-\(token).ogg")
         do {
-            try FileManager.default.createDirectory(at: directory.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let attributes = try FileManager.default.attributesOfItem(atPath: directory.root.path)
-            guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw DownloadIssue.storageFailure }
-            let fd = open(partial.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            let fd: Int32
+            if let authority = directory.managedAuthority {
+                fd = try authority.create(partial.lastPathComponent)
+            } else {
+                try FileManager.default.createDirectory(at: directory.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let attributes = try FileManager.default.attributesOfItem(atPath: directory.root.path)
+                guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw DownloadIssue.storageFailure }
+                fd = open(partial.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            }
             guard fd >= 0 else { throw DownloadIssue.storageFailure }
             handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } catch { throw DownloadIssue.storageFailure }
     }
-    deinit { try? handle.close(); if !published && !experimentRetained { try? FileManager.default.removeItem(at: partial) } }
+    deinit { if !published && !experimentRetained { removeIncompleteOwnedName() }; try? handle.close() }
     func read(offset: UInt64, count: Int) throws -> Data {
         do { try handle.seek(toOffset: offset); return try handle.read(upToCount: count) ?? Data() }
         catch { throw DownloadIssue.storageFailure }
@@ -78,9 +89,17 @@ final class DownloadStagingFile {
         do { try handle.seek(toOffset: offset); try handle.write(contentsOf: data); written += data.count }
         catch { throw DownloadIssue.storageFailure }
     }
+    private func removeIncompleteOwnedName() {
+        if let authority = directory.managedAuthority {
+            var object = stat()
+            if fstat(handle.fileDescriptor, &object) == 0 {
+                try? authority.unlinkOwned(partial.lastPathComponent, expectedDevice: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino))
+            }
+        } else { try? FileManager.default.removeItem(at: partial) }
+    }
     func discard() {
+        if !experimentRetained { removeIncompleteOwnedName() }
         try? handle.close()
-        if !experimentRetained { try? FileManager.default.removeItem(at: partial) }
     }
 
     func finish(request: DownloadRequest) throws -> LocalCopy {
@@ -91,7 +110,7 @@ final class DownloadStagingFile {
         do { try handle.synchronize() } catch { throw DownloadIssue.storageFailure }
         let fresh = try inspect(partial)
         guard fresh.byteCount == request.entry.byteCount else { throw DownloadIssue.invalidTransfer }
-        if request.forceDownload {
+        if request.forceDownload && directory.managedAuthority == nil {
             let candidates: [CandidateCopy]
             switch request.candidate {
             case .none: candidates = []
@@ -118,12 +137,14 @@ final class DownloadStagingFile {
     }
     private func material(_ fresh: LocalCopy, disposition: DownloadPreparedDisposition) throws -> DownloadPreparedPublication {
         var object = stat(), named = stat()
-        guard fstat(handle.fileDescriptor, &object) == 0, lstat(partial.path, &named) == 0,
+        if let authority = directory.managedAuthority { named = try authority.object(partial.lastPathComponent) }
+        else { guard lstat(partial.path, &named) == 0 else { throw DownloadIssue.storageFailure } }
+        guard fstat(handle.fileDescriptor, &object) == 0,
               object.st_mode & S_IFMT == S_IFREG, named.st_mode & S_IFMT == S_IFREG,
               object.st_dev == named.st_dev, object.st_ino == named.st_ino else { throw DownloadIssue.storageFailure }
         // Prototype ownership starts only after actual strict complete material
         // exists and before any Queue suspension. Never inferred for plain probes.
-        experimentRetained = directory.experimentRetainsPrepared
+        experimentRetained = directory.experimentRetainsPrepared || directory.managedAuthority != nil
         return DownloadPreparedPublication(partial: fresh, destination: destination,
             device: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino), disposition: disposition, owner: owner)
     }
@@ -158,25 +179,71 @@ final class DownloadStagingFile {
     }
 
     private func inspect(_ url: URL) throws -> LocalCopy {
+        if let authority = directory.managedAuthority {
+            guard authority.matches(url.deletingLastPathComponent()) else { throw DownloadIssue.storageFailure }
+            return try authority.inspect(url.lastPathComponent)
+        }
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { throw DownloadIssue.storageFailure }
-        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? input.close() }
-        var before = stat()
-        guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
-              before.st_size > 0, before.st_size <= 128 * 1024 * 1024 else { throw DownloadIssue.invalidSize }
-        try DownloadOgg.validate { try input.read(upToCount: $0) ?? Data() }
-        try input.seek(toOffset: 0)
-        var hash = SHA256()
-        while let chunk = try input.read(upToCount: 65536), !chunk.isEmpty { hash.update(data: chunk) }
-        var after = stat(), path = stat()
-        guard fstat(fd, &after) == 0, lstat(url.path, &path) == 0,
-              before.st_ino == after.st_ino, after.st_ino == path.st_ino, after.st_dev == path.st_dev,
-              before.st_size == after.st_size, before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-              path.st_mode & S_IFMT == S_IFREG else { throw DownloadIssue.storageFailure }
-        return LocalCopy(location: url, byteCount: UInt64(after.st_size),
-            contentDigest: hash.finalize().map { String(format: "%02x", $0) }.joined())
+        return try downloadInspectFile(fd: fd, location: url) {
+            var path = stat(); guard lstat(url.path, &path) == 0 else { throw DownloadIssue.storageFailure }; return path
+        }
+    }
+    func publishManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
+                        permit: ManagedDownloadPermit) throws -> ManagedPhysicalPublication {
+        guard let authority = directory.managedAuthority, material.owner == owner, plan.materialID == owner,
+              plan.permitID == permit.id, plan.operationID == permit.operationID, plan.attemptID == permit.attemptID else { throw DownloadIssue.staleAttempt }
+        try authority.validateNow()
+        let part = try authority.object(partial.lastPathComponent)
+        guard part.st_nlink == 1, UInt64(truncatingIfNeeded: part.st_dev) == material.device, UInt64(part.st_ino) == material.inode,
+              try inspect(partial) == material.validatedPart else { throw DownloadIssue.storageFailure }
+        switch plan.disposition {
+        case .reuseVerifiedOriginal(let original):
+            try plan.validateOriginal?()
+            guard authority.matches(original.location.deletingLastPathComponent()), try inspect(original.location) == original,
+                  original.byteCount == material.byteCount, original.contentDigest == material.contentDigest else { throw DownloadIssue.storageFailure }
+            let physical = ManagedPhysicalPublication(copy: original, directorySynced: false)
+            do { try authority.synchronize(); permit.observe(.directorySynced) }
+            catch { throw ManagedPublicationWriteFailure.physicalSaved(physical) }
+            return ManagedPhysicalPublication(copy: original, directorySynced: true)
+        case .publishNew:
+            guard directory.fault != .publishFailure else { throw DownloadIssue.storageFailure }
+            permit.observe(.beforePublication)
+            try authority.link(partial.lastPathComponent, destination.lastPathComponent)
+            published = true; try? handle.close()
+            permit.observe(.linkedBeforeUnlink)
+            let physical = ManagedPhysicalPublication(copy: LocalCopy(location: destination, byteCount: material.byteCount,
+                contentDigest: material.contentDigest), directorySynced: false)
+            do { try authority.synchronize(); permit.observe(.directorySynced) }
+            catch { throw ManagedPublicationWriteFailure.physicalSaved(physical) }
+            return ManagedPhysicalPublication(copy: physical.copy, directorySynced: true)
+        }
+    }
+    func finalizeManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
+                         permit: ManagedDownloadPermit) throws {
+        guard let authority = directory.managedAuthority, material.owner == owner, plan.materialID == owner,
+              plan.permitID == permit.id else { throw DownloadIssue.staleAttempt }
+        try authority.validateNow()
+        switch plan.disposition {
+        case .reuseVerifiedOriginal(let original):
+            permit.observe(.reuseBeforeDiscard)
+            try plan.validateOriginal?()
+            guard try inspect(original.location) == original else { throw DownloadIssue.storageFailure }
+        case .publishNew:
+            guard try inspect(destination).contentDigest == material.contentDigest else { throw DownloadIssue.storageFailure }
+            let target = try authority.object(destination.lastPathComponent), part = try authority.object(partial.lastPathComponent)
+            guard target.st_dev == part.st_dev, target.st_ino == part.st_ino, target.st_nlink == 2, part.st_nlink == 2 else { throw DownloadIssue.storageFailure }
+        }
+        // Only this live owner's committed, freshly revalidated redundant name.
+        // No scanning, abandoned-file cleanup or deletion API (C6 remains separate).
+        guard try inspect(partial) == material.validatedPart else { throw DownloadIssue.storageFailure }
+        permit.observe(.beforeTemporaryUnlink)
+        if case .reuseVerifiedOriginal(let original) = plan.disposition {
+            try plan.validateOriginal?()
+            guard try inspect(original.location) == original else { throw DownloadIssue.storageFailure }
+        }
+        try authority.unlinkOwned(partial.lastPathComponent, expectedDevice: material.device, inode: material.inode)
+        try authority.synchronize()
     }
     private func sameBytes(_ first: URL, _ second: URL) throws -> Bool {
         let firstFD = open(first.path, O_RDONLY | O_NOFOLLOW)
