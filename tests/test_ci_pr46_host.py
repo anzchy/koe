@@ -146,7 +146,7 @@ class PR46AppleEntryTests(unittest.TestCase):
 
 class PR46ShellApplicabilityTests(unittest.TestCase):
     """Run the actual shell with synthetic tools; never execute native Swift."""
-    def run_case(self, source_kind, bootstrap=True, helper_code=0):
+    def run_case(self, source_kind, bootstrap=True, helper_code=0, *, retention='absent', query_dependency=None):
         import subprocess
         root_repo=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp:
@@ -154,12 +154,26 @@ class PR46ShellApplicabilityTests(unittest.TestCase):
             spec=importlib.util.spec_from_file_location('pr46_legacy_fixture',root_repo/'tests/test_ci_workflow.py')
             legacy=importlib.util.module_from_spec(spec);spec.loader.exec_module(legacy)
             environment,calls=legacy.AppleScriptOrchestrationTests().fixture(root)
-            ci=root/'ci';ci.mkdir()
-            for name in ('apple_ci.sh','verify_package_locks.py','replay_summary.py','verify_swift_execution.py'):
+            # Keep the production relative layout: apple_ci.sh locates the real
+            # retention query through tools/ci/../../.agents. Every copy stays
+            # inside this TemporaryDirectory, including its import closure.
+            ci=root/'tools/ci';ci.mkdir(parents=True)
+            for name in ('apple_ci.sh','verify_package_locks.py','replay_summary.py','verify_swift_execution.py',
+                         'native_package_graph.py','prepare_pr46_host.py'):
                 (ci/name).write_bytes((root_repo/'tools/ci'/name).read_bytes())
-            if bootstrap:(ci/'prepare_pr46_host.py').write_text('# synthetic prerequisite adapter; not a native host')
-            if bootstrap=='symlink':
-                (ci/'prepare_pr46_host.py').unlink();(ci/'prepare_pr46_host.py').symlink_to(ci/'apple_ci.sh')
+            scripts=root/'.agents/skills/koe-delegator/scripts';scripts.mkdir(parents=True)
+            for name in ('check.py','preflight.py'):
+                (scripts/name).write_bytes((root_repo/'.agents/skills/koe-delegator/scripts'/name).read_bytes())
+            if query_dependency=='missing':(ci/'native_package_graph.py').unlink()
+            elif query_dependency=='damaged':(ci/'native_package_graph.py').write_text('raise ImportError("synthetic damaged query dependency")\n')
+            elif query_dependency is not None:raise ValueError('unknown query dependency fixture')
+            if retention not in ('absent','present','missing-source','undeclared'):raise ValueError('unknown retention fixture')
+            if retention in ('present','missing-source'):
+                with (root/'apps/apple/KoeKit/Package.swift').open('a') as stream:
+                    stream.write('\n.executableTarget(name: "RetentionProcessHarness", dependencies: [])\n')
+            if retention in ('present','undeclared'):
+                helper=root/'apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift'
+                helper.parent.mkdir(parents=True);helper.write_text('// isolated synthetic input; never compiled\n')
             for index,name in enumerate(host.INPUTS):
                 path=root/name
                 if source_kind=='absent' or (source_kind=='partial' and index==1) or (source_kind=='partial-host' and index==0):continue
@@ -170,14 +184,26 @@ class PR46ShellApplicabilityTests(unittest.TestCase):
                     path.symlink_to(target)
                 else:path.write_text('synthetic tracked input')
             # Approved interpreter adapter avoids the unrelated system Python
-            # SDK locator. Only the prerequisite is mocked; other Python gates
-            # run their actual code and original privacy/replay controls.
+            # SDK locator. The host CLI alone is mocked; its module remains a
+            # real importable dependency of check.py. Retention queries execute
+            # the copied production source with the actual dependency closure.
+            # Missing/linked bootstrap controls are injected AFTER that query:
+            # this dependency is needed during import, but must be unsafe at
+            # the later host guard being tested. No earlier import failure can
+            # stand in for that guard.
             adapter=root/'bin/python3'
-            adapter.write_text('#!'+sys.executable+'\nimport os,sys,json\n'
+            adapter.write_text('#!'+sys.executable+'\nimport os,sys,json,subprocess\nfrom pathlib import Path\n'
+                'if "--requires-retention-helper" in sys.argv:\n'
+                ' code=subprocess.call([sys.executable,"-B",*sys.argv[1:]])\n'
+                ' with open('+repr(str(calls))+',"a") as stream:stream.write(json.dumps(["retention-query",code])+"\\n")\n'
+                ' if code in (0,3) and '+repr(bootstrap in (False,'symlink'))+':\n'
+                '  bootstrap=Path('+repr(str(ci/'prepare_pr46_host.py'))+');bootstrap.unlink()\n'
+                +('  bootstrap.symlink_to('+repr(str(ci/'apple_ci.sh'))+')\n' if bootstrap=='symlink' else '')+
+                ' raise SystemExit(code)\n'
                 'if len(sys.argv)>1 and sys.argv[1].endswith("prepare_pr46_host.py"):\n'
                 ' with open('+repr(str(calls))+',"a") as stream:stream.write(json.dumps(["pr46-bootstrap"])+"\\n")\n'
                 ' raise SystemExit('+str(helper_code)+')\n'
-                'os.execv('+repr(sys.executable)+',['+repr(sys.executable)+',*sys.argv[1:]])\n')
+                'os.execv('+repr(sys.executable)+',['+repr(sys.executable)+',"-B",*sys.argv[1:]])\n')
             adapter.chmod(0o700)
             process=subprocess.run(['bash',str(ci/'apple_ci.sh'),'macos'],cwd=root,env=environment,capture_output=True,text=True)
             rows=[json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []

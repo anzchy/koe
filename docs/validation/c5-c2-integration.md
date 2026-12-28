@@ -30,3 +30,23 @@
 - **未执行：** 新增 `RetentionC2IntegrationTests` 的 3 项 Swift 控制、真实 SQLite/子进程组合验证、Swift/GRDB resolve、完整 Kit/CLI/Probe/Python/skills 回归、App/iOS 构建、目标 26 CI 与独立增量双审。由 root 在应用候选后串行调度。现有冲突造成的 SyntaxError 不计行为 RED，也未据此宣称测试通过。
 
 原 C5/C2 各自的已验收结果仅作来源；不能替代本组合验证。父 Spec 真机端到端、设备/凭据操作与 #37 字面负例结案均不在本轮证据范围。未 stage、提交、完成合并或更新 PR。
+
+## R3：隔离 shell 夹具依赖修复
+
+任务 `C5-PR45-FIXTURE-R3`，固定起点 `06e83476fe9ed64eaeed0266f46d94d5df5a8bea`。上文为此前候选交接时的历史状态；root 随后已应用精确 checker 补丁并完成合并。
+
+**root 提供的既有实测来源：** 在该提交、macOS 27.0.1 / Xcode 27.3 / iOS SDK 27.3 上，skills 257、Kit 356（Kit 220、Store 136，含新增 3 项集成控制）、CLI 15、Probe 180、回放 9、App 构建、iOS 共享编译、安全与凭据检查通过。两套真实 helper 已构建，RetentionProcessHarness 的 build 回执不计入 Swift 测试数。完整 Python 283 中 3 项失败、0 skip，故该次 auto profile 整体仍为 **FAILED**。这些是 root 的旧提交证据，本轮未重跑，也不是目标 26 CI 结果。
+
+本轮实施者在固定起点独立重跑 `PR46ShellApplicabilityTests`：4 项中 3 项真实失败，均与 retention 查询提前阻断有关；其中 helper 失败控制尚未到达 `pr46-bootstrap`。已有输入故障控制的早期退出不能据此算作 host 守卫证明。
+
+仅测试 setup 作以下修正，生产守卫、shell、`.agents`、manifest/lock 与 Swift 源码均未修改：
+
+1. 将隔离脚本从临时根的 `ci/` 移至正确的 `tools/ci/`，使生产相对路径留在同一个 TemporaryDirectory 内。
+2. 原 4 个 CI 文件继续复制，增加真实 `native_package_graph.py`、`prepare_pr46_host.py`，并在隔离 `.agents/skills/koe-delegator/scripts/` 复制真实 `check.py` 和 `preflight.py`，组成当前查询所需的最小模块闭包。正常场景的 bootstrap 不再是仅有注释的假模块。
+3. 仍仅隔离 PR46 helper CLI 的原生执行；retention 查询通过授权 Python 运行上述真实源码，直接传递返回值，并记录查询的 0/3/失败结果。Python 子进程禁写字节码缓存。
+4. 对 bootstrap 缺失或符号链接的控制，先让真实查询完成，再于后续 host 守卫之前注入故障。原因是同一模块也是 checker 的导入依赖；新增控制明确要求 `PR46_HOST_BOOTSTRAP_REQUIRED`，不能用查询导入失败替代它。
+5. 新增 5 项配对控制：无 retention 目标与存在目标的 3/0 分流及 helper 顺序；声明缺少源码/源码缺少声明；查询依赖缺失/损坏；bootstrap 缺失/链接；host 输入不完整/链接。查询故障须在 host 前失败关闭，host 故障须先通过真实查询后到达对应守卫。
+
+**本轮定向 Python 结果：23 项通过，0 failure/error/skip。** 包含原 18 项与新增 5 项；原 18 个测试方法的 AST（包含断言、超时与 skip）与修复前完全一致。检查执行了真实 shell 和 Python 查询，原生工具仍是合成适配器，不是 Swift/helper 构建结果。
+
+本轮没有全量 Python/skills、新 head 原生回归或 CI 结果。root 仍需复验实际树、提交修补、重跑完整 Python/skills 与新 head 目标 26 CI 并双审；能否按冻结源码范围复用旧原生证据由 root 核对。PR #45 保持 Draft 和原 Spec35 目标，整体不得标完整 GREEN。
