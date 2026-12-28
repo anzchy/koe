@@ -1,6 +1,6 @@
 """Build only: private ordered three-target grant and a separately signed app."""
 import argparse
-from build_support import validate_source_root, private_build_directory
+from build_support import validate_source_root, private_build_directory, owner_python_config, PythonEmbeddingError
 from datetime import datetime
 import hashlib
 import json
@@ -48,8 +48,8 @@ def main():
         os.chmod(config_path,0o600)
         json.dump(grant,stream,ensure_ascii=True,indent=2);stream.write('\n')
     digest=digest_grant(grant)
-    query="import json,sys,sysconfig; print(json.dumps(dict(base=sys.base_prefix,include=sysconfig.get_config_var('INCLUDEPY'),lib=sysconfig.get_config_var('LIBDIR'),dylib=sysconfig.get_config_var('LDLIBRARY'),site=sysconfig.get_path('purelib'))))"
-    python=json.loads(subprocess.check_output([str(OWNER_VENV/'bin/python'),'-I','-c',query],text=True))
+    try: python=owner_python_config(OWNER_VENV/'bin/python')
+    except PythonEmbeddingError as error: raise SystemExit(str(error)) from None
     purpose=('Owner-authorized one-time validation of exactly three locally selected GetSeed recordings in configured order, '
              'only after human confirmation that recording is stopped. Reauthenticate the same sole card, read its full list, '
              'download each chosen recording at most once, and compare lists after each and after reconnection. '
@@ -70,7 +70,7 @@ def main():
     source=run/'BatchLauncher.m';source.write_text(launcher)
     binary=macos/'GetSeedP0Batch'
     subprocess.run(['xcrun','clang','-fobjc-arc','-framework','Foundation','-I'+python['include'],'-I'+str(run),str(source),
-        str(Path(python['lib'])/python['dylib']),'-Wl,-rpath,'+python['lib'],'-o',str(binary)],check=True)
+        *python['link_args'],'-o',str(binary)],check=True)
     subprocess.run(['codesign','--force','--sign','-',str(app)],check=True,capture_output=True)
     subprocess.run(['codesign','--verify','--strict',str(app)],check=True,capture_output=True)
     receipt=dict(schema='koe-p0-batch-build-v1',app=str(app),result=str(result),local_config=str(config_path),

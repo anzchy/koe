@@ -1,0 +1,44 @@
+name: KoeProbe
+options:
+  minimumXcodeGenVersion: 2.38.0
+  deploymentTarget:
+    macOS: '26.0'
+packages:
+  KoeProbe:
+    path: KoeProbe
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: '-'
+    DEVELOPMENT_TEAM: ''
+targets:
+  KoeProbe:
+    type: application
+    platform: macOS
+    sources:
+      - path: KoeProbe/App
+    info:
+      path: KoeProbe/Info.plist
+      properties:
+        CFBundleDisplayName: KoeProbe
+        CFBundleShortVersionString: '0.1.0'
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSPrincipalClass: NSApplication
+        NSBluetoothAlwaysUsageDescription: 用于在您明确操作后搜索、连接并核对本人的 GetSeed 录音卡清单；仅在您另行显式授权目标及输出目录后，下载所选卡上录音。不会自动下载，不执行自动对时、删除、清卡或上传。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.getseed.koe.probe.readonly
+        ENABLE_APP_SANDBOX: NO
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - package: KoeProbe
+        product: KoeProbeCore
+schemes:
+  KoeProbe:
+    build:
+      targets:
+        KoeProbe: all
+    run:
+      config: Debug
