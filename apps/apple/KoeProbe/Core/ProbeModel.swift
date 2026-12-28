@@ -64,15 +64,21 @@ extension ProbeRuntime: ProbeModelRuntime {
     deinit { observation?.cancel(); operation?.cancel(); cancellation?.cancel(); readFailureDelivery?.cancel() }
     func waitForOperation() async { await operation?.value }
     func waitForReadFailureDiagnostic() async { await readFailureDelivery?.value }
-    private func clearClaim() {
-        download.invalidateView()
+    private func clearReadOnlyProjection() {
         rows = []; summary = "当前清单未确认；先前结果不可沿用。存储尾字段含义未知；无下载授权。"
     }
+    private func clearClaim() {
+        download.invalidateView()
+        clearReadOnlyProjection()
+    }
+    private func clearDiscoverySelection() {
+        candidates = []; selected = nil
+    }
     private func clearInputsAndSelection() {
-        deviceKey = ""; transportKey = ""; candidates = []; selected = nil
+        deviceKey = ""; transportKey = ""; clearDiscoverySelection()
     }
     private func endSession(_ message: String) {
-        lease = nil; ready = false; clearClaim(); status = message
+        lease = nil; ready = false; clearDiscoverySelection(); clearClaim(); status = message
         // A terminal session event does not prove that disconnect and the
         // previous operation have drained. Only the cancel owner releases busy.
         guard active?.kind != .cancel else { return }
@@ -93,7 +99,7 @@ extension ProbeRuntime: ProbeModelRuntime {
         readRevision = kind == .list ? revision : nil
         active = token; busy = true; clearClaim()
         switch kind {
-        case .scan: lease = nil; ready = false; candidates = []; selected = nil; status = "正在开始只读扫描；当次清单未确认。"
+        case .scan: lease = nil; ready = false; clearDiscoverySelection(); status = "正在开始只读扫描；当次清单未确认。"
         case .connect: lease = nil; ready = false; status = "正在连接所选设备；当次清单未确认。"
         case .list: status = "正在读取并核对当次清单。"
         case .cancel:
@@ -113,7 +119,14 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     private func consume(_ state: ConnectionStatus) async {
-        if download.active { lease = nil; ready = false; status = "只读会话已移交显式授权批次；逐条同 SN 重认证与核对。"; return }
+        if download.active {
+            // Native takeover retires the read-only discovery token. Preserve
+            // the independently authorized batch, results, timing and inputs.
+            lease = nil; ready = false; clearDiscoverySelection()
+            clearReadOnlyProjection()
+            status = "只读会话已移交显式授权批次；逐条同 SN 重认证与核对。"
+            return
+        }
         switch state {
         case .failed(let issue):
             let wasRead = readRevision == revision && active?.kind != .cancel
@@ -176,6 +189,7 @@ extension ProbeRuntime: ProbeModelRuntime {
         case .missingCredential, .invalidCredential: "需要本次显式配置的有效凭证"
         case .authenticationRejected: "认证被拒绝；不自动重试"
         case .ambiguousCandidates: "有多个候选；请明确选择"
+        case .invalidSelection: "设备候选已失效；请重新扫描并选择设备后连接。"
         default: "会话失败或证据不符；已停止。请断开后重新读取。"
         }
     }
@@ -205,7 +219,11 @@ extension ProbeRuntime: ProbeModelRuntime {
         }
     }
     public func connect() {
-        guard confirmed, !download.active, let runtime, let selected else { return }
+        guard confirmed, !busy, !download.active, let runtime else { return }
+        guard let selected, candidates.contains(where: { $0.id == selected }) else {
+            status = Self.message(.invalidSelection)
+            return
+        }
         let device = deviceKey, transport = transportKey
         if run(.connect, action: { _ in
             try await runtime.connect(selected, device: device, transport: transport)
