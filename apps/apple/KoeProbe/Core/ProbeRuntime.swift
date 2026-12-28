@@ -33,6 +33,8 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     private var nativeOpening: Task<ProbeNativeDownloadLease, any Error>?
     private var nativeBatch: ProbeBatchCoordinator?
     private var nativeBatchCancellation: Task<Void, Never>?
+    private var nativeRecoveryOperation: UUID?
+    private var nativeControlRevision: UInt64 = 0
     // Internal test seam for the existing cross-actor snapshot read. Nil keeps
     // the production path unchanged; tests delay real reads, not fabricate state.
     private var nativeSnapshotReader: (@Sendable (ProbeBatchCoordinator) async -> ProbeBatchSnapshot)?
@@ -41,6 +43,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     }
     private var nativeLastBatchSnapshot: ProbeBatchSnapshot?
     private var nativeBatchWorking = false
+    private var nativeWorkWaiters: [CheckedContinuation<Void, Never>] = []
     private var nativeLogicalDrained = false
     private var nativeTimings: ProbeTimingRecorder?
     private var nativeTimingScope: ProbeTimingScope = .batch
@@ -136,8 +139,10 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         guard !Task.isCancelled, let owned = nativeConnectionAttempt,
               nativeContext?.authorization.id == owned.authorization,
               nativeBatchCancellation == nil else { return nil }
+        let revision = nativeControlRevision
         let value = await radio.connectionDiagnostic(for: owned.generation)
         guard !Task.isCancelled, nativeConnectionAttempt == owned,
+              nativeControlRevision == revision,
               nativeContext?.authorization.id == owned.authorization,
               nativeBatchCancellation == nil else { return nil }
         return value
@@ -157,6 +162,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         }
     }
     public func disconnect() async {
+        nativeControlRevision &+= 1; nativeRecoveryOperation = nil
         nativeConnectionAttempt = nil
         readFailures.reset()
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
@@ -168,14 +174,15 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         await listing.invalidate(); await sessions.disconnect(); await credentials.clear()
     }
     public func makeNativeDownloadSource(_ authorization: ProbeNativeDownloadAuthorization) async throws -> ProbeNativeDownloadSource {
-        guard nativeContext == nil, nativeOperation == nil, let card = selectedNativeCard else { throw ProbeNativeDownloadFailure.busy }
+        guard nativeContext == nil, nativeOperation == nil, nativeRecoveryOperation == nil, let card = selectedNativeCard else { throw ProbeNativeDownloadFailure.busy }
         try await sessions.verify(authorization.snapshot.session)
         guard await listing.currentResult()?.snapshot == authorization.snapshot else { throw ProbeNativeDownloadFailure.incompleteList }
         let keys = try await credentials.keys()
         try Task.checkCancellation()
         try await sessions.verify(authorization.snapshot.session)
-        guard nativeContext == nil, nativeOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        guard nativeContext == nil, nativeOperation == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
         nativeConnectionAttempt = nil
+        nativeRecoveryOperation = nil
         nativeContext = ProbeNativeDownloadContext(authorization: authorization, card: card, keys: keys,
             verifiedViews: [authorization.snapshot.session.generation: authorization.snapshot.session])
         nativeLogicalDrained = false // first audited acquisition performs the barrier inside batch timing
@@ -268,8 +275,8 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
 
     public func runNativeBatch(_ authorization: ProbeNativeDownloadAuthorization,
                               update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        guard !nativeBatchWorking, nativeBatchCancellation == nil, nativeContext == nil else { throw ProbeNativeDownloadFailure.busy }
-        nativeBatchWorking = true; defer { nativeBatchWorking = false }
+        guard !nativeBatchWorking, nativeBatchCancellation == nil, nativeContext == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeBatchWorking = true; defer { finishNativeWork() }
         nativeLastBatchSnapshot = nil
         do {
             let clock = timingClock
@@ -289,8 +296,9 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     }
     public func controlNativeBatch(_ action: ProbeNativeDownloadAction,
                                   update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        guard !nativeBatchWorking, nativeBatchCancellation == nil, let batch = nativeBatch, nativeContext != nil else { throw ProbeNativeDownloadFailure.busy }
-        nativeBatchWorking = true; defer { nativeBatchWorking = false }
+        guard !nativeBatchWorking, nativeBatchCancellation == nil, nativeRecoveryOperation == nil, let batch = nativeBatch, nativeContext != nil else { throw ProbeNativeDownloadFailure.busy }
+        nativeControlRevision &+= 1
+        nativeBatchWorking = true; defer { finishNativeWork() }
         return try await monitorNativeBatch(batch, update: update) {
             switch action {
             case .retry: try await batch.retryCurrentDownload()
@@ -299,6 +307,63 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
             case .resume: try await batch.resumeAfterAudit()
             }
         }
+    }
+    public func cancelCurrentNativeDownload(update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        try await recoverNativeBatch(waitForSettlement: true, update: update) { batch in try await batch.cancelCurrentDownload() }
+    }
+    public func switchNativeDownload(to id: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        guard confirmed else { throw ProbeBatchIssue.invalidSelection }
+        return try await recoverNativeBatch(waitForSettlement: false, update: update) { batch in
+            guard try await batch.switchImmediately(to: id, confirmed: true) else { throw ProbeBatchIssue.invalidSelection }
+        }
+    }
+    public func switchNativeDownload(to id: UUID, expectedCurrent: UUID, confirmed: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
+        guard confirmed else { throw ProbeBatchIssue.invalidSelection }
+        return try await recoverNativeBatch(waitForSettlement: false, update: update) { batch in
+            guard try await batch.switchImmediately(to: id, expectedCurrent: expectedCurrent, confirmed: true) else { throw ProbeBatchIssue.invalidSelection }
+        }
+    }
+    private func recoverNativeBatch(waitForSettlement: Bool, update: @escaping @Sendable (ProbeBatchEvent) async -> Void,
+                                    action: @escaping @Sendable (ProbeBatchCoordinator) async throws -> Void) async throws -> ProbeBatchSnapshot {
+        guard nativeRecoveryOperation == nil, nativeBatchCancellation == nil,
+              let batch = nativeBatch, let context = nativeContext else { throw ProbeBatchIssue.busy }
+        let operation = UUID(), authorization = context.authorization.id
+        nativeRecoveryOperation = operation; nativeControlRevision &+= 1
+        defer { if nativeRecoveryOperation == operation { nativeRecoveryOperation = nil } }
+        // The running batch already owns an observer. Refused validation must
+        // not wait for or interrupt its otherwise unchanged transfer.
+        try await action(batch)
+        try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        if waitForSettlement {
+            await batch.waitUntilSettled()
+            try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+            await waitForNativeWork(owning: operation)
+            try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        }
+        // A successful switch has already drained its captured old worker and
+        // launched the target. Keep the original monitor/observer alive; this
+        // control owns only its handoff, not the replacement worker's lifetime.
+        let result = await batch.snapshot()
+        try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        await update(.progress(result))
+        try validateNativeRecovery(operation, authorization: authorization, batch: batch)
+        return result
+    }
+    private func finishNativeWork() {
+        nativeBatchWorking = false
+        let waiting = nativeWorkWaiters; nativeWorkWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+    private func waitForNativeWork(owning operation: UUID) async {
+        while nativeBatchWorking, nativeRecoveryOperation == operation {
+            await withCheckedContinuation { nativeWorkWaiters.append($0) }
+        }
+    }
+    private func validateNativeRecovery(_ operation: UUID, authorization: UUID, batch: ProbeBatchCoordinator) throws {
+        guard !Task.isCancelled, nativeRecoveryOperation == operation,
+              nativeBatchCancellation == nil else { throw ProbeBatchIssue.cancelled }
+        if let active = nativeBatch, active !== batch { throw ProbeBatchIssue.cancelled }
+        if let current = nativeContext, current.authorization.id != authorization { throw ProbeBatchIssue.cancelled }
     }
     private func monitorNativeBatch(_ batch: ProbeBatchCoordinator,
                                     update: @escaping @Sendable (ProbeBatchEvent) async -> Void,

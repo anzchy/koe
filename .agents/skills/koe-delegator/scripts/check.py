@@ -4,6 +4,7 @@ import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,
 from pathlib import Path
 from preflight import package_requirements
 sys.path.insert(0,str(Path(__file__).resolve().parents[4]/"tools/ci"))
+from prepare_pr46_host import build_host as build_pr46_host, applicable as pr46_applicable, HostPreparationFailure
 from verify_swift_execution import verify_execution
 from native_package_graph import native_requires_grdb,verify_native_lock
 from verify_package_locks import verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
@@ -173,6 +174,15 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
                     evidence=str(evidence.relative_to(repo)),sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),executed=1,test_count=0,skipped=0))
                 if process.returncode:raise PackageLockFailure("RETENTION_HELPER_PREBUILD_FAILED")
                 verify_production_locks(repo)
+            if name=="koekit-tests" and pr46_applicable(repo):
+                prerequisite_started=time.monotonic()
+                try:
+                    host_argv=build_pr46_host(repo,logs,run,swift_locations(logs))
+                except (ValueError,OSError,subprocess.SubprocessError):
+                    out["checks"].append(dict(name="pr46-host-build",status="blocked",reason="PR46_HOST_PREREQUISITE_FAILED",kind="build",executed=0,test_count=0,skipped=0,exit_code=None,duration=time.monotonic()-prerequisite_started))
+                    out["checks"].append(dict(name=name,status="blocked",reason="PR46_HOST_PREREQUISITE_REQUIRED",kind="swift",executed=0,test_count=0,skipped=0,exit_code=None,duration=time.monotonic()-started))
+                    continue
+                out["checks"].append(dict(name="pr46-host-build",status="passed",kind="build",command=host_argv,executed=1,test_count=0,skipped=0,exit_code=0,duration=time.monotonic()-prerequisite_started,evidence=str((logs/"pr46-host-1.log").relative_to(repo)),sha256=hashlib.sha256((logs/"pr46-host-1.log").read_bytes()).hexdigest()))
             if argv==["INTERNAL_CLI_REPLAY"]:
                 build=["swift","build","--package-path","apps/apple/KoeCLI","--product","KoeCLI","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"]
                 process=run([*build,*swift_locations(logs)],cwd=repo);private_log(logs/"cli-helper-build.log",process)

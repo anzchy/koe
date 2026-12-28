@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import CryptoKit
+import KoeDownload
 
 // Only actor-private value-producing reads/writes escape this wrapper. GRDB's
 // serialized queue and its rows/connections never enter the public contract.
@@ -174,6 +175,11 @@ final class LibraryDatabase: @unchecked Sendable {
     }
     func registeredWithinTransaction(_ operation: OperationID, db: Database) throws -> RegisteredRecording? {
         try load(db, predicate: "o.operation_id=?", arguments: [Self.key(operation)])
+    }
+    func managedCopyLocation(_ copy: LibraryCopy) -> URL { root.reference.location.appendingPathComponent(copy.relativePath.value) }
+    func managedDownloadDirectory() throws -> ManagedPublicationDirectory {
+        try root.validate()
+        return try ManagedPublicationDirectory(existing: LibraryLayout(root: root.reference).audioDirectory) { [root = self.root] in try root.validate() }
     }
     var rootReferenceID: LibraryID { root.reference.libraryID }
     func inspectDownloadPart(_ receipt: DownloadPublicationReceipt, unpublished: Bool) throws -> LibraryInspectedFile {

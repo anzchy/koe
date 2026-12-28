@@ -1,6 +1,12 @@
 import Foundation
 import KoeProtocol
 
+// Optional resource lifecycle for managed adapters. It releases capabilities,
+// never durable facts or files; old policy adapters remain source compatible.
+public protocol ManagedDownloadResourceReleasing: Sendable {
+    func releaseResources(_ context: ManagedDownloadContext) async
+}
+
 // One actor owns queue state, reception, timer generations and publication. No
 // connection implementation, global state, database, automatic retry or device I/O.
 public actor DownloadQueue: DownloadProviding {
@@ -9,6 +15,41 @@ public actor DownloadQueue: DownloadProviding {
     private let directory: DownloadDirectory
     private let clock: any DownloadClock
     private let timing: DownloadTiming
+    private let publicationProbe: DownloadPublicationProbe?
+    private var preparedObservation: DownloadPreparedPublication?
+    private var experimentalPublicationOwner: UUID?
+    private let managedPolicy: (any ManagedDownloadPolicy)?
+    private var managedContext: ManagedDownloadContext?
+    private var managedPermit: ManagedDownloadPermit?
+    private var managedPlan: ManagedPublicationPlan?
+    private var managedOwner: UUID?
+    private var managedSyncFailed = false
+    private var managedReviewOwner: UUID?
+    private var managedSourceTouched = false
+    private struct ManagedRecord {
+        let context: ManagedDownloadContext
+        let permit: ManagedDownloadPermit
+        let plan: ManagedPublicationPlan
+        let material: DownloadPreparedPublication
+        let reception: DownloadReception
+        let copy: LocalCopy
+    }
+    // Complete but not published: retained ownership is distinct from a saved
+    // copy. Only an explicit successful local review enables skip/from-zero retry.
+    private struct ManagedPreparedRecord {
+        let context: ManagedDownloadContext
+        let permit: ManagedDownloadPermit
+        let plan: ManagedPublicationPlan
+        let material: DownloadPreparedPublication
+        let reception: DownloadReception
+    }
+    private var managedPrepared: [UUID: ManagedPreparedRecord] = [:]
+    private var managedReviewed: Set<UUID> = []
+    // A cancelled, locally reviewed unpublished item keeps its lightweight fact,
+    // but no longer owns capabilities or blocks other explicitly started work.
+    private var managedCancelledReviews: Set<UUID> = []
+    private var managedRecords: [UUID: ManagedRecord] = [:]
+    private var managedResults: [UUID: ManagedRegistrationAcknowledgement] = [:]
     private var active: UUID?
     private var attempt: UUID?
     private var reception: DownloadReception?
@@ -40,11 +81,80 @@ public actor DownloadQueue: DownloadProviding {
     private var control: ControlLease?
     private var controlEpoch = UUID()
 
-    public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming()) {
-        self.source = source; self.directory = directory; self.clock = clock; self.timing = timing
+    public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming(), publicationProbe: DownloadPublicationProbe? = nil, managedPolicy: (any ManagedDownloadPolicy)? = nil) {
+        self.source = source; self.directory = directory.forExperiment(publicationProbe?.experiment); self.clock = clock; self.timing = timing
+        self.publicationProbe = publicationProbe; self.managedPolicy = managedPolicy
+    }
+    private func observePublicationProbe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
+        guard let publicationProbe else { return }
+        if publicationProbe.experiment == .synchronousThreadBridge {
+            publicationProbe.synchronous?(phase, context)
+            await publicationProbe.asynchronous?(phase, context)
+        } else { await publicationProbe.observe(phase, context) }
+    }
+    private var managedPending: Bool {
+        managedResults.contains { !$0.value.permitsContinuation && !managedCancelledReviews.contains($0.key) }
+    }
+    private func settleCancelledManagedReview(_ id: UUID) {
+        guard ledger.items.first(where: { $0.id == id })?.state == .cancelled,
+              managedReviewed.contains(id), managedRecords[id] == nil,
+              managedPrepared[id] != nil, managedResults[id]?.state == .pendingReview else { return }
+        // Only successful LOCAL review plus terminal cancellation releases the
+        // blocker. A saved/unknown registration or an unreviewed part stays held.
+        managedCancelledReviews.insert(id); managedReviewed.remove(id)
+        managedPrepared.removeValue(forKey: id)
+        paused = true // never an automatic resume or restoration of authorization
+    }
+    public func managedRegistration(for id: UUID) -> ManagedRegistrationAcknowledgement? { managedResults[id] }
+    private func startingOwner(_ id: UUID, _ token: UUID) throws {
+        guard active == id, attempt == token, starting, !ending, !terminalStarted,
+              !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
+    }
+    private func publicationOwner(_ id: UUID, _ token: UUID, _ permit: ManagedDownloadPermit) throws {
+        guard active == id, attempt == token, managedOwner == token, managedPermit?.id == permit.id, managedPermit?.operationID == permit.operationID,
+              managedContext?.itemID == id, !ending, !terminalStarted else { throw DownloadIssue.staleAttempt }
+    }
+    public func reconcileManaged(_ id: UUID) async throws -> ManagedRegistrationAcknowledgement {
+        guard active == nil, !starting, !ending, managedReviewOwner == nil, let policy = managedPolicy else { throw DownloadIssue.busy }
+        if let completed = managedResults[id], completed.permitsContinuation, managedRecords[id] == nil { return completed }
+        if managedCancelledReviews.contains(id), let reviewed = managedResults[id] { return reviewed }
+        let review = UUID(); managedReviewOwner = review
+        defer { if managedReviewOwner == review { managedReviewOwner = nil } }
+        guard let record = managedRecords[id] else {
+            guard let prepared = managedPrepared[id] else { throw DownloadIssue.busy }
+            try prepared.permit.directory.validateNow()
+            let local = try await policy.lookup(prepared.context, permit: prepared.permit, plan: prepared.plan)
+            guard managedReviewOwner == review, active == nil, !starting, !ending,
+                  managedPrepared[id]?.permit.id == prepared.permit.id,
+                  local.operationID == prepared.permit.operationID, local.attemptID == prepared.context.attemptID,
+                  !local.permitsContinuation else { throw DownloadIssue.stateUnknown }
+            try prepared.permit.directory.validateNow()
+            // Querying does not publish the complete part or send another request.
+            let result = ManagedRegistrationAcknowledgement(operationID: local.operationID, attemptID: local.attemptID, state: .pendingReview)
+            managedResults[id] = result; managedReviewed.insert(id)
+            settleCancelledManagedReview(id)
+            return result
+        }
+        let resolved = try await policy.lookup(record.context, permit: record.permit, plan: record.plan)
+        guard managedReviewOwner == review, active == nil, !starting, !ending, managedRecords[id]?.permit.id == record.permit.id else { throw DownloadIssue.busy }
+        var result = resolved
+        if !result.permitsContinuation {
+            result = try await policy.commit(record.context, permit: record.permit, plan: record.plan, copy: record.copy)
+            guard managedReviewOwner == review, active == nil, !starting, !ending, managedRecords[id]?.permit.id == record.permit.id else { throw DownloadIssue.busy }
+        }
+        guard result.operationID == record.permit.operationID, result.attemptID == record.context.attemptID else { throw DownloadIssue.stateUnknown }
+        if result.permitsContinuation {
+            do { try record.reception.finalizeManaged(record.material, plan: record.plan, permit: record.permit) }
+            catch { result = .init(operationID: result.operationID, attemptID: result.attemptID, state: result.state, recordingID: result.recordingID, copyID: result.copyID, requiresReview: true) }
+        }
+        if result.permitsContinuation { managedRecords.removeValue(forKey: id); managedPrepared.removeValue(forKey: id) }
+        managedResults[id] = result // Explicit start remains required, never auto advance.
+        if let old = reports[id] { publishReport(id, DownloadReport(download: old.download, retention: old.retention, registration: result)) }
+        return result
     }
     @discardableResult public func enqueue(_ request: DownloadRequest) throws -> UUID {
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+        guard managedPolicy == nil || publicationProbe?.experiment == nil else { throw DownloadIssue.invalidTransfer }
         guard request.entry.byteCount > 0, request.entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw DownloadIssue.invalidSize }
         guard timing.stalledAfter > .zero, timing.completionAfter > .zero, timing.progressInterval >= .milliseconds(200) else { throw DownloadIssue.invalidTransfer }
         guard case .verifiedSerial(let serial) = request.session.identity, !serial.isEmpty else { throw DownloadIssue.reselectRequired }
@@ -54,6 +164,7 @@ public actor DownloadQueue: DownloadProviding {
     public func snapshot() -> DownloadBatchSnapshot {
         var result = ledger.snapshot
         if paused, active == nil, result.items.contains(where: { $0.state == .waiting }) { result.state = .paused }
+        if managedPending, active == nil { result.state = .paused }
         return result
     }
     public func report(for id: UUID) -> DownloadReport? { reports[id] }
@@ -79,7 +190,7 @@ public actor DownloadQueue: DownloadProviding {
             // Automatic submission is not an implicit resume/recovery command.
             // Normal active/success-closing transfers may queue another item; a
             // cancellation/failure pause or an outstanding control lease may not.
-            guard !paused, control == nil, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
+            guard !paused, control == nil, managedReviewOwner == nil, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
             let id = try enqueue(request)
             let stream = observe(id)
             Task { await self.startObservedItem(id) }
@@ -139,12 +250,12 @@ public actor DownloadQueue: DownloadProviding {
         }
     }
     private func cancelledReport(_ id: UUID) {
-        publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown)))
+        publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown), registration: managedResults[id]))
     }
     public func start() async throws {
-        guard control == nil else { throw DownloadIssue.busy }
+        guard control == nil, managedReviewOwner == nil else { throw DownloadIssue.busy }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
-        guard active == nil, !starting, !ending, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
+        guard active == nil, !starting, !ending, !managedPending, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
         paused = false
         await advance()
     }
@@ -174,8 +285,10 @@ public actor DownloadQueue: DownloadProviding {
     // Ownership is acquired before the first await and retained through dispatch.
     // Cancellation invalidates the generation but does not let a competing control
     // operation steal a suspended verifier's lease.
-    private func reserveControl(_ id: UUID, state expected: DownloadItemState, idle: Bool) throws -> ControlLease {
-        guard control == nil, !starting, !ending, !terminalStarted, !idle || active == nil else { throw DownloadIssue.busy }
+    private func reserveControl(_ id: UUID, state expected: DownloadItemState, idle: Bool, reviewed: Bool = false) throws -> ControlLease {
+        let locallyReviewed = reviewed && managedReviewed.contains(id) && managedRecords[id] == nil &&
+            managedResults.filter { $0.key != id && !managedCancelledReviews.contains($0.key) }.values.allSatisfy { $0.permitsContinuation }
+        guard control == nil, !starting, !ending, !terminalStarted, managedOwner == nil, managedReviewOwner == nil, (!managedPending || locallyReviewed), !idle || active == nil else { throw DownloadIssue.busy }
         guard let item = ledger.items.first(where: { $0.id == id }), item.state == expected else { throw DownloadIssue.stateUnknown }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         let lease = ControlLease(id: UUID(), epoch: controlEpoch, target: id, request: item.request, active: active, attempt: attempt)
@@ -200,18 +313,43 @@ public actor DownloadQueue: DownloadProviding {
         guard !paused, !selectionsInvalid, active == nil, !ending, ledger.snapshot.unresolvedFailures == 0,
               let item = ledger.items.first(where: { $0.state == .waiting }) else { return }
         let token = UUID()
-        active = item.id; attempt = token; starting = true; cancellationRequested = false; terminalStarted = false
+        active = item.id; attempt = token; starting = true; cancellationRequested = false; terminalStarted = false; managedSourceTouched = false
         state(item.id, .connecting)
         await publishProgress()
         do {
+            let context = ManagedDownloadContext(itemID: item.id, attemptID: token, request: item.request, directory: directory.root)
+            if let policy = managedPolicy {
+                managedContext = context
+                do {
+                    let permit = try await policy.begin(context)
+                    try startingOwner(item.id, token)
+                    guard permit.itemID == item.id, permit.attemptID == token, permit.directory.matches(directory.root) else { throw DownloadIssue.staleAttempt }
+                    managedPermit = permit
+                } catch {
+                    if publicationProbe != nil { await observePublicationProbe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root)) }
+                    throw error
+                }
+            }
+            try managedPermit?.directory.validateNow()
+            if managedPolicy != nil { managedSourceTouched = true }
             try await verify(item.request)
-            guard !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
+            try startingOwner(item.id, token)
+            if publicationProbe != nil {
+                await observePublicationProbe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root))
+                try startingOwner(item.id, token)
+            }
+            if let policy = managedPolicy, let permit = managedPermit {
+                try await policy.validateRequest(context, permit: permit); try startingOwner(item.id, token)
+                try permit.directory.validateNow()
+            }
             let transfer = try await source.begin(item.request, attempt: token)
             guard !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
             guard transfer.outcome == .sent else { throw DownloadIssue.sendUnconfirmed }
             let now = await clock.elapsed()
+            if managedPolicy != nil { try startingOwner(item.id, token) }
             guard !cancellationRequested else { throw DownloadIssue.cancelled }
-            reception = try DownloadReception(request: item.request, directory: directory, at: now, timing: timing)
+            let actualDirectory = try managedPermit.map { try directory.forManaged($0.directory) } ?? directory
+            reception = try DownloadReception(request: item.request, directory: actualDirectory, at: now, timing: timing)
             starting = false
             state(item.id, .receiving)
             armTimer(token)
@@ -250,7 +388,48 @@ public actor DownloadQueue: DownloadProviding {
             case .windowEnded(let binding):
                 guard binding == owner else { return }
                 state(id, .validating); emitItem(id, .validating)
-                let copy = try reception.finishWindow(at: now)
+                let copy: LocalCopy
+                if let policy = managedPolicy, let context = managedContext, let permit = managedPermit {
+                    // Strict synchronous preparation can still be an ordinary
+                    // content/storage failure. Acquire ownership only on success,
+                    // still before the first critical await (no cancellation gap).
+                    let material = try reception.prepareWindow(at: now)
+                    managedOwner = owner; preparedObservation = material
+                    // A local-only lookup token is retained even if prepare writes
+                    // its receipt and then loses the acknowledgement. NEVER publish
+                    // with this fallback; the actual returned plan is required below.
+                    let reviewPlan = ManagedPublicationPlan(permit: permit, material: material, disposition: .publishNew)
+                    managedPrepared[id] = ManagedPreparedRecord(context: context, permit: permit, plan: reviewPlan, material: material, reception: reception)
+                    let plan = try await policy.prepare(context, permit: permit, material: material)
+                    try publicationOwner(id, owner, permit)
+                    guard plan.permitID == permit.id, plan.operationID == permit.operationID, plan.attemptID == owner, plan.materialID == material.identifier else { throw DownloadIssue.staleAttempt }
+                    managedPlan = plan
+                    managedPrepared[id] = ManagedPreparedRecord(context: context, permit: permit, plan: plan, material: material, reception: reception)
+                    if publicationProbe != nil {
+                        await observePublicationProbe(.prepared, .init(itemID: id, attemptID: owner, request: context.request, directory: directory.root, prepared: material))
+                        try publicationOwner(id, owner, permit)
+                    }
+                    try await policy.validatePublication(context, permit: permit, plan: plan)
+                    try publicationOwner(id, owner, permit)
+                    do { copy = try reception.publishManaged(material, plan: plan, permit: permit, at: now).copy }
+                    catch ManagedPublicationWriteFailure.physicalSaved(let physical) { copy = physical.copy; managedSyncFailed = true }
+                    pendingCopy = copy
+                    managedRecords[id] = ManagedRecord(context: context, permit: permit, plan: plan, material: material, reception: reception, copy: copy)
+                } else if let publicationProbe {
+                    guard let item = ledger.items.first(where: { $0.id == id }) else { throw DownloadIssue.stateUnknown }
+                    let prepared = try reception.prepareWindow(at: now)
+                    preparedObservation = prepared
+                    if publicationProbe.experiment != nil { experimentalPublicationOwner = owner }
+                    let context = DownloadPublicationProbeContext(itemID: id, attemptID: owner, request: item.request,
+                                                                  directory: directory.root, prepared: prepared)
+                    await observePublicationProbe(.prepared, context)
+                    // Preserve old-attempt isolation across this new suspension.
+                    // No durable-retention/cancel barrier is supplied by a probe.
+                    guard owner == attempt, !ending, !terminalStarted else { return }
+                    copy = try reception.publishPrepared(prepared, at: now) { phase, _ in
+                        publicationProbe.synchronous?(phase, context)
+                    }
+                } else { copy = try reception.finishWindow(at: now) }
                 pendingCopy = copy
                 await close(owner, report: DownloadReport(download: .saved(copy), retention: RetentionResult(status: .unknown)))
             }
@@ -284,6 +463,9 @@ public actor DownloadQueue: DownloadProviding {
         guard token == attempt, !ending, !terminalStarted, let id = active else { return }
         terminalStarted = true
         paused = true
+        if managedOwner == token, let permit = managedPermit, managedRecords[id] == nil {
+            managedResults[id] = .init(operationID: permit.operationID, attemptID: token, state: .pendingReview)
+        }
         reception?.cancel()
         let report: DownloadReport
         if issue == .cancelled || cancellationRequested {
@@ -305,7 +487,8 @@ public actor DownloadQueue: DownloadProviding {
         reader?.cancel(); reader = nil; timer?.cancel(); timer = nil
         let source = self.source
         // Cleanup is an uncancelled barrier; no next request starts before it returns.
-        await Task.detached { await source.end(attempt: token) }.value
+        if managedPolicy == nil || managedSourceTouched { await Task.detached { await source.end(attempt: token) }.value }
+        guard active == id, attempt == token, ending else { return }
         let report: DownloadReport
         if pendingCopy != nil {
             state(id, .saved)
@@ -313,19 +496,93 @@ public actor DownloadQueue: DownloadProviding {
         } else if ledger.items.first(where: { $0.id == id })?.state == .cancelled {
             report = DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown))
         } else { report = planned }
-        publishReport(id, report)
-        reception = nil; pendingCopy = nil; active = nil; attempt = nil; ending = false; cancellationRequested = false; terminalStarted = false
+        if let publicationProbe, let item = ledger.items.first(where: { $0.id == id }) {
+            let context = DownloadPublicationProbeContext(itemID: id, attemptID: token, request: item.request,
+                directory: directory.root, prepared: preparedObservation, report: report)
+            await observePublicationProbe(.beforeResult, context)
+            guard active == id, attempt == token, ending else { return }
+        }
+        var finalReport = report
+        if let policy = managedPolicy, let record = managedRecords[id], record.context.attemptID == token {
+            var result = ManagedRegistrationAcknowledgement(operationID: record.permit.operationID, attemptID: token, state: .unknown)
+            if !managedSyncFailed {
+                do {
+                    result = try await policy.commit(record.context, permit: record.permit, plan: record.plan, copy: record.copy)
+                    guard active == id, attempt == token, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+                } catch {
+                    guard active == id, attempt == token, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+                    if let found = try? await policy.lookup(record.context, permit: record.permit, plan: record.plan) { result = found }
+                    guard active == id, attempt == token, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+                }
+            } else {
+                if let found = try? await policy.lookup(record.context, permit: record.permit, plan: record.plan) { result = found }
+                guard active == id, attempt == token, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+            }
+            guard active == id, attempt == token, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+            if result.operationID != record.permit.operationID || result.attemptID != token { result = .init(operationID: record.permit.operationID, attemptID: token, state: .unknown) }
+            if result.permitsContinuation && !managedSyncFailed {
+                do { try record.reception.finalizeManaged(record.material, plan: record.plan, permit: record.permit) }
+                catch { result = .init(operationID: result.operationID, attemptID: token, state: result.state, recordingID: result.recordingID, copyID: result.copyID, requiresReview: true) }
+            }
+            if managedSyncFailed { result = .init(operationID: record.permit.operationID, attemptID: token, state: result.state, recordingID: result.recordingID, copyID: result.copyID, requiresReview: true) }
+            managedResults[id] = result
+            if result.permitsContinuation { managedRecords.removeValue(forKey: id); managedPrepared.removeValue(forKey: id) }
+            if !result.permitsContinuation { paused = true }
+            finalReport = DownloadReport(download: report.download, retention: report.retention, registration: result)
+            record.permit.observe(.beforeCompletion)
+        }
+        if managedRecords[id] == nil, let pending = managedResults[id] {
+            finalReport = DownloadReport(download: report.download, retention: report.retention, registration: pending)
+        }
+        if let context = managedContext, let lifecycle = managedPolicy as? any ManagedDownloadResourceReleasing {
+            // close cancels its reader task before reaching this barrier. Run
+            // mandatory cleanup outside that cancellation context (as source.end
+            // above), so a cooperative adapter cannot return early on cancel.
+            await Task.detached { await lifecycle.releaseResources(context) }.value
+            guard active == id, attempt == token, ending else { return }
+        }
+        if pendingCopy == nil, cancellationRequested {
+            // Cancellation can join while releaseResources is suspended. It may
+            // settle an unpublished failure, but can never erase a saved copy.
+            if ledger.items.first(where: { $0.id == id })?.state != .cancelled {
+                try? ledger.cancel(id); emit(.state(id, .cancelled))
+            }
+            finalReport = DownloadReport(download: .cancelled, retention: finalReport.retention, registration: finalReport.registration)
+        }
+        let afterResultContext = ledger.items.first(where: { $0.id == id }).map {
+            DownloadPublicationProbeContext(itemID: id, attemptID: token, request: $0.request,
+                directory: directory.root, prepared: preparedObservation, report: finalReport)
+        }
+        publishReport(id, finalReport)
+        managedPermit?.observe(.completionAfter)
+        // No mandatory cleanup suspension is allowed between completion and
+        // retiring this owner. Post-result diagnostics run only after retirement.
+        reception = nil; pendingCopy = nil; preparedObservation = nil; experimentalPublicationOwner = nil
+        managedOwner = nil; managedContext = nil; managedPermit = nil; managedPlan = nil; managedSyncFailed = false; managedSourceTouched = false
+        active = nil; attempt = nil; ending = false; cancellationRequested = false; terminalStarted = false
         let waiters = closeWaiters; closeWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
+        if publicationProbe != nil, let afterResultContext {
+            await observePublicationProbe(.afterResult, afterResultContext)
+            // Nothing below clears an owner: a reentrant caller may already
+            // have explicitly started another attempt while diagnostics waited.
+        }
         await publishProgress()
+        if let publicationProbe, let item = ledger.items.first(where: { $0.id == id }) {
+            await observePublicationProbe(.queueSettled, .init(itemID: id, attemptID: token, request: item.request,
+                directory: directory.root, report: finalReport, automaticContinuationPlanned: !paused && !selectionsInvalid))
+        }
         if !paused, !selectionsInvalid { Task { await self.advance() } }
     }
     public func retry(_ id: UUID) async throws {
-        let lease = try reserveControl(id, state: .failed, idle: true)
+        let lease = try reserveControl(id, state: .failed, idle: true, reviewed: true)
         defer { releaseControl(lease) }
         let result = try await verificationResult(lease.request)
         try validateControl(lease, state: .failed)
         try acceptVerification(result)
+        if managedReviewed.remove(id) != nil {
+            managedResults.removeValue(forKey: id); managedPrepared.removeValue(forKey: id)
+        }
         try ledger.retry(id); reports.removeValue(forKey: id)
         let waiting = ledger.items.filter { $0.state == .waiting }.map(\.id)
         try ledger.reorderWaiting([id] + waiting.filter { $0 != id })
@@ -335,11 +592,14 @@ public actor DownloadQueue: DownloadProviding {
         await advance(owning: lease.id)
     }
     public func skip(_ id: UUID) async throws {
-        let lease = try reserveControl(id, state: .failed, idle: true)
+        let lease = try reserveControl(id, state: .failed, idle: true, reviewed: true)
         defer { releaseControl(lease) }
         let result = try await verificationResult(lease.request)
         try validateControl(lease, state: .failed)
         try acceptVerification(result)
+        if managedReviewed.remove(id) != nil {
+            managedResults.removeValue(forKey: id); managedPrepared.removeValue(forKey: id)
+        }
         try ledger.skip(id); emit(.state(id, .skipped)); paused = false
         if let previous = reports[id] { publishReport(id, previous) }
         await publishProgress()
@@ -352,17 +612,33 @@ public actor DownloadQueue: DownloadProviding {
     }
     public func cancelItem(_ id: UUID) async { await cancelItem(id, owning: nil) }
     private func cancelItem(_ id: UUID, owning lease: UUID?) async {
-        guard let item = ledger.items.first(where: { $0.id == id }), item.state != .saved else { return }
+        guard let item = ledger.items.first(where: { $0.id == id }) else { return }
+        let experimentOwns = publicationProbe?.experiment != nil && active == id && attempt != nil && experimentalPublicationOwner == attempt
+        let managedOwns = managedPolicy != nil && active == id && attempt != nil && managedOwner == attempt
+        guard item.state != .saved || experimentOwns || managedOwns else { return }
         if active == id {
             if lease == nil || control?.id != lease { controlEpoch = UUID() }
             paused = true
+            if let attempt {
+                publicationProbe?.synchronous?(.cancellationObserved, .init(itemID: id, attemptID: attempt, request: item.request,
+                    directory: directory.root, prepared: preparedObservation))
+            }
+            if let attempt, managedOwns || (experimentalPublicationOwner == attempt && publicationProbe?.experiment != nil) {
+                // Actual in-Queue prototype barrier: cancellation joins the
+                // owner; it cannot cancel/discard the prepared file or reader.
+                cancellationRequested = true
+                await withCheckedContinuation { closeWaiters.append($0) }
+                return
+            }
             if pendingCopy == nil { cancellationRequested = true; reception?.cancel(); try? ledger.cancel(id); emit(.state(id, .cancelled)) }
             if starting || ending || terminalStarted { await withCheckedContinuation { closeWaiters.append($0) }; return }
             if let token = attempt { await fail(token, issue: .cancelled) }
         } else {
             guard item.state == .waiting || item.state == .failed else { return }
             if lease == nil || control?.id != lease { controlEpoch = UUID() }
-            try? ledger.cancel(id); emit(.state(id, .cancelled)); cancelledReport(id); await publishProgress()
+            try? ledger.cancel(id); emit(.state(id, .cancelled)); cancelledReport(id)
+            settleCancelledManagedReview(id)
+            await publishProgress()
         }
     }
     public func cancel() async { await cancelRemaining() }
@@ -371,6 +647,7 @@ public actor DownloadQueue: DownloadProviding {
         paused = true
         for item in ledger.items where item.id != active && (item.state == .waiting || item.state == .failed) {
             try? ledger.cancel(item.id); emit(.state(item.id, .cancelled)); cancelledReport(item.id)
+            settleCancelledManagedReview(item.id)
         }
         if let id = active { await cancelItem(id) }
         await publishProgress()
@@ -397,7 +674,7 @@ public actor DownloadQueue: DownloadProviding {
         guard let old = reports[id], case .saved = old.download else { throw DownloadIssue.stateUnknown }
         var observations = old.retention.observations
         for observation in result.observations where !observations.contains(observation) { observations.append(observation) }
-        let updated = DownloadReport(download: old.download, retention: RetentionResult(status: result.status, observations: observations))
+        let updated = DownloadReport(download: old.download, retention: RetentionResult(status: result.status, observations: observations), registration: old.registration)
         reports[id] = updated; emit(.report(id, updated))
         if result.status != .present { controlEpoch = UUID(); paused = true }
     }
@@ -426,5 +703,8 @@ public actor DownloadQueue: DownloadProviding {
             else { for observer in observers.values { observer.finish(throwing: DownloadIssue.stateUnknown) } }
         }
         itemObservers.removeAll()
+        // Receipt-owned complete files survive ARC teardown; only capabilities
+        // and reception buffers are released. No directory scanning/deletion.
+        managedRecords.removeAll(); managedPrepared.removeAll(); managedReviewed.removeAll()
     }
 }
