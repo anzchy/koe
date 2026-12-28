@@ -1,0 +1,206 @@
+# CI speedup: RED contract and GREEN implementation plan
+
+Status: RED only. Starting commit `7dddb9eefb81663e83e203133843a7877cbbfc6a`,
+branch `task/ci-speedup-owner-gates`, PR base `spec/35-local-library`.
+The integrator commits RED, dispatches GREEN, executes native/CI checks and opens
+the separate PR. No implementation, workflow or existing test is changed by RED.
+
+## Evidence and limits
+
+The supplied Koe timing snapshot inspected source `a6e14bb5000b5e5f5519859ea484c2f684ea7990`.
+It covers 60 recent runs over approximately 22 hours,
+52 successful workflows (mean 5.54 minutes), and 12 complete SHA groups (mean 7.99,
+median 8.75, P90 9.63 minutes). Fourteen paired P1 push/PR heads consumed 112.9
+macOS runner minutes on the push side. Apple-probe execution averaged 6.54 minutes.
+Structured stage means: Python 77.97s, Kit 68.27s, App 62.39s, CLI tests 53.29s,
+Probe 50.84s, iOS 39.23s. These are the integrator's measurements, parsed during
+RED, across changing implementations. They are not a fixed-code causal experiment
+or timings measured by this implementor.
+
+The supplied Mado retrospective was read in full, including sections 4–7. Apply its
+measurement, inventory, bounded-concurrency, policy-union and evidence-freshness
+lessons. Its Node numbers do not establish Koe gains. Prechecks must use the same
+scope as the full run. Artifact fanout and caching are separate later experiments.
+
+## Coverage and ownership graph
+
+```text
+PR merged checkout / master push / spec/** integration push / manual
+  -> always classifier (base + checked head policies, validated diff)
+     -> Python contracts + broad tests discovery (Linux)
+     -> P1 macOS: real helper -> CLI replay + no-Python-PATH replay
+                  -> full Kit + Store and CLI tests, fresh domain reports
+                  -> reporting integration fixtures, serial or measured two-process pilot
+     -> P1 iOS: strict iOS 26 shared package + Store product compile
+     -> delegator CI-only: Probe tests + native App build
+                           + Linux-skipped native Python classes, serial
+     -> independent command runtime job
+     -> independent credential job (broad repository scan always selected)
+  -> always final status: every selected lane succeeded for this checked head
+
+C1 cold dependency probe -> unchanged independent host/iOS experiment
+local check.py apple/auto -> unchanged full local receipt contract
+```
+
+Current duplication is executable routing, not a claim that the results are
+interchangeable: `apple_ci.sh macos/ios` plus delegator `check.py --profile apple`
+both arrange Kit/CLI/replay/iOS. The latter also reruns broad Python discovery.
+Probe and native App are unique. Command/credential jobs remain independent;
+their prerequisites may compile overlapping sources and are not removed as
+duplicate acceptance domains. Store's true CLI helper prerequisite stays genuine.
+
+Linux discovery preserves every existing test and its original platform skips.
+Its skipped native coverage must have a macOS owner: `NativeLauncherTests` and
+`BuilderIntegrationTests`, plus the three reporting integration test methods
+(four Swift fixture executions). The builder tests share HEAD/business-file state
+and stay serial. Mutable Swift fake tools remain per fixture. No launcher binary
+reuse: the 17 historical constant sets are not byte-identical.
+
+## RED paired controls
+
+`tests/test_ci_speedup_contract.py` reads actual JSON workflows, local plan and
+existing fixture inventory. All execution here is pure Python or mocks.
+
+| Contract | Positive / preserved control | Negative / changed behavior |
+| --- | --- | --- |
+| A triggers | PR, master, nested spec integration, manual; default merged checkout and read-only token | ordinary feature push must not launch another P1 |
+| B owners | Probe/App retained; native-only Python classes retained; local full plan retained; independent safety and broad Linux discovery | shared domains count one CI owner; remove delegator's duplicate full Python discovery |
+| C scope | audited docs can omit native, credentials remain; base/head rules union in either direction | code/manifests/locks/scripts/workflow/contracts/fixtures/relevant tests, policy edits, unknown or malformed inputs run full |
+| C comparison | injected Git returns valid merge-base, two policy blobs and NUL-separated changed paths | Git nonzero/exception/malformed merge-base cannot yield narrowed success; rename old/new paths included |
+| C final | selected success plus unselected skip accepted | selected skip/cancel/fail/pending/neutral, missing/stale head, failed classifier, empty/unknown scope rejected |
+| E pilot | exact three original method IDs and four fixture calls; two process slots; count and exits retained | zero/skipped/missing/duplicate/foreign results and failed processes rejected; no serial duplicate |
+
+Missing new seams are deliberate assertion failures, not successful execution of
+their paired branches. RED's machine receipt separates assertion failures from
+errors, skips, successful methods and successful subtests. No test is waived or
+marked expectedFailure. Native redaction/report proofs remain existing tests;
+their pure parsers are exercised separately, real fixtures are requested below.
+An additional preservation control directly executes the original three fixture
+methods with only tool discovery/process execution mocked. All four scenarios
+retain their actual assertions and fresh caches; this is explicitly not a native run.
+
+Final RED execution: 28 test methods, 9 passed, 19 failed methods (31 assertion
+failure events including subtests), 0 errors, 0 skips. Separate preservation run:
+21 methods passed, 0 failures/errors/skips. The private execution history includes
+earlier candidates and repetitions. Native execution and performance remain unrun.
+
+## Proposed GREEN write set
+
+| File | Intended change and boundary |
+| --- | --- |
+| `.github/workflows/koe-p1.yml` | Restrict push to master/spec/**; keep PR/manual, trusted read-only checkout, existing required names; add classifier and always final job; gate lanes using outputs; keep one fixture route, adopt two workers only after measurement |
+| `.github/workflows/koe-delegator.yml` | Keep skills checks and unique Apple checks; replace full local Apple profile with CI-only wrapper; use same scope implementation; retain private redacted diagnostics |
+| `tools/ci/ci_scope.py` (new) | Pure policy classifier, injected-Git comparison, final reducer and CLI; never execute policy code |
+| `tools/ci/ci_scope_rules.json` (new) | Versioned allowlist of dependency closures; initially narrow only explicitly audited Markdown docs; unproven pure-tool changes stay full |
+| `tools/ci/ci_plan.py` (new) | CI-only plan and strict execution wrapper; reuse execution utilities, retain Probe/App and explicitly selected native Python classes, omit shared domain reruns |
+| `tools/ci/fixture_processes.py` (new) | Plan/run original method IDs as independent unittest subprocesses, bounded at two; inventory/result/exit validation and serial fallback |
+| `tools/ci/ci_timing.py` (new) | Monotonic structured timing for actual resolve/build/test commands, exit preservation and sanitized metadata |
+| `tools/ci/apple_ci.sh` (limited edit) | Add stage timing around real resolve/build/test/replay; preserve strict platform, package pins, fresh reports and no-Python-PATH replay |
+| `tools/ci/apple_check_diagnostics.py` (limited edit) | Recognize CI-native Python row name and map to existing bounded Python diagnostic/bundle channel; preserve legacy local row support and artifact allowlist |
+| `tools/ci/README.md` | Document owners, final required check, scope behavior and root-only native measurement procedure |
+| `tests/test_ci_workflow.py`, `tests/test_apple_check_diagnostics.py` | Compatible assertion updates listed below; preserve guard strength |
+| `.agents/skills/koe-delegator/scripts/test_check.py` | One workflow-route assertion update, coordinated with root because it is shared |
+| `tests/test_ci_speedup_contract.py` | Keep RED controls; add meaningful implementation/error/mutation cases where necessary, never remove failures to obtain green |
+| `docs/validation/ci-speedup-plan.md` | Append verified results and decisions |
+
+No change is proposed to local `check.py`, production manifests/locks, security
+semantics, platform requirements, test timeouts/skips, C1 probe or other worktrees.
+If the existing execution utility cannot support isolated CI timing/native Python
+receipts without change, send root a concrete shared-file proposal first.
+
+### New behavior interfaces fixed by RED
+
+- `ci_scope.classify(paths, *, base_policy, head_policy, comparison_ok)` returns
+  `lanes`; always add credentials. Validate schema, lane names and canonical paths;
+  union both policy evaluations. Sensitive/policy input changes override narrowing.
+- `ci_scope.classify_git(repo, *, base, head, run)` validates merge-base, reads both
+  policy blobs with Git, and consumes `git diff --name-only -z --no-renames` so
+  additions and deletions both participate. Return `head`, `lanes`,
+  `comparison_ok`. Comparison errors select full and mark failure. CLI fetch/checkout
+  must make base/head available; use full history or explicit validated fetch.
+- `ci_scope.final_status(plan, results, *, head)` accepts only success for every
+  selected lane with matching checked head. Unselected skip is allowed. Final job
+  uses `always()` and needs every other job; classifier has no job-level condition.
+  Existing required job names remain unique; add final check to root's gate config
+  before considering conditional skips mergeable. No old head receipts are reused.
+- `ci_plan.plan_checks(repo, tools=...)` returns existing-style `checks` without
+  executing native tools during planning. CLI must run strict-26 checks and fresh
+  receipts, not just emit a plan. Native Python argv explicitly names both classes.
+- `fixture_processes.plan_cases(repo, workers=2)` returns exact method `cases`,
+  `workers=2`, `isolation=process`, `nested_workers=1`.
+  `run_cases(ids, workers=2, popen=...)` fills at most two subprocess slots, retains
+  each original ID and exit, and returns `passed` plus `results`. `summarize(ids, rows)`
+  validates exact inventory, positive tests, zero skips and zero process exits.
+  Workers use Python `-B -m unittest`, fresh fixture directories and no pool inside
+  the fixture methods. Any outer owner execution is serial around this pilot so
+  nested layers cannot multiply native concurrency. Root schedules its experiment.
+
+### Exact existing assertions needing compatible updates
+
+1. `WorkflowTests.test_jobs_are_independent_and_no_missing_package_skip_or_secrets`
+   in `tests/test_ci_workflow.py`: the five-job exact set (line 18) must include
+   classifier/final; blanket no-job-`if` (line 21) becomes explicit classifier/final
+   and lane-gating controls, with paired selected/unselected outcomes. The exact
+   serial report-discovery command (line 29) changes only if the pilot is adopted;
+   replace it with pilot plus inventory guards, otherwise retain it exactly.
+   Preserve no continue-on-error, secrets, missing-package skips, Python version,
+   independent safety execution and iOS command assertions. Step `if` restrictions
+   remain unless adding timing finalization, then allow only explicit `always()`.
+2. `Checks.test_ci_routes_real_apple_sources_to_probe_and_app_checks` in shared
+   `test_check.py`: lines 341–343 bind inspect's apple output and full local profile.
+   Replace with actual shared classifier wiring and CI-only strict execution;
+   preserve Probe/App presence and skills route (line 344).
+3. `AppleCheckDiagnosticsTests.test_workflow_appends_failure_only_diagnostics_without_weakening_checks`
+   in `tests/test_apple_check_diagnostics.py`: exact old invocation and positional
+   indices at lines 253–268 must locate steps by identity and check the CI wrapper.
+   Preserve strict execution, failure-only diagnostics, exact private hosted guard,
+   upload success predicate, three-day retention and exact four-file allowlist.
+   Add legacy/new Python row paired controls; do not broaden artifact globs.
+
+No fixture test methods, assertions on actual reports, package pin controls or
+local checker behavioral assertions need removal. No other existing assertion
+change is currently justified; surface unexpected compatibility failures to root.
+
+## Ordered GREEN steps and acceptance
+
+1. **A (about 0.5 day):** trigger-only change; run event matrix and inspect actual
+   PR merged checkout/master/spec/manual runs. Keep separate timing evidence.
+2. **B (about 1 day):** CI wrapper/owner map, native-only Python selection and
+   diagnostic compatibility. Prove current-vs-new test ID inventory union, true
+   helper preparation, domain reports and failure propagation with mocks, then
+   root runs real native acceptance. Coordinate shared test edit before writing.
+3. **C (about 1 day):** shared classifier and always final status. Use both policies,
+   fail closed on fetch/comparison/policy errors, test renames/deletions and malformed
+   Git outputs. No new precheck lane. Audited pure tools can narrow only after
+   proving their dependency closure. Verify workflow wiring and selected skipped
+   jobs cannot pass final; document required-check transition for root.
+4. **D (about 0.5 day):** instrument actual stages and preserve command exit codes;
+   publish queue separately from execution and total runner minutes. Record exact
+   candidate head, run/attempt, toolchain, OS/SDK, cold/warm and load. No sensitive
+   arguments, raw compiler output or private paths in public timing records.
+5. **E (about 0.5 day plus scheduled measurements):** pilot two process workers
+   against the unchanged three-method/four-build fixture inventory. Mock scheduler
+   proves bounds and exit preservation; root measures serial vs two-worker on
+   otherwise identical pinned candidates. Root must explicitly schedule the bounded
+   experiment; no implementor native work. Reject/defer E if gain is not supported.
+   RED allows the existing serial workflow route so it cannot force adoption of
+   an unproven optimization; helper pilot controls still require the bounded
+   experiment to preserve behavior. Do not run both serial and pilot in CI.
+6. **Acceptance (root):** native full Python regression, strict macOS 26/iOS 26,
+   Kit/Store/CLI/replay including no-Python-PATH, Probe/App, independent safety,
+   redaction, missing/stale/zero/skipped/failing reports, exact fresh domain proofs.
+   C1 stays cold. No cached acceptance receipts. Native fixture mocks do not qualify.
+7. **Measurement (root):** one pair at a time; at least three comparable serial vs
+   two-worker fixture pairs, report median and individual results, cold/warm and
+   load; at least ten representative successful PR groups per A/B stage before
+   broad CI speed claims. Include failed/cancelled runs and rerun rate separately.
+   Capture GitHub created/started/completed times, queue, execution, full check-group
+   wall clock and summed macOS runner minutes. Check toolchain equality before
+   interpreting gains. Historical baseline remains contextual. A five-minute target
+   is experimental, never an acceptance claim without evidence.
+8. **Delivery (root):** recheck head/write-set/baseline hashes; commit RED separately,
+   implement/commit GREEN, run CI, open PR against `spec/35-local-library`, get
+   independent Opus + Agy reviews and resolve findings. Drift requires fresh proof.
+
+RED stop condition: handoff, baseline hashes and structured root build request are
+saved; implementor stops writing. The handoff reports actual counts and limitations.
