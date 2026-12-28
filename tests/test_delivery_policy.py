@@ -1,7 +1,7 @@
 """#50 RED: real entry-point regressions, preserved controls, future contracts.
 
-Run with unittest discovery. Contract tests SKIP until the proposed module exists;
-those skips are NOT behavioral RED and must become executed tests in GREEN.
+Run with unittest discovery. All implemented evaluator/collector contracts execute;
+protected entry-point wiring is reported separately until root applies its patch.
 All external calls are mocked; RunStore writes only within TemporaryDirectory.
 """
 import copy
@@ -148,6 +148,13 @@ class PreservedControls(unittest.TestCase):
         p, s = fixture()
         p.update(read_only=True, write_set=[], read_strategy='git_objects',
                  subject=dict(cwd='/tmp/subject', base=A, head=C, branch='task/other'))
+        subject_intent = intent(); subject_intent['ticket_branch'] = 'task/other'
+        subject_intent['registration_id'] = 'SUBJECT-r1'
+        p['subject_task_id'] = 'SUBJECT'
+        subject_facts = facts(); subject_facts['pr'].update(head_ref='task/other', head_sha=C)
+        subject_facts['evidence_head'] = C
+        p['subject_delivery'] = subject_intent
+        s['subject_delivery_facts'] = subject_facts
         s['subject'] = dict(p['subject'], cwd=str(Path(p['subject']['cwd']).resolve()),
                             base_exists=True, head_exists=True, is_ancestor=True)
         self.assertEqual(preflight.validate_snapshot(p, s)['status'], 'ready')
@@ -197,7 +204,8 @@ class PreservedControls(unittest.TestCase):
         p = dict(task_id='T50', action_id='D50', delivery=intent())
         class Store:
             def load(self):
-                return dict(actions={'D50': dict(task_id='T50', kind='dispatch',
+                return dict(tasks={'T50': dict(delivery=intent())},
+                    actions={'D50': dict(task_id='T50', kind='dispatch',
                     payload={k: v for k, v in p.items() if k != 'action_id'})})
         store = Store(); dispatch.bound_action(p, store)
         changed = copy.deepcopy(p); changed['delivery']['expected_target'] = 'spec/35-local-library'
@@ -205,7 +213,7 @@ class PreservedControls(unittest.TestCase):
             dispatch.bound_action(changed, store)
 
     def test_real_collector_only_issues_read_queries(self):
-        p, _ = fixture(); calls = []
+        p, _ = fixture(); p.pop('delivery'); calls = []
         def run(argv, **kwargs):
             calls.append(argv)
             if argv[0] == 'herdr':
@@ -231,7 +239,6 @@ else:
     delivery_policy = None
 
 
-@unittest.skipIf(delivery_policy is None, 'CONTRACT ONLY: future evaluator/collector not implemented; not behavioral RED')
 class FuturePolicyContract(unittest.TestCase):
     """Proposed public seam; no fallback evaluator or production reimplementation."""
     def evaluate(self, record=None, live=None, accepted=None, **kw):

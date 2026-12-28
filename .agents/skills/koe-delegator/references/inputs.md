@@ -126,3 +126,19 @@ python3 -B .agent/skills/koe-delegator/scripts/runtime.py \
 ```
 
 更换轮次后重新核对原生依赖并推进原前置任务；历史事件和动作定义不改。安全取代失败时保留具体原因，不通过直接写status或改运行文件绕过。
+
+## 新票 planning entry（v1）
+
+唯一规范为 [delivery-policy.md](../../../../docs/agents/delivery-policy.md)。新 run 保持
+原 runtime scope/authorization，另加 scope.delivery_policy={"schema":1,"version":1}。
+不允许 integration_branch=default_branch，不允许 merge_default=true。
+
+preflight.py --register FILE --store RUN；FILE 含 task_id、metadata（既有 issue/head/base/source
+形状），续轮另含 predecessor。入口实时读默认、生成 metadata.delivery 并调用既有登记。
+初票 branch tip 必须等于实时默认；续轮保持原始意图和 starting_point，固定新 head/base，
+不覆盖旧 snapshot。旧 run load 不升级；低层 runtime register 不是新安全边界。
+
+dispatch payload.delivery 必须等于任务的持久 delivery。审核另含 subject_task_id 与
+subject_delivery，指向持久 subject task，actor 自身仍独立核对。收件保留既有 reports 形状，
+最终 root policy 读取被登记 SHA-256 固定的 delivery-verification 回执（详见唯一规范）。
+无 snapshot 的精确旧 run/task 可从 accepted legacy 只读投影；未知任务不能借用身份。

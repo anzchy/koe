@@ -1,32 +1,123 @@
 {
   "name": "Koe delegator autonomy",
-  "on": {"pull_request": {}, "push": {"branches": ["master"]}, "workflow_dispatch": {}},
-  "permissions": {"contents": "read"},
-  "concurrency": {"group": "koe-delegator-${{ github.ref }}", "cancel-in-progress": true},
+  "on": {
+    "pull_request": {},
+    "push": {
+      "branches": [
+        "master"
+      ]
+    },
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read",
+    "pull-requests": "read"
+  },
+  "concurrency": {
+    "group": "koe-delegator-${{ github.ref }}",
+    "cancel-in-progress": true
+  },
   "jobs": {
     "inspect": {
       "runs-on": "ubuntu-latest",
-      "outputs": {"apple": "${{ steps.sources.outputs.apple }}"},
+      "outputs": {
+        "apple": "${{ steps.sources.outputs.apple }}"
+      },
       "steps": [
-        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
-        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
-        {"id": "sources", "run": "python3 -c \"from pathlib import Path; import os; present=Path('apps/apple').is_dir(); open(os.environ['GITHUB_OUTPUT'],'a').write('apple='+str(present).lower()+'\\n'); print('Apple checks applicable' if present else 'Apple checks not_applicable: source absent on this branch')\""},
-        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile skills --output .koe-evidence/ci-skills.json"}
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false,
+            "fetch-depth": 0
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "id": "sources",
+          "run": "python3 -c \"from pathlib import Path; import os; present=Path('apps/apple').is_dir(); open(os.environ['GITHUB_OUTPUT'],'a').write('apple='+str(present).lower()+'\\n'); print('Apple checks applicable' if present else 'Apple checks not_applicable: source absent on this branch')\""
+        },
+        {
+          "run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile skills --output .koe-evidence/ci-skills.json"
+        },
+        {
+          "name": "Delivery policy Python regressions",
+          "run": "python3 -B -m unittest discover -s tests -p 'test_delivery_policy*.py' -v"
+        },
+        {
+          "name": "Delivery routing from accepted default",
+          "id": "delivery-routing",
+          "if": "always()",
+          "env": {
+            "GH_TOKEN": "${{ github.token }}"
+          },
+          "run": "python3 -I -B - <<'LOADER'\nimport base64\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport subprocess\nimport sys\n\n# This setup is part of the reviewed workflow. It never runs candidate Python.\nworkspace = Path(os.environ['GITHUB_WORKSPACE'])\noutput = Path(os.environ['RUNNER_TEMP']) / 'koe-delivery-routing.json'\nsha = re.compile(r'^[0-9a-f]{40}$')\nrepo = 'anzchy/koe'\npaths = ['tools/ci/delivery_policy.py', 'docs/agents/delivery-policy.json']\n\ndef run(argv, env=None):\n    result = subprocess.run(argv, text=True, capture_output=True, env=env, timeout=90)\n    if result.returncode:\n        raise ValueError()\n    return result.stdout\n\ndef api(path):\n    return json.loads(run(['gh', 'api', '--method', 'GET', path]))\n\ndef blocked():\n    return dict(schema=1, status='blocked', assurance='routing', formal=True,\n                issues=['trusted_setup_unavailable'])\n\ntry:\n    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())\n    if not isinstance(event.get('pull_request'), dict):\n        value = dict(schema=1, status='not_applicable', assurance='none', formal=False,\n                     issues=['no_pr_context'])\n        code = 0\n    else:\n        requested = os.environ['GITHUB_REPOSITORY']\n        if requested not in ('anzchy/koe', 'anzchy/getseed-app'):\n            raise ValueError()\n        metadata = api('repos/' + requested)\n        if (metadata['id'], metadata['node_id'], metadata['full_name']) != (1508416771, 'R_kgDOWeidAw', repo):\n            raise ValueError()\n        # GitHub-generated branch metadata, still constrained before path use.\n        name = metadata['default_branch']\n        if not isinstance(name, str) or not name or any(c in name for c in '\\r\\n?#'):\n            raise ValueError()\n        from urllib.parse import quote\n        default = api('repos/' + repo + '/git/ref/heads/' + quote(name, safe=''))['object']['sha']\n        number = event['number']\n        if type(number) is not int or number < 1:\n            raise ValueError()\n        pr = api('repos/' + repo + '/pulls/' + str(number))\n        if pr['base']['repo']['id'] != 1508416771 or pr['head']['repo']['id'] != 1508416771:\n            raise ValueError()\n        if (event['pull_request']['head']['sha'] != pr['head']['sha'] or\n                event['pull_request']['base']['ref'] != pr['base']['ref']):\n            raise ValueError()\n        target = pr['base']['ref']\n        base = api('repos/' + repo + '/git/ref/heads/' + quote(target, safe=''))['object']['sha']\n        objects = {default, base, pr['head']['sha']}\n        if not all(isinstance(oid, str) and sha.fullmatch(oid) for oid in objects):\n            raise ValueError()\n        origin = run(['git', '-C', str(workspace), 'remote', 'get-url', 'origin']).strip()\n        if origin not in { 'https://github.com/' + alias + suffix\n                          for alias in ('anzchy/koe', 'anzchy/getseed-app') for suffix in ('', '.git') }:\n            raise ValueError()\n        # Explicit CI object preparation only. Credentials are per-process env;\n        # no persisted token, global Git config, candidate hooks or raw diagnostics.\n        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='1',\n                   GIT_CONFIG_KEY_0='http.https://github.com/.extraheader',\n                   GIT_CONFIG_VALUE_0='AUTHORIZATION: basic ' + base64.b64encode(\n                       ('x-access-token:' + os.environ['GH_TOKEN']).encode()).decode())\n        run(['git', '-C', str(workspace), 'fetch', '--no-tags', 'origin', *sorted(objects)], env=env)\n        names = run(['git', '-C', str(workspace), 'ls-tree', '--name-only', default, '--', *paths]).splitlines()\n        if not names:\n            value = dict(schema=1, status='bootstrap_required', assurance='none', formal=False,\n                         observed_default=dict(name=name, sha=default, source='github_repo_ref'),\n                         source_head=pr['head']['sha'], pr=number,\n                         issues=['accepted_policy_not_deployed'])\n            code = 0  # explicit non-gate observation; root bootstrap review required\n        elif set(names) != set(paths):\n            value, code = blocked(), 1\n        else:\n            directory = Path(os.environ['RUNNER_TEMP']) / 'koe-delivery-accepted'\n            directory.mkdir(exist_ok=True)\n            runner = directory / 'runner.py'\n            runner.write_text(run(['git', '-C', str(workspace), 'show', default + ':' + paths[0]]))\n            # -I prevents candidate checkout/PYTHONPATH imports. The accepted runner\n            # re-reads repo/PR/default and checks its bytes against that default blob.\n            completed = subprocess.run([sys.executable, '-I', '-B', str(runner),\n                '--cwd', str(workspace), '--repository', repo, '--event', os.environ['GITHUB_EVENT_PATH']],\n                text=True, capture_output=True, timeout=180)\n            value = json.loads(completed.stdout)\n            if value.get('status') == 'pass':\n                if value.get('assurance') != 'routing' or value.get('formal') is not True:\n                    raise ValueError()\n                if completed.returncode != 0:raise ValueError()\n                code = 0\n            elif value.get('status') == 'bootstrap_required' and value.get('formal') is False:\n                code = completed.returncode\n            else:\n                code = 1\nexcept (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):\n    value, code = blocked(), 1\noutput.write_text(json.dumps(value, sort_keys=True) + '\\n')\nprint(json.dumps(value, sort_keys=True))\nwith Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:\n    summary.write('Delivery routing receipt: `' + value['status'] + '`; assurance=`' +\n                  value['assurance'] + '`. This does not authorize merge or prove local QA/review.\\n')\nsys.exit(code)\nLOADER\n"
+        },
+        {
+          "name": "Upload delivery routing receipt",
+          "if": "always()",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "delivery-routing-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/koe-delivery-routing.json",
+            "if-no-files-found": "error",
+            "retention-days": 7
+          }
+        }
       ]
     },
     "apple-probe": {
-      "needs": ["inspect"],
+      "needs": [
+        "inspect"
+      ],
       "if": "needs.inspect.outputs.apple == 'true'",
       "runs-on": "macos-26",
       "timeout-minutes": 30,
       "steps": [
-        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
-        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
-        {"run": "command -v xcodegen >/dev/null || brew install xcodegen"},
-        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"},
-        {"name": "Sanitized Apple failure diagnostics", "if": "failure()", "run": "python3 -B tools/ci/apple_check_diagnostics.py"},
-        {"id": "apple-failure-bundle", "name": "Build redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true", "run": "python3 -B tools/ci/apple_check_diagnostics.py --bundle --failure --runner-environment github-hosted --runner-os macOS --runner-label macos-26 --private-repo true --source-head \"${{ github.event.pull_request.head.sha || github.sha }}\""},
-        {"name": "Upload redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true && steps.apple-failure-bundle.outcome == 'success'", "uses": "actions/upload-artifact@v4", "with": {"name": "koe-apple-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}", "path": "${{ runner.temp }}/koe-apple-failure-bundle/probe-tests.log\n${{ runner.temp }}/koe-apple-failure-bundle/python-regressions.log\n${{ runner.temp }}/koe-apple-failure-bundle/manifest.json\n${{ runner.temp }}/koe-apple-failure-bundle/toolchain.json", "retention-days": 3, "if-no-files-found": "error"}}
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "command -v xcodegen >/dev/null || brew install xcodegen"
+        },
+        {
+          "run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"
+        },
+        {
+          "name": "Sanitized Apple failure diagnostics",
+          "if": "failure()",
+          "run": "python3 -B tools/ci/apple_check_diagnostics.py"
+        },
+        {
+          "id": "apple-failure-bundle",
+          "name": "Build redacted Apple failure bundle",
+          "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true",
+          "run": "python3 -B tools/ci/apple_check_diagnostics.py --bundle --failure --runner-environment github-hosted --runner-os macOS --runner-label macos-26 --private-repo true --source-head \"${{ github.event.pull_request.head.sha || github.sha }}\""
+        },
+        {
+          "name": "Upload redacted Apple failure bundle",
+          "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true && steps.apple-failure-bundle.outcome == 'success'",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "koe-apple-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/koe-apple-failure-bundle/probe-tests.log\n${{ runner.temp }}/koe-apple-failure-bundle/python-regressions.log\n${{ runner.temp }}/koe-apple-failure-bundle/manifest.json\n${{ runner.temp }}/koe-apple-failure-bundle/toolchain.json",
+            "retention-days": 3,
+            "if-no-files-found": "error"
+          }
+        }
       ]
     }
   }

@@ -2,12 +2,22 @@
 
 ## 分支与验证
 
-- 核对 `origin` 为 `anzchy/getseed-app`，取真实默认分支（当前 `master`）。在干净工作树从最新默认基线建立本次专用的 `spec/<父票>-<slug>` 集成分支，保留初始 SHA。已存在时核对归属、祖先和相关 PR 后续用，不覆盖。每张票从当时已验收的集成 SHA 独立分支。并行开发可重叠，集成一次只处理一张。
+- 新票从已验证仓库实时默认头建独立短分支/worktree，PR 直接回实际默认分支；
+  不复用已合并票分支。规划/派工/最终交付按[唯一策略](../../../../docs/agents/delivery-policy.md)
+  使用持久 snapshot 和共享 lint。并行票在默认头前进后建新轮次、同步并重验；旧证据不覆盖。
+  以下 Spec 汇合条款仅用于 accepted policy 精确 #45/#49 legacy 投影；不得推广成新票默认。
 - 等实施者停写。逐文件检查 `git status --short`、跟踪和新文件、范围、敏感信息、构建产物与 `git diff --check`。只按核定路径暂存，复核暂存差异后由 delegator 提交。多工作树同票按确定顺序在干净票分支合并已核对的本地提交。冲突或接口不兼容交负责实施者整改。不得丢弃既有改动、整树暂存、强推或替用户清理工作树。
 - 验证最终候选提交本身。只有声明的文件进入验证树。读取本次实际工程、CI 定义和票面，复跑关键成功路径、失败反例、相关回归、跨平台构建和安全检查。记录完整 SHA、OS、工具版本、命令、测试数量、退出状态和未覆盖项。检查过滤测试确有运行，不能用编译成功替代行为验收。
 - P1 若已有对应入口，按票运行 `swift test --package-path apps/apple/KoeKit`、KoeCLI 同源回放、iOS Simulator 共享包编译、Python 契约重建对比和 P0 回归。#11 核 9 个列表样本及三套测试替身，#14 补 44 个下载与 Ogg 样本。未获真机授权的工作只可记录离线结果；必验缺失可留 Draft，不标完成。
 
-## 票级 PR
+## 短分支交付
+
+新票 PR target 取持久登记的实时默认名。先允许无 PR 派工，已观察 PR 后核实际 refs/head；
+最终使用 delivery_policy.py --store/--task --phase pr 取得 root_policy 结论，再完成现有
+验证、双审和人工授权门禁。CI 仅 routing assurance；两者不互换。reviewed PR 后停止，
+不得交 advance 自动合入默认分支。bootstrap_required 不算正式政策 PASS。
+
+## 票级 PR（历史 Spec 路由）
 
 在已授权范围推送仅属于本次的集成分支与票分支。先按 head/base 查询已有 PR，复用当前票的正确 PR。验证后用 `gh pr create --draft --base "$INTEGRATION" --head "$TICKET_BRANCH" --title "$TITLE" --body-file "$BODY"`。说明 Spec、Refs、交付、验收证据和剩余风险。避免自动关票关键词。读取实际 PR 与 CI，不能把未触发的 workflow 当作绿灯。
 

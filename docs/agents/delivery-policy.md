@@ -1,44 +1,52 @@
-# 短分支交付策略 v1：#50 RED 设计
+# 短分支交付策略 v1
 
-状态：设计与行为 RED，尚未实施或部署。任务 DELIVERY50-R1-RED；冻结代码基线
-`9e1bf79d789aa105826cacef61e2382cd3656721`。本文件是策略行为的唯一规范；
-GREEN 的 skill references 仅链接本文件和说明操作顺序，不复制一套规则。
+DELIVERY50-R2-GREEN 候选实现；RED 基线为
+`9b43f012664e51bba9c44913fc3b585c21a63b56`。受保护 skill 接线仍以私有 patch
+交 root 集成，当前树不宣称全部 GREEN。JSON 是待审候选数据，不是已部署政策。
+本文件是唯一行为规范，skill references 只说明入口与顺序并链接本文件。
 
-## 目标与权限
+## 交付模式与权限
 
-扩展既有 koe-delegator。新票从已验证仓库的实时默认分支头建立独立短分支和
-worktree，PR 回实际默认分支；当前 Koe 为 master，算法不得硬编码 master。
-Spec 父票保留依赖、整体验收和真机闭环责任，不要求长期代码集成分支。
+新票从已验证仓库的实时默认头建独立短分支/worktree；PR 回实际默认分支。
+Koe 当前 master，代码实时读取名称，不用 master 冒充发现结果。不复用已合并票分支。
+Spec 父票继续管理依赖、整体验收、真机闭环，不强制成为长期代码集成分支。
 
-新模式在 reviewed PR 交付处停止。政策 PASS、CI PASS、工单正文和实施者报告
-均不授予默认分支合并或发布权限。用户另行授权实际合入。现有 runtime 拒绝
-merge_default=true、integration_branch=default_branch，advance 仅执行授权 Spec
-合入，全部保留。不能把 integration_branch 写成 master 使旧推进器承担新模式。
-本设计不修改 runtime.py、advance.py；新 planning entry 与 legacy run 分开。
+两个独立票可从同一已接受 SHA 并行；A 合入后 B 的旧 snapshot 阻塞。B 吸收新
+默认头、重验影响范围、取得新 SHA 证据并登记新轮次，旧 snapshot 不覆盖。
+个人未审分支可 rebase；共享、已审或带冻结 RED/GREEN 引用时优先 merge 保历史。
+策略/collector 不执行这些操作。默认名漂移不得静默 retarget，需 root 明确迁移。
 
-## 新票、并行和更新
+新模式交到 reviewed PR 即止。runtime.py、advance.py 保持原样：merge_default=true
+与 integration_branch=default_branch 仍被拒绝；advance 仅执行授权 Spec 合入。
+新模式不交给旧推进器自动合入默认分支。CI PASS、政策 PASS、工单或实施者报告
+都不授予合入/发布权限。实际默认分支合入继续由用户另行授权。
 
-1. 新票规划时核验仓库身份，读取实时默认名和完整 SHA；检查票分支从未用于已合并
-   票。分支复用判断依赖完整的已合并 PR/登记历史，未知或分页不完整则 blocked。
-   不重用已合并的票分支，即使工作树干净或名称看起来相似。
-2. 保存版本化意图后再 dispatch。两个独立票可从同一个已接受 SHA 并行。A 合入后
-   B 的旧默认头不再满足合入门禁，必须吸收新默认头、重验受影响范围并更新双审。
-3. 个人未审分支可 rebase；共享、已审或带冻结 RED/GREEN 引用的分支优先 merge
-   保留历史。这些是 root 的后续操作，collector/lint 不执行任何同步。
-4. 新 SHA 必须匹配新证据。默认头或名称改变时，旧登记保留不改；创建继任轮次，
-   绑定新 snapshot、head 与验证/审查证据。不能通过覆盖旧 snapshot 消除漂移。
-5. 正式 PR 门禁要求当前默认头是候选 head 的祖先，并核对 evidence_head 和
-   evidence_default；对象不足时 blocked，不能把比较失败等同于已同步。
+## 两种保证，共用纯判定
 
-## 持久意图与数据 schema
+`tools/ci/delivery_policy.py` 的 evaluate 是纯函数，无 IO、不改输入。通过明确 phase
+调用同一组 refs/默认事实/对象/例外判定，输出稳定 issues，不输出原始 URL、凭据、
+stdout/stderr 或异常文本。
 
-GREEN 新增 accepted 数据路径：`docs/agents/delivery-policy.json`。
-UTF-8 JSON，顶层 `{schema:1, version:1, repository:"anzchy/koe", legacy:[...]}`。
-每个 legacy 元素严格包含 repository、pr（正整数）、registration_id（精确持久身份）、
-head_ref、base_ref、anchor（40 位 SHA）。拒绝重复身份/PR、未知 schema/version、
-空身份或不合法 refs；无通配符，无 spec/** 豁免。这里只设计，不在 RED 创建数据文件。
+| phase / assurance | 核验范围 | 不具备的保证 |
+| --- | --- | --- |
+| register / root_policy | 新规划 snapshot、首次 branch tip=live default；无 PR 可开工 | 尚无实现/审查证据 |
+| dispatch / root_policy | 持久意图、当前固定 head/live default；有 PR 才核实际 refs/head | 不代表验收或授权合入 |
+| pr / root_policy | 以上条件及持久 verification 回执的 head/base 新鲜绑定 | 双审、完整验收与权限仍走现有 root 门禁 |
+| routing / routing | GitHub 实际 repo/PR/refs、Git 对象关系、accepted 路由规则 | 不读取或证明本机 RunStore、双审、设备或 QA 执行 |
+| restore / none（CLI，状态 legacy_recoverable） | 历史记录可加载，不补写 | 不是政策 PASS 或新票豁免 |
 
-新 task metadata.delivery 的规范形状如下；示例 SHA 不是真实证据：
+root 完整交付必须同时满足 root_policy PASS、原有检查/双审/验收和独立权限门禁。
+较弱的 routing PASS 不能替代 root_policy 或完整交付门禁；CI 不要求上传私有账本。
+
+## 数据与不可变规划
+
+候选数据路径 `docs/agents/delivery-policy.json`：schema=1、version=1、repository
+为 canonical `anzchy/koe`，包含 root 给定的 repository_id/node_id 和精确 legacy 数组。
+legacy 元素为 repository/pr/registration_id/head_ref/base_ref/anchor；拒绝重复身份/PR、
+非法 ref/SHA/版本；没有 spec/** 通配豁免。参数 accepted_policy 是内部注入 seam，
+不是信任来源：公开 CLI 不接受候选 --policy，正式入口从实时默认 Git 对象装载数据。
+
+task metadata.delivery 例（示例 SHA 不是证据）：
 
 ```json
 {
@@ -46,186 +54,161 @@ head_ref、base_ref、anchor（40 位 SHA）。拒绝重复身份/PR、未知 sc
   "policy_version": 1,
   "mode": "short",
   "repository": "anzchy/koe",
-  "registration_id": "T50-r1",
+  "registration_id": "run50/T50",
   "ticket_branch": "task/50-delivery",
   "expected_target": "master",
-  "default": {"name": "master", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source": "github_repo_ref"}
+  "default": {"name": "master", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "source": "github_repo_ref"},
+  "starting_point": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "fixed_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
 ```
 
-登记 envelope 另外固定 accepted_policy_commit、accepted_policy_sha256、observed_at、
-观察命令种类（不保存 URL/stdout）和 task/head 身份。default.source 只接受已验证的
-`github_repo_ref` 或 `ls_remote_symref`。上述字段均在新任务登记时一次写入。
-登记身份不是调用者自行声明的授权凭证，必须从 root 管理的持久登记读取。
+新 run 使用现有可扩展 scope，另固定 `delivery_policy:{"schema":1,"version":1}`。
+原 integration_branch 字段仍为非默认的 legacy scope 标识；无需因此创建长期代码
+分支，也不允许把它改成 master 绕过授权。runtime 存储与权限模型不改。
 
-新 planning entry 复用 preflight.py，增加显式规划/登记入口，先 collect + evaluate
-phase=register，然后使用现有 RunStore.register_task 保存含 delivery 的 metadata。
-run 的 integration_branch 继续是原来的非默认分支；新任务 mode=short 的 action 不交
-advance/schedule_successors 推进，交 reviewed PR 后止步。新短票登记可使用同一个
-legacy scope 容器，但不继承其 Spec 合入目标或权限，也不要求新 runtime scope 模式。
+新 planning entry 是 preflight.py --register INPUT --store RUN。INPUT 含 task_id、
+metadata（现有 issue/attempt/head/base/source）、可选 predecessor。入口实时观察
+repo/default/branch，对 accepted 数据调用 plan_task 后用既有 register_task 保存 snapshot。
+默认 source 是 github_repo_ref；判定也认可已验证的 ls_remote_symref 观察，当前生产
+adapter 采用 GitHub repo/ref GET。origin/master 缓存和 PR.baseRefOid 均不算新鲜证明。
 
-所有新增 task 必须走新 planning entry，包括在旧 run 上添加新票。低层 RunStore
-仍是持久化原语，不宣称其 register 本身具备 policy enforcement。root dispatch
-入口对缺失 snapshot 的新任务 blocked，不能用旧 run 身份给予新票豁免。
+初票的实际本地 branch tip 必须等于 live default；不要求 PR 或 review。实现/整改
+续轮提供 predecessor：同票、同 branch、同原目标、同原始 starting_point，登记新的
+fixed_head 和 default snapshot，保存 continuation_of/origin_registration_id；旧记录不动。
+PR 若已出现，即检查 OPEN、精确 refs 与实际 source head；最终 pr 阶段必须已有 PR。
+新 snapshot 只写新任务，不用调用者 payload 覆盖旧任务。入口返回 accepted_commit/
+policy_sha256 供当次命令回执留证，snapshot 本身保存政策版本与观察来源。
 
-历史任务缺失 snapshot 时允许 load/recover，字节不补写、语义不改。恢复不代表
-允许交付或重新派新票。已有动作可对账、收件；继续旧 Spec 写派工或 PR 门禁须
-由 accepted 的在途精确登记核验，无法证明时 blocked。直接使用旧低层 API 仍可能
-绕过本地便利检查，因此部署还需要正式 PR 门禁，不能将文档宣称为仓库保护。
+历史 run 不自动升级或补字段。无 snapshot 的历史记录仍可恢复；旧 run 新建普通票
+必须新模式 pin，不能把“缺失”变成新票豁免。已核实精确 legacy 可在旧 run 上继续
+授权轮次；后继通过真实 predecessor 链回到 accepted 原登记，不改旧账本。
+低层 RunStore.register_task 仍是存储原语，不是新的安全边界；直接调用低层 API
+不能声称经过规划策略。正式 CI 路由与 root 显式门禁提供独立兜底，不夸大覆盖。
 
-## 一个模块、两种入口
+## Root 接线与实际回执
 
-`tools/ci/delivery_policy.py` 暴露：
+私有 patch 中，preflight 的 schema/collector/validate_snapshot 复用共享模块；任何
+收集失败明确 blocked。纯 validate_snapshot 可对受控短分支输入做规则预演，缺省
+只能使用无例外的 v1 规则，不能产生正式 accepted 证明；实际 collector 必须读取
+默认提交上的 accepted 数据。
 
-- `evaluate(registration, facts, accepted_policy, *, phase="pr", candidate_policy=None)`：
-  纯函数，不进程、不网络、不文件写入、不改输入。返回
-  `{schema:1,status:"pass"|"blocked"|"legacy_recoverable",issues:[稳定代码]}`。
-  phase=register 要求新意图完整、实时默认与预期目标相符、分支未复用，不要求尚未
-  创建的 PR 或 review 证据。phase=pr 要求全部实时事实与证据；phase=restore 仅允许
-  无 snapshot 的历史数据恢复，绝不能计为 gate PASS。非法类型/版本 fail closed。
-  candidate_policy 不参与授权，测试用它明确证明候选自放行被拒绝。
-- `collect(repository, *, query)`：外部调用注入。query 是绑定了本轮 PR/登记上下文的
-  adapter，调用形式 `query(kind, repository)`；kind 限 repository、default_ref、pr、
-  objects、branch_history、continuity。生产 adapter 只读，测试 adapter 完全内存化。
-  成功返回 `{status:"pass",facts:{...}}`；失败返回 blocked + 稳定 issues。
-  按顺序先核 repository 再取默认 ref；必要字段缺失/冲突/异常即 blocked。
-- 只读 CLI 提供 register/pr/restore 阶段的检查输出；规划登记的持久化由 preflight
-  现有状态入口调用，不让 lint 写 task。CLI blocked 返回非零，只有显式 pass 返回 0。
-  无 hook 安装功能，无自动 fetch、checkout、merge、push 或全局配置写入。
+dispatch 保留 action/caller 全载荷相等检查，再核 task 的持久 delivery。action 与
+caller 一致但覆盖 task 仍被拒绝。实际发送前再次 collect，根本意图从 task 解析。
+new-mode task 缺 snapshot blocked；不自动修补。resolve_registration 对新轮次核实
+实际 predecessor 链，未知任务不能复制一个 accepted legacy ID 冒充旧任务。
 
-facts 中 repository/verified_repository 表示核验结果；default 是新鲜的 name/sha/source；
-pr 含 number/state/head_ref/base_ref/head_sha；branch_used 表示已合并分支历史；
-objects_available/default_is_ancestor 表示独立 Git 对象核验；evidence_head/evidence_default
-来自持久验证回执。legacy 另外需要 continuity（registration_id、anchor、head_sha、
-is_ancestor、authorized_sync）。所有证明均绑定同一 repo/PR/head，不能取调用者自报 PASS。
+只读 audit 固定 subject_task_id/subject_delivery，使用 subject 对应的持久任务、PR
+和对象事实。actor 的 pane/cwd/branch/head 仍独立检查；actor B 不能代表 subject C。
+不读取 dirty actor 内容作被审代码，不触发构建或写操作。
 
-query 返回的形状：repository 为 `{repository,verified_repository,default_name}`；
-default_ref 为 `{name,sha,source}`；pr 为上述 PR 对象；objects 为四个对象/证据字段；
-branch_history 为 `{branch_used}`；continuity 为连续性对象或 short 模式的 null。
-collector 合成 facts；验证 repository.default_name 与 default_ref.name 一致。
-测试接口注入不是生产可信边界：生产 adapter 必须从下列独立读取取得这些事实。
+最终入口：
 
-GitHub 路径：只读 repo metadata 核 nameWithOwner/default_branch，再读取该实际
-`refs/heads/<name>`，不使用 PR.baseRefOid 当作新鲜默认头。Git 路径：只在 origin
-已确认为目标仓库后执行 `git ls-remote --symref origin HEAD`，要求唯一合法 symref
-与对应 HEAD SHA；仓库名无法验证则 blocked。origin/master 缓存不能替代实时读取。
+```sh
+python -B tools/ci/delivery_policy.py --cwd REPO --store RUN --task TASK --phase pr
+```
 
-objects adapter 仅执行本地 cat-file/merge-base --is-ancestor 等只读检查；GitHub
-查询只用 GET/read-only GraphQL。缺 ref、名称不符、网络失败、仓库不符、对象不足、
-默认头漂移全部 blocked，不猜测、自动 fetch、读取凭据文件或修改全局 Git。错误仅
-输出枚举代码，不包含原始 URL、凭据、stdout/stderr 或异常文本。真实 PR/默认 ref
-在规划、发送前和最终门禁分别重读；检查后又漂移需重新门禁。此设计不能消除检查
-到合入的竞态，实际合入还需 root 重新读取与仓库实际提供的保护/授权机制。
+check_root 从真实任务登记读取意图；verification_bindings 读取既有 reports[] 中被
+path/sha256 固定的 root 门禁 JSON，其 verification.verdict=PASS、unresolved=[]，
+pr/attempt/head/base 必须匹配该任务。报告必须位于 source.cwd/.koe-evidence，拒绝
+路径逃逸和目录内 symlink。读取的是已存在的验证回执，不建立新证据服务，不把
+CI 的 source/default 观察当作 QA 执行证明；执行者身份、双审和检查正执行数仍由
+现有 root 流程审验。变更 head/base/回执字节后旧报告不再满足政策新鲜度。
 
-## preflight / dispatch 接线
+## 实时 collector 与对象关系
 
-preflight.validate_plan_schema 为 delivery 字段增加严格 schema；collect 调用同一模块
-的 adapter；validate_snapshot 合并 actor 校验和 evaluate 的 issues，任何 blocked 均不能
-ready。独立单票 preflight 的传入记录只用于预演，不拥有替换持久意图的权力。
+collect(repository, query=...) 注入外部读取。query(kind,repository) 的 kind 固定为
+repository/default_ref/pr/objects/branch_history/continuity。collect 仅收集；evaluate
+才给策略结论。schema/调用失败只返回稳定错误代码。生产 GitHubQuery 只执行 GH
+GET 与本地 rev-parse/cat-file/merge-base/show 等只读命令，不 fetch 或改配置。
 
-dispatch.bound_action 先保留 action/caller 全载荷等值检查，再从 store.load().tasks
-取得原始登记。将 action.delivery 与 task.delivery 精确核对，拒绝缺失或覆盖；之后
-只把持久登记传给 preflight。不能因为 action 和 caller 恰好一致而忽略 task。
-本轮新增的实际反例专门执行这种“三方中的两方一致”。
+仓库必须核实 id=1508416771、node_id=R_kgDOWeidAw、full_name=anzchy/koe；旧别名
+anzchy/getseed-app 仅在同一 API 身份事实下接受，不泛化别名。runtime/advance 不改。
+实时默认名来自 repo metadata，再独立读取实际 refs/heads/<name>；PR source 来自
+实际 PR。branch_history 读取完整分页的已关闭 PR 判断已合并分支复用，缺页/错误
+则 blocked。未创建 PR 时允许从本地固定票分支继续。
 
-只读 auditor 的 actor pane/cwd/branch/head 继续独立校验；delivery 应取 subject 对应的
-持久任务登记和实际 PR，不能强迫审核者自己的分支等于票分支。audit action 固定
-subject_registration_id，root 从登记解析 subject delivery；subject base/head 对象
-存在性及祖先关系仍必须通过。不得复用 dirty actor 内容作为被审代码。
+facts.source_head 是 PR 源 SHA（无 PR 时是固定本地票分支 tip），不是 checkout HEAD。
+checked_commit/checked_parents/checked_tree 只记录 CI 合并测试 checkout 的观察；
+即使合并测试提交包含新默认头，source 未吸收它仍 blocked。short 模式独立检查
+默认头是 source 的祖先。缺默认/source/base/anchor 对象或浅历史不足均 blocked。
+collector 不自动补对象，既不猜测，也不依赖本地 remote-tracking 缓存。
 
-## 精确在途迁移
+legacy 的 base_sha/base_is_ancestor 来自实际 legacy 目标分支，anchor 连续性单独核实；
+不强加 short 的默认祖先条件。facts.continuity 的 authorized_sync 是旧契约兼容字段，
+生产只由 accepted 原登记 + 独立 anchor 祖先查询计算，含义是连续历史证明，绝不是
+调用者授予同步/合入权限。输入布尔值本身不是生产证明。default 漂移可作说明，
+legacy 验证基线与回执绑定实际 legacy base，不借用 default SHA 代替。
 
-| PR | head_ref | base_ref | 原锚点 |
-| --- | --- | --- | --- |
-| 45 | task/40-retention-observations | spec/35-local-library | ade275a8ae4ecba2336081ff6255cc6db12542c0 |
-| 49 | task/ci-speedup-owner-gates | spec/35-local-library | 87312097ea97c0e15d63d81f60020539d0292622 |
+## 精确 legacy
 
-仅限 anzchy/koe。GREEN 数据文件中的 registration_id 必须由 root 从实际在途登记
-核实后填入；本轮没有读取其他工作树，也没有发明这两个真实身份。测试中的
-accepted-45/accepted-49 是受控 fixture，不能复制到生产登记。身份未知时该例外 blocked。
+| PR | registration_id | head_ref | base_ref | anchor |
+| --- | --- | --- | --- | --- |
+| 45 | koe-p2a-c2-c5/C5-40-PREP-RED-NATIVE-R1 | task/40-retention-observations | spec/35-local-library | ade275a8ae4ecba2336081ff6255cc6db12542c0 |
+| 49 | koe-ci-speedup-20261228/CI-SPEEDUP-R1-RED | task/ci-speedup-owner-gates | spec/35-local-library | 87312097ea97c0e15d63d81f60020539d0292622 |
 
-legacy 意图另外保存 mode=legacy、anchor，expected_target 固定上表 base_ref。允许
-已授权同步后 head 前进，但要求锚点仍是当前 head 祖先、持久登记身份连续、同步
-有 root 已接受的记录，并且当前 PR 仍 OPEN、精确 repo/PR/refs 全匹配。新 SHA 需要
-新证据，不能凭旧 PASS 继承。默认 ref 的实时读取与对象可用性不豁免；legacy 的
-expected_target 不强制等于默认名，但原 snapshot 漂移仍须新一轮证据。
+身份由 root 对旧 run_id/首次实施 task 核实提供。legacy_view 精确解析旧 run/task 与
+source.branch，存在 PR 登记时也核对；只读投影，不回填旧文件。继续新轮次必须
+追溯实际 predecessor。CI 按 accepted 数据与实际 PR/refs/anchor 独立投影路由身份，
+不宣称持有本机登记。未知第三任务、相似 refs、不同 PR 或复制身份不能借用。
+关闭/合并/替换 PR 不可复用例外；新源 SHA 必须匹配新证据。移除或替换例外必须
+显式政策迁移审阅，不在本实现 retarget #45/#49，也不授予同步/合并操作权限。
 
-关闭、合并或被替换的 PR 立即不可使用例外；相同 PR 号/相似 refs/相同旧锚点
-但不同登记身份都不够。PR 替换通过 accepted policy 的显式迁移审阅处理。
-移除例外也是显式迁移，不在本实现静默 retarget #45/#49。
+## 可部署的 accepted runner 与 bootstrap
 
-## accepted policy 的来源与 bootstrap
+Linux inspect 的 always 步骤是受审 workflow 中的标准库 Python loader：
 
-PR 候选文件不是 accepted policy。root 在已核验默认 ref 的已接受提交固定 policy
-commit 和 blob SHA，从 Git 对象读 policy；不能使用候选 checkout、PR baseRefOid 或
-调用者 payload 自称 accepted。正式 CI 的执行器与 evaluator 也从受信的 accepted
-提交运行，候选代码只作为待审数据/测试。低权限、无 secret，不执行候选 hook。
-本地检查可以运行候选实现作开发验证，但不能据此授予例外或正式 gate PASS。
+1. 使用 GitHub event 文件与 GH_TOKEN（github.token；contents:read、pull-requests:read）
+   做 GET，核 repository identity、实时 default ref 和实际 PR；event 的 head/target
+   与实时 PR 不符则阻塞。无 PR 的 push/dispatch 事件输出 not_applicable，非 PR gate。
+2. checkout fetch-depth=0；setup 显式 fetch 实时 default、PR source、实际 base SHA。
+   仅在 CI setup 使用临时进程环境中的 HTTP header 鉴权，不保存 token/config；
+   origin 必须是已核实名的 GitHub URL。collector 本身始终只读。没有对象则阻塞。
+3. 从独立读取的默认 SHA 用 git ls-tree/show 提取 runner；不运行候选 checkout 的
+   Python。以 Python -I -B 在 RUNNER_TEMP 运行该 accepted blob，隔离候选 import path。
+   runner 再独立读取实时 repo/PR/default，核自身字节匹配该默认提交 runner，并从
+   同提交装载 policy。候选 JSON 的新例外无权影响本 PR。
+4. 输出并上传 routing 收据：status/assurance/formal、accepted_commit、runner/policy
+   SHA-256、source_head、observed_default 及 checked merge commit 观察。失败非零；
+   不输出原始工具错误/URL/凭据。收据丢失不能视为通过。
 
-首个 policy PR 的默认分支尚无模块/数据：root 审阅本设计、冻结首版 diff、两个在途
-身份与数据 digest，给这一个 PR/head 做明确 bootstrap 验证和合入决定；标记 bootstrap
-人工门禁，不能装作既有 CI 已强制执行，也不能自封候选数据为 accepted。bootstrap
-只接受本题给定的两个例外，不允许候选临时增加第三个。合入后才以默认分支上的
-受审首版作为后续权威来源。首个 PR head 改变需重新核对 bootstrap。
+首次 policy PR 的默认提交尚无 runner/data：loader 输出 bootstrap_required、formal=false、
+assurance=none、固定的观察 source/default，作为明确非正式门禁状态；退出 0 只表示
+成功报告“尚未部署”，绝不称为 policy PASS，也不使用 continue-on-error。候选行为
+测试仍正常执行并可失败，root 无需先绕过既有 CI。只有两份文件都缺失才 bootstrap，
+部分部署、对象不可读、runner 不匹配、收集失败均为 blocked/非零。
 
-后续 policy 修改仍由旧 accepted policy 审候选 PR；新例外不能帮助该候选自放行。
-需要改变例外或 evaluator 规则时，在独立 policy diff 上由 root 明确审阅；合入后
-下一轮才使用新版本。无法用旧版满足的变更先保持 blocked，交 root 决定显式迁移，
-不构建通用授权框架、不扩大 runtime 权限。
+root 必须对固定候选 head/diff、两个给定 legacy、候选测试证据做人工 bootstrap 复核，
+另行决定实际合入。合入默认后才使用 accepted runner/data 运行正式 routing gate。
+后续政策修改受旧 accepted 规则检查；新例外不得帮助候选自己放行。需要不兼容迁移
+时明确 root 审阅，不构建签名服务、远端账本、token 系统或新授权框架。
 
-## CI 生效与检查结论
+loader 所在 workflow 也属于受审变更；root 必须核对固定 head/diff 中 loader 的执行与
+收据来源。候选修改 loader 时不能用自身产生的收据替代该审阅。收据是可复核的
+运行结果，不是签名或不可伪造的执行证明。
 
-复用 `.github/workflows/koe-delegator.yml` 的 Linux inspect 增加 always 执行的 policy
-步骤，不增加 macOS lane。正式 gate 不设 paths/Apple 源条件；前序失败也必须运行，
-无法收集时显式 blocked。单独的稳定 policy 结果必须为 PASS；skipped/neutral/cancelled
-和缺失回执都不是 PASS，不能只接受名义上的旧 inspect success。
+always 步骤不是独立 GitHub check：当前仍是 inspect job，加上传收据。本轮不改保护、
+hook 或任何现有 PR target。root 只有在明确把“固定 PR/head + 最新默认 + 显式正式
+routing PASS 收据”纳入实际合入门禁，或后续配置可靠 required-check/check-result
+核验后，才具有实际阻断效力。skipped/neutral/缺失/取消不是 policy PASS；不能只凭
+可能跳过的旧作业名，或仅凭 inspect 绿灯判断。root 完整交付门禁仍独立执行。
 
-只有 root 将稳定状态纳入 required checks，或把“固定 PR/head + 最新默认 ref + 显式
-政策 PASS”设为每次实际合入的明确门禁，才有阻断效果。本次不改变 branch protection。
-CI 文件可被候选修改时，root 必须核对实际结果来自 accepted 运行器；缺失执行不能
-以同名 check 自证。GitHub 的 required check 可接受 skipped/neutral，所以不能用
-可能跳过的 Apple 作业名替代 policy gate。默认分支 push 事件无 PR 上下文时不得
-生成伪 PR gate PASS；另报 non-gate 检查结果。
+## 写集、验证与冻结
 
-## 精确 GREEN 写集与顺序
+实际源码写集：tools/ci/delivery_policy.py、docs/agents/delivery-policy.json、本文件，
+三个 delivery 测试文件、.github/workflows/koe-delegator.yml。受保护候选仅有
+preflight.py、dispatch.py、SKILL.md、references/delivery.md、references/inputs.md，
+逐份 base/candidate 内容 SHA-256 与 unified diff 交 root，不在此树应用。
+没有 runtime.py、advance.py、check.py、App/包/锁改动；没有 hook/保护安装。
 
-| 文件 | 最小改动 / owner |
-| --- | --- |
-| tools/ci/delivery_policy.py | 新增纯 evaluate、注入 collect、只读 CLI；一个模块 |
-| docs/agents/delivery-policy.json | 新增受审 version=1 数据；真实 legacy 登记身份由 root 核实 |
-| .agents/skills/koe-delegator/scripts/preflight.py | schema、collector adapter、validate_snapshot、planning/register 小入口 |
-| .agents/skills/koe-delegator/scripts/dispatch.py | 三方持久绑定、发送前重读、audit subject 绑定 |
-| .github/workflows/koe-delegator.yml | Linux inspect always policy 步骤与显式结果；受信 runner 来源 |
-| .agents/skills/koe-delegator/SKILL.md | 新票默认顺序、reviewed PR 止步，链接唯一规范 |
-| .agents/skills/koe-delegator/references/delivery.md | 替换新票长期 Spec 分支默认；精确 legacy 操作与规范链接 |
-| .agents/skills/koe-delegator/references/inputs.md | 新 planning entry/snapshot/subject_registration_id 的形状和旧 run 恢复区别 |
-| tests/test_delivery_policy.py | 将本轮新接口契约转为实跑；补正式 CLI/接线覆盖，禁止 skip 交绿 |
-| docs/agents/delivery-policy.md | 将设计状态更新为实际验证状态；记录部署条件 |
+test_delivery_policy.py 原 10 个行为预期和 11 个契约预期保留，契约已取消 SKIP 实跑。
+仅修正 action-only Store tasks、legacy collector 对照输入、独立 audit subject 夹具。
+新增测试覆盖真实临时 RunStore 生命周期/并行续轮、真实临时 Git 对象、merge checkout、
+缺对象、精确 legacy 投影/误用、别名身份验证、accepted blob、自授权拒绝、root 回执
+与 CI 路由差异、受信 loader/bootstrap/error 路径。既有 234 项必须保留。
 
-无 runtime/advance/check.py 改动，无 hook 目录或安装，无 core.hooksPath 改动。
-如果 wiring 需要修改 runtime 的授权模型或重写推进器，先交 root 决策，不扩大写集。
-先实现 evaluate/data，运行契约；再接 preflight/dispatch，重跑实际 RED 和兼容对照；
-最后接 Linux gate 和 skill 引用，在同一 candidate SHA 验证全部 Python 回归。
-
-`.agents` 由 root 集成：实施者仅提供精确 base SHA、私有 candidate 树 SHA（或 candidate
-内容摘要，清楚注明不是提交 SHA）与统一 diff，绝不从其他入口尝试写入。本轮无
-受保护文件 diff，因为尚未做 GREEN。后续 root 若纳入其主树 references/briefs.md
-可读性修改，须只读核对、标明 root 来源和独立摘要；不得复制其他脏文件。本轮没有
-访问主工作树，也不把该修改计入以上实施者写集。
-
-## 验收与证据含义
-
-`tests/test_delivery_policy.py` 分为 ExistingEntryRED（已执行行为反例）、
-PreservedControls（已正确行为）和 FuturePolicyContract（接口未实现时显式 SKIP）。
-不使用缺文件作为行为 RED，不内置替代 evaluator 伪造结果。后者在 GREEN 必须
-全部执行并通过；有 SKIP 不可作为正式 policy 验证成功。
-
-实际反例覆盖真实 preflight/dispatch dry-run/RunStore + bound_action；外部事实是
-受控 mock，没有联网验证 PR/default。未来契约覆盖精确 legacy 与误用、candidate
-自授权拒绝、登记阶段缺 snapshot 拒绝、collector 错误脱敏和纯函数不变性。
-已有合并权限拒绝、旧 run 字节不变恢复、action/caller 绑定、actor/subject 区分和
-只读 collector 保留为绿对照。Linux CI、原生构建、App、设备均未执行。
-
-冻结结果、完整命令、日志和 SHA 在 `.koe-evidence/delivery50-r1-red/`。
-实际项目不执行 stage/commit/fetch/push/merge、GitHub 写入或共享配置修改；root 负责
-后续提交、独立 PR 和默认分支授权。
+实际树与私有诊断结果分开，见 `.koe-evidence/delivery50-r2-green/handoff.md`。
+未应用 patch 时原树入口 RED 仍可能失败，私有镜像 PASS 不能替代实际项目 GREEN。
+原生、设备、远端 CI、仓库保护部署均未执行；root 负责受保护集成、独立 forward test、
+Opus/Agy 双审、提交和独立 PR。主树 briefs 可读性改动属 root 来源，本轮未复制它或
+访问其他工作树。完成本轮后停止写入。

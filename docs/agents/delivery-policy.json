@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "version": 1,
+  "repository": "anzchy/koe",
+  "repository_id": 1508416771,
+  "repository_node_id": "R_kgDOWeidAw",
+  "legacy": [
+    {
+      "repository": "anzchy/koe",
+      "pr": 45,
+      "registration_id": "koe-p2a-c2-c5/C5-40-PREP-RED-NATIVE-R1",
+      "head_ref": "task/40-retention-observations",
+      "base_ref": "spec/35-local-library",
+      "anchor": "ade275a8ae4ecba2336081ff6255cc6db12542c0"
+    },
+    {
+      "repository": "anzchy/koe",
+      "pr": 49,
+      "registration_id": "koe-ci-speedup-20261228/CI-SPEEDUP-R1-RED",
+      "head_ref": "task/ci-speedup-owner-gates",
+      "base_ref": "spec/35-local-library",
+      "anchor": "87312097ea97c0e15d63d81f60020539d0292622"
+    }
+  ]
+}

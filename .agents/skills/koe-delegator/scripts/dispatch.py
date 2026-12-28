@@ -67,11 +67,22 @@ def bound_action(payload,store):
     from preflight import IDENT
     if not isinstance(payload,dict) or any(not isinstance(payload.get(k),str) or not IDENT.fullmatch(payload[k]) for k in ("action_id","task_id")):
         raise DispatchError("invalid_action_identity")
-    action=store.load()["actions"].get(payload["action_id"])
+    state=store.load()
+    action=state["actions"].get(payload["action_id"])
     if not action or action["kind"] not in {"dispatch","audit"} or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
     expected=dict(payload);expected.pop("action_id",None)
     actual=dict(action["payload"]);actual.pop("action_id",None)
     if actual!=expected:raise DispatchError("action_payload_changed")
+    from preflight import delivery
+    task=state.get("tasks",{}).get(payload["task_id"],{})
+    scoped=state.get("scope",{}).get("delivery_policy") is not None
+    audit=action["kind"]=="audit" and payload.get("read_only") is True
+    if audit and (scoped or "subject_delivery" in payload or "subject_task_id" in payload):
+        try:delivery.bind_task(state,payload["task_id"],payload,subject=True)
+        except ValueError as error:raise DispatchError("subject_delivery_changed") from error
+    elif scoped or task.get("delivery") is not None or "delivery" in payload:
+        try:delivery.bind_task(state,payload["task_id"],payload)
+        except ValueError as error:raise DispatchError("task_delivery_changed") from error
     return action
 
 
@@ -106,6 +117,21 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
         if dry_run:raise
         return presend_failure(payload,store,owner,"brief_unavailable" if str(error)=="brief_unavailable" else "invalid_payload")
     plan=dict(payload,session=payload.get("session","koe"))
+    if not dry_run:
+        state=store.load()
+        if "tasks" in state and payload["task_id"] in state["tasks"]:
+            # Never take intent from a caller's new snapshot. Already compared in
+            # bound_action; historical exact exceptions are projected by collector.
+            if plan.get("read_only") is True and plan.get("subject_task_id"):
+                task=state["tasks"].get(plan["subject_task_id"],{})
+                if task.get("delivery") is not None:plan["subject_delivery"]=task["delivery"]
+                else:plan.pop("subject_delivery",None)
+            else:
+                task=state["tasks"][payload["task_id"]]
+                if task.get("delivery") is not None:plan["delivery"]=task["delivery"]
+            selected=plan.get("subject_task_id") if plan.get("read_only") is True else payload["task_id"]
+            if selected:plan["_delivery_context"]=dict(state=state,task_id=selected)
+            plan["repository"]=state.get("scope",{}).get("repo", "anzchy/koe")
     if plan.get("read_only") is True:
         subject=plan["subject"]
         brief=("[read_only git_objects audit boundary] No writes, builds, device operations or permission answers. "
