@@ -250,7 +250,7 @@ public actor DownloadQueue: DownloadProviding {
         }
     }
     private func cancelledReport(_ id: UUID) {
-        publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown)))
+        publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown), registration: managedResults[id]))
     }
     public func start() async throws {
         guard control == nil, managedReviewOwner == nil else { throw DownloadIssue.busy }
