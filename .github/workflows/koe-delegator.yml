@@ -10,8 +10,7 @@
     "workflow_dispatch": {}
   },
   "permissions": {
-    "contents": "read",
-    "pull-requests": "read"
+    "contents": "read"
   },
   "concurrency": {
     "group": "koe-delegator-${{ github.ref }}",
@@ -19,6 +18,10 @@
   },
   "jobs": {
     "inspect": {
+      "permissions": {
+        "contents": "read",
+        "pull-requests": "read"
+      },
       "runs-on": "ubuntu-latest",
       "outputs": {
         "apple": "${{ steps.sources.outputs.apple }}"

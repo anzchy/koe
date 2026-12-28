@@ -317,3 +317,26 @@ bundle、runner、strict26 与退出门禁保持原样。新增权限范围测�
 测试那一条位置断言为“顶层与 inspect 均精确比较”。必须保存该旧 blob 与具体断言
 差异，不能再概称全部冻结 72 方法字节未变。原 diagnostics 断言及其他 83/234 行为
 断言继续保持；本轮没有提前修改。证据在 `.koe-evidence/delivery50-r6-permissions-red/`。
+
+## R7A 权限位置最小修复与验证边界
+
+基于 R6 RED `42d7fad993a1e6e07d282c5e70a827a8cb82047c`，本轮由 gpt-imple-1
+单独持有该 workflow，只将顶层 permissions 收为 contents:read，并在 inspect job
+显式配置 contents:read、pull-requests:read。其余 job 不获 PR 读取权，无 write 权限；
+loader body/env/token、Apple 完整 job、步骤、runner、strict26 和退出门禁均未改动。
+
+flow 测试只纠正授权的一个权限位置断言块：顶层 contents-only 精确比较，另加
+inspect job 双 read 精确比较。该文件完整旧 blob、精确 AST 及 unified diff 已保留；
+18 个 flow 方法及其他 AST 原样。不得称所有冻结测试文件字节均未变；这是明确的
+唯一断言例外。permissions 新 11、旧 diagnostics、其他行为断言、policy 和 skill
+维持冻结，历史 R6 RED 记录未覆盖。
+
+当前实际树定向 11+1+4、全部策略 94、旧技能 234，以及完整发现中的 306 个纯
+Python/mock 用例通过，均 0 failure/error/skip。完整 Python 发现数为 323；另外
+17 个用例会真实执行 Swift/clang/codesign 或 App 构建/启动，与本轮原生禁令冲突，
+已逐项列为未授权、未运行，而非修改 skip 或以旧结果代替。完整 323 项验证状态
+仍为 BLOCKED_NATIVE_NOT_AUTHORIZED，不据局部或纯范围结果宣称全量 GREEN。
+
+本轮不运行真实原生、App 或远端 CI，不授予 Ready、部署或 master 合并权限。
+Root 继续负责独立复跑、原生与集成验证及后续 PR/双审。旧 blob、语义差异、原始
+日志、17 项未运行清单和所有 SHA 在 `.koe-evidence/delivery50-r7-permissions-green/`。

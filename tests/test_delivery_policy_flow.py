@@ -313,7 +313,8 @@ class Receipts(unittest.TestCase):
 class WorkflowLoader(unittest.TestCase):
     def loader(self, tmp, *, deployed=False, failed=False, no_pr=False):
         workflow = json.loads((ROOT / '.github/workflows/koe-delegator.yml').read_text())
-        self.assertEqual(workflow['permissions'], {'contents': 'read', 'pull-requests': 'read'})
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        self.assertEqual(workflow['jobs']['inspect']['permissions'], {'contents': 'read', 'pull-requests': 'read'})
         steps = workflow['jobs']['inspect']['steps']
         step = next(s for s in steps if s.get('id') == 'delivery-routing')
         self.assertEqual(step['if'], 'always()'); self.assertNotIn('continue-on-error', step)
