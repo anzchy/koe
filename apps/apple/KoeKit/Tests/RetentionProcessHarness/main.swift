@@ -47,7 +47,10 @@ private struct RetentionProcessHarness {
             let data = try Data(contentsOf: input)
             guard data.count <= 65_536 else { throw HarnessFailure.invalidFixture }
             let request = try JSONDecoder().decode(Request.self, from: data)
-            guard request.root.location.standardizedFileURL == sandbox.appendingPathComponent("library"),
+            // Compare the exact same directory URL independent of whether the
+            // library existed when Foundation inferred its directory hint.
+            guard request.root.location.standardizedFileURL.appendingPathComponent("", isDirectory: true)
+                    == sandbox.appendingPathComponent("library", isDirectory: true),
                   request.observations.count <= 16,
                   ["writeNew", "writeExisting", "appendExisting", "queryExisting", "prepareNew"].contains(request.action) else { throw HarnessFailure.invalidFixture }
             if let completeInput = request.completeInput {
