@@ -89,6 +89,8 @@ private actor DiagnosticRadio: BluetoothRadio {
 
 private actor DelayedDiagnosticRuntime: ProbeModelRuntime {
     let events = AsyncStream<ConnectionStatus>.makeStream()
+    let card = AdvertisedCard(name: "Get-Synthetic-Diagnostic", companyID: 0x544a, manufacturerData: nil)
+    private(set) var connectCalls = 0
     let session = SessionContext(generation: UUID(), identity: .verifiedSerial("SYNTHETIC-DIAG"),
         firmware: FirmwareEvidence(advertisementVersion: "0.2.5", deviceInformationVersion: "0.2.5"))
     var pending: CheckedContinuation<Void, Never>?
@@ -99,8 +101,8 @@ private actor DelayedDiagnosticRuntime: ProbeModelRuntime {
     func states() -> AsyncStream<ConnectionStatus> { events.stream }
     func currentSession() -> SessionContext { session }
     func verify(_ session: SessionContext) {}
-    func discover() -> [AdvertisedCard] { [] }
-    func connect(_ id: UUID, device: String, transport: String) {}
+    func discover() -> [AdvertisedCard] { [card] }
+    func connect(_ id: UUID, device: String, transport: String) { connectCalls += 1 }
     func refresh() async throws -> ListingReadResult {
         await withCheckedContinuation { readPending = $0; readRegistration?.resume(); readRegistration = nil }
         throw ConnectionIssue.interrupted
@@ -297,7 +299,7 @@ private actor HeldReadDiagnosticRuntime: ProbeModelRuntime {
     @Test(arguments: ["connect", "read", "disconnect"])
     func delayedDiagnosticCannotOverwriteNewOperation(next: String) async throws {
         let runtime = DelayedDiagnosticRuntime(), model = ProbeModel(runtime: runtime)
-        model.confirmed = true; model.selected = UUID()
+        model.confirmed = true
         await model.observe(); await runtime.emit(.ready)
         await diagnosticUntil { model.ready }
         model.list(); await runtime.waitForReadStart()
@@ -306,7 +308,14 @@ private actor HeldReadDiagnosticRuntime: ProbeModelRuntime {
         await runtime.waitForDiagnosticRequest()
         #expect(!model.ready && model.rows.isEmpty && !model.busy)
         if next == "disconnect" { await model.cancel() }
-        else if next == "connect" { model.connect(); await model.waitForOperation() }
+        else if next == "connect" {
+            // A terminal read retired the previous discovery. Establish an
+            // actual returned selection before exercising a new connect owner.
+            model.scan(); await model.waitForOperation()
+            let calls = await runtime.connectCalls
+            model.connect(); await model.waitForOperation()
+            #expect(await runtime.connectCalls == calls + 1)
+        }
         else {
             await runtime.emit(.ready); await diagnosticUntil { model.ready }
             model.list(); await runtime.waitForReadStart()
