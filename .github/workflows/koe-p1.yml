@@ -1,7 +1,12 @@
 {
   "name": "Koe P1 offline core gates",
   "on": {
-    "push": {},
+    "push": {
+      "branches": [
+        "master",
+        "spec/**"
+      ]
+    },
     "pull_request": {},
     "workflow_dispatch": {
       "inputs": {
@@ -30,6 +35,44 @@
     "cancel-in-progress": true
   },
   "jobs": {
+    "changes": {
+      "name": "CI change scope",
+      "runs-on": "ubuntu-latest",
+      "outputs": {
+        "head": "${{ steps.scope.outputs.head }}",
+        "scope": "${{ steps.scope.outputs.scope }}",
+        "python": "${{ steps.scope.outputs.python }}",
+        "macos": "${{ steps.scope.outputs.macos }}",
+        "ios": "${{ steps.scope.outputs.ios }}",
+        "command": "${{ steps.scope.outputs.command }}",
+        "credentials": "${{ steps.scope.outputs.credentials }}",
+        "apple": "${{ steps.scope.outputs.apple }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false,
+            "fetch-depth": 0
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "id": "scope",
+          "env": {
+            "CI_EVENT": "${{ github.event_name }}",
+            "CI_BASE": "${{ github.event.pull_request.base.sha || github.event.before || '' }}",
+            "EXPECTED_HEAD": "${{ github.sha }}"
+          },
+          "run": "python tools/ci/ci_scope.py classify"
+        }
+      ]
+    },
     "python-contracts": {
       "name": "Python byte contracts and P0 regressions",
       "runs-on": "ubuntu-latest",
@@ -58,8 +101,23 @@
         },
         {
           "run": "python -m unittest discover -s tests -v"
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.changes.outputs.head }}"
+          },
+          "run": "python tools/ci/ci_scope.py attest"
         }
-      ]
+      ],
+      "needs": [
+        "changes"
+      ],
+      "if": "needs.changes.outputs.python == 'true'",
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
     },
     "swift-macos": {
       "name": "macOS 26 Swift 6 build, tests and KoeCLI",
@@ -93,11 +151,24 @@
         },
         {
           "run": "bash tools/ci/apple_ci.sh macos"
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.changes.outputs.head }}"
+          },
+          "run": "python tools/ci/ci_scope.py attest"
         }
       ],
       "needs": [
+        "changes",
         "credential-safety"
-      ]
+      ],
+      "if": "needs.changes.outputs.macos == 'true'",
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
     },
     "swift-ios": {
       "name": "Independent iOS 26 Simulator shared-package compile",
@@ -122,11 +193,24 @@
         },
         {
           "run": "bash tools/ci/apple_ci.sh ios"
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.changes.outputs.head }}"
+          },
+          "run": "python tools/ci/ci_scope.py attest"
         }
       ],
       "needs": [
+        "changes",
         "credential-safety"
-      ]
+      ],
+      "if": "needs.changes.outputs.ios == 'true'",
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
     },
     "command-safety": {
       "name": "Independent destructive-command runtime gates",
@@ -167,8 +251,23 @@
         },
         {
           "run": "python -m unittest discover -s tests -p test_ci_reports.py -v"
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.changes.outputs.head }}"
+          },
+          "run": "python tools/ci/ci_scope.py attest"
         }
-      ]
+      ],
+      "needs": [
+        "changes"
+      ],
+      "if": "needs.changes.outputs.command == 'true'",
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
     },
     "credential-safety": {
       "name": "Independent structured credential-leak gates",
@@ -205,6 +304,56 @@
         },
         {
           "run": "python -m unittest discover -s tests -p test_ci_swift_security.py -v"
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.changes.outputs.head }}"
+          },
+          "run": "python tools/ci/ci_scope.py attest"
+        }
+      ],
+      "needs": [
+        "changes"
+      ],
+      "if": "needs.changes.outputs.credentials == 'true'",
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
+    },
+    "final-status": {
+      "name": "P1 final status",
+      "runs-on": "ubuntu-latest",
+      "if": "${{ always() }}",
+      "needs": [
+        "changes",
+        "python-contracts",
+        "swift-macos",
+        "swift-ios",
+        "command-safety",
+        "credential-safety"
+      ],
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "env": {
+            "CI_NEEDS": "${{ toJSON(needs) }}",
+            "CI_SCOPE": "${{ needs.changes.outputs.scope }}",
+            "EXPECTED_HEAD": "${{ github.sha }}"
+          },
+          "run": "python tools/ci/ci_scope.py final --workflow p1"
         }
       ]
     }

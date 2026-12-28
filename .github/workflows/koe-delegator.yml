@@ -1,32 +1,148 @@
 {
   "name": "Koe delegator autonomy",
-  "on": {"pull_request": {}, "push": {"branches": ["master"]}, "workflow_dispatch": {}},
-  "permissions": {"contents": "read"},
-  "concurrency": {"group": "koe-delegator-${{ github.ref }}", "cancel-in-progress": true},
+  "on": {
+    "pull_request": {},
+    "push": {
+      "branches": [
+        "master",
+        "spec/**"
+      ]
+    },
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "koe-delegator-${{ github.ref }}",
+    "cancel-in-progress": true
+  },
   "jobs": {
     "inspect": {
       "runs-on": "ubuntu-latest",
-      "outputs": {"apple": "${{ steps.sources.outputs.apple }}"},
+      "outputs": {
+        "head": "${{ steps.scope.outputs.head }}",
+        "scope": "${{ steps.scope.outputs.scope }}",
+        "apple": "${{ steps.scope.outputs.apple }}"
+      },
       "steps": [
-        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
-        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
-        {"id": "sources", "run": "python3 -c \"from pathlib import Path; import os; present=Path('apps/apple').is_dir(); open(os.environ['GITHUB_OUTPUT'],'a').write('apple='+str(present).lower()+'\\n'); print('Apple checks applicable' if present else 'Apple checks not_applicable: source absent on this branch')\""},
-        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile skills --output .koe-evidence/ci-skills.json"}
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false,
+            "fetch-depth": 0
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "id": "scope",
+          "env": {
+            "CI_EVENT": "${{ github.event_name }}",
+            "CI_BASE": "${{ github.event.pull_request.base.sha || github.event.before || '' }}",
+            "EXPECTED_HEAD": "${{ github.sha }}"
+          },
+          "run": "python tools/ci/ci_scope.py classify"
+        },
+        {
+          "run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile skills --output .koe-evidence/ci-skills.json"
+        }
       ]
     },
     "apple-probe": {
-      "needs": ["inspect"],
+      "needs": [
+        "inspect"
+      ],
       "if": "needs.inspect.outputs.apple == 'true'",
       "runs-on": "macos-26",
       "timeout-minutes": 30,
       "steps": [
-        {"uses": "actions/checkout@v4", "with": {"persist-credentials": false}},
-        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
-        {"run": "command -v xcodegen >/dev/null || brew install xcodegen"},
-        {"run": "python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json"},
-        {"name": "Sanitized Apple failure diagnostics", "if": "failure()", "run": "python3 -B tools/ci/apple_check_diagnostics.py"},
-        {"id": "apple-failure-bundle", "name": "Build redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true", "run": "python3 -B tools/ci/apple_check_diagnostics.py --bundle --failure --runner-environment github-hosted --runner-os macOS --runner-label macos-26 --private-repo true --source-head \"${{ github.event.pull_request.head.sha || github.sha }}\""},
-        {"name": "Upload redacted Apple failure bundle", "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true && steps.apple-failure-bundle.outcome == 'success'", "uses": "actions/upload-artifact@v4", "with": {"name": "koe-apple-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}", "path": "${{ runner.temp }}/koe-apple-failure-bundle/probe-tests.log\n${{ runner.temp }}/koe-apple-failure-bundle/python-regressions.log\n${{ runner.temp }}/koe-apple-failure-bundle/manifest.json\n${{ runner.temp }}/koe-apple-failure-bundle/toolchain.json", "retention-days": 3, "if-no-files-found": "error"}}
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "command -v xcodegen >/dev/null || brew install xcodegen"
+        },
+        {
+          "run": "python3 -B tools/ci/ci_plan.py --strict-26 --output .koe-evidence/ci-apple.json"
+        },
+        {
+          "name": "Sanitized Apple failure diagnostics",
+          "if": "failure()",
+          "run": "python3 -B tools/ci/apple_check_diagnostics.py"
+        },
+        {
+          "id": "apple-failure-bundle",
+          "name": "Build redacted Apple failure bundle",
+          "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true",
+          "run": "python3 -B tools/ci/apple_check_diagnostics.py --bundle --failure --runner-environment github-hosted --runner-os macOS --runner-label macos-26 --private-repo true --source-head \"${{ github.event.pull_request.head.sha || github.sha }}\""
+        },
+        {
+          "name": "Upload redacted Apple failure bundle",
+          "if": "failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true && steps.apple-failure-bundle.outcome == 'success'",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "koe-apple-failure-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/koe-apple-failure-bundle/probe-tests.log\n${{ runner.temp }}/koe-apple-failure-bundle/python-regressions.log\n${{ runner.temp }}/koe-apple-failure-bundle/manifest.json\n${{ runner.temp }}/koe-apple-failure-bundle/toolchain.json",
+            "retention-days": 3,
+            "if-no-files-found": "error"
+          }
+        },
+        {
+          "id": "checked",
+          "name": "Attest executed checkout",
+          "env": {
+            "EXPECTED_HEAD": "${{ needs.inspect.outputs.head }}"
+          },
+          "run": "python3 -B tools/ci/ci_scope.py attest"
+        }
+      ],
+      "outputs": {
+        "head": "${{ steps.checked.outputs.head }}"
+      }
+    },
+    "final-status": {
+      "name": "Delegator final status",
+      "runs-on": "ubuntu-latest",
+      "if": "${{ always() }}",
+      "needs": [
+        "inspect",
+        "apple-probe"
+      ],
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "env": {
+            "CI_NEEDS": "${{ toJSON(needs) }}",
+            "CI_SCOPE": "${{ needs.inspect.outputs.scope }}",
+            "EXPECTED_HEAD": "${{ github.sha }}"
+          },
+          "run": "python3 -B tools/ci/ci_scope.py final --workflow delegator"
+        }
       ]
     }
   }

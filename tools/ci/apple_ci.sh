@@ -1,6 +1,7 @@
 #!/bin/bash
 # Actual platform gates; fixture tests of this script are not platform evidence.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 mode=${1:-}
 ci_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 fail() { printf 'BLOCKED: %s\n' "$1"; exit 78; }
@@ -12,6 +13,8 @@ os_version=$(sw_vers -productVersion 2>/dev/null) || fail MACOS_VERSION_UNAVAILA
 xcode_version=$(xcodebuild -version 2>/dev/null) || fail XCODE_VERSION_UNAVAILABLE
 [[ $xcode_version =~ Xcode[[:space:]]+([0-9]+\.[0-9]+(\.[0-9]+)?) ]] || fail XCODE_VERSION_UNAVAILABLE
 xcode_number=${BASH_REMATCH[1]}
+xcode_build=
+if [[ $xcode_version =~ Build[[:space:]]version[[:space:]]([0-9]{2}[A-Z][0-9]{1,6}[a-z]?) ]]; then xcode_build=${BASH_REMATCH[1]}; fi
 mac_sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null) || fail MACOS_SDK_UNAVAILABLE
 [[ $mac_sdk =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail MACOS_SDK_UNAVAILABLE
 [[ ${mac_sdk%%.*} -ge 26 ]] || fail MACOS_26_SDK_REQUIRED
@@ -31,7 +34,18 @@ if [[ -n ${DEVELOPER_DIR:-} ]]; then clean_env+=("DEVELOPER_DIR=$DEVELOPER_DIR")
 common=(--disable-automatic-resolution --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" -Xswiftc -swift-version -Xswiftc 6 -Xswiftc -strict-concurrency=complete)
 run_captured() {
   label=$1; shift
-  if ! "$@" >"$scratch/command.log" 2>&1; then printf 'FAIL: %s (compiler/test output withheld)\n' "$label"; return 1; fi
+  stage=check
+  case "$label" in *dependency-prepare) stage=resolve;; *tests) stage=test;; *build|*compile) stage=build;; esac
+  timing_options=(run --stage "$stage" --lane "$mode" --log "$scratch/command.log" --head "$commit" \
+    --os "$os_version" --xcode "$xcode_number" --xcode-build "$xcode_build" --swift "$swift_number" --sdk "${ios_sdk:-$mac_sdk}")
+  if [[ $label == cli-bin-path ]]; then timing_options+=(--stdout-log "$scratch/bin-path"); fi
+  if python3 "$ci_dir/ci_timing.py" "${timing_options[@]}" -- "$@"; then
+    :
+  else
+    command_code=$?
+    printf 'FAIL: %s (compiler/test output withheld)\n' "$label"
+    return "$command_code"
+  fi
   printf 'PASS: %s\n' "$label"
 }
 if [[ $mode == ios ]]; then
@@ -72,13 +86,15 @@ else
   # Build/replay independently before unit tests, so a failed test run cannot
   # hide the offending public contract case. Never print a raw replay log.
   run_captured cli-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeCLI "${common[@]}"
-  bin_path=$("${clean_env[@]}" swift build --package-path apps/apple/KoeCLI --show-bin-path 2>"$scratch/path.log") || fail CLI_BINARY_PATH_UNAVAILABLE
+  run_captured cli-bin-path "${clean_env[@]}" swift build --package-path apps/apple/KoeCLI --show-bin-path || fail CLI_BINARY_PATH_UNAVAILABLE
+  bin_path=$(<"$scratch/bin-path")
   [[ $bin_path == /* && $bin_path != *$'\n'* && -x "$bin_path/KoeCLI" ]] || fail CLI_BINARY_PATH_INVALID
   failed=0
   replay() {
     label=$1; shift
     process_code=0
-    "$@" >"$scratch/replay.log" 2>&1 || process_code=$?
+    python3 "$ci_dir/ci_timing.py" run --stage replay --lane "$mode" --log "$scratch/replay.log" \
+      --head "$commit" --os "$os_version" --xcode "$xcode_number" --xcode-build "$xcode_build" --swift "$swift_number" --sdk "$mac_sdk" -- "$@" || process_code=$?
     if python3 "$ci_dir/replay_summary.py" --contract contracts/p0/v1/receive.json --log "$scratch/replay.log" --exit-code "$process_code"; then
       printf 'PASS: %s\n' "$label"
     else
@@ -89,6 +105,10 @@ else
   replay cli-contract-replay "${clean_env[@]}" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
   mkdir "$scratch/no-python-path"
   replay cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
+  # CI consumes already integrated prerequisite contracts; never reuse an old host.
+  # The adapter is a no-op on this baseline and fails closed on incomplete hosts.
+  run_captured test-helper-build python3 -B "$ci_dir/ci_plan.py" --repo . --prepare-test-helpers \
+    --logs "$scratch" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" || fail CI_TEST_HELPER_PREREQUISITE_FAILED
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
   # Fresh report directories prevent accepting stale or convenient receipts.
   mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"

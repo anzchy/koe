@@ -1,5 +1,116 @@
 # Koe P1 集成 CI 与安全门禁
 
+## CI speedup owners and required final checks
+
+P1 push runs cover only `master` and `spec/**`. Pull requests still use the default
+merged checkout, and manual entry remains available. Both workflows retain
+read-only contents permission and do not persist checkout credentials.
+
+`ci_scope.py` runs on every workflow event with full checkout history. It compares
+the merge-base to the checked head, reads policy data at both base and head, and
+takes the union. NUL paths with rename detection disabled include both deleted and
+added paths. Unknown paths select full scope. Comparison, malformed policy or Git
+errors select full scope **and fail classification**. A validated policy-code/data
+change selects full scope without requiring the old policy file to exist, allowing
+the policy bootstrap PR to be checked normally. Manual and initial branch pushes
+also run full scope. No policy is executed as code.
+
+Only the six exact ADR Markdown files listed in `ci_scope_rules.json` currently
+omit unrelated native lanes. A source-reference search of tools, tests, delegator
+scripts, apps and workflows found no native consumer of their contents; the only
+test references are pure scope controls. Linux broad discovery, skills checks and
+the repository credential scan remain. New ADRs, other docs, fixtures, manifests,
+locks, scripts, workflows and tests are full scope by default. Both old and new
+policy must agree to narrow a path; policy changes themselves always run full.
+
+| Actual domain | Unique CI acceptance owner |
+| --- | --- |
+| Python byte contracts and broad Python discovery | P1 `python-contracts` on Linux |
+| Kit + Store, CLI tests, binary replay, no-Python-PATH replay | P1 `swift-macos`, `apple_ci.sh macos` |
+| iOS shared package and explicit Store compile | P1 `swift-ios`, `apple_ci.sh ios` |
+| Real Swift reporting integration fixtures | P1 `swift-macos`, unchanged serial discovery |
+| Probe and native App | Delegator `apple-probe`, CI-only `ci_plan.py` |
+| Linux-skipped NativeLauncherTests and BuilderIntegrationTests | CI wrapper, serial explicit class selection on macOS |
+| Swift credential integration fixtures and broad credential gates | Independent P1 `credential-safety` |
+| Destructive-command runtime and report guards | Independent P1 `command-safety` |
+| Delegator tooling tests | Delegator `inspect`, every event |
+
+The wrapper reuses execution utilities and verifies a fresh Probe xUnit domain. It
+never substitutes a cached result. The general local `check.py apple/auto` contract
+is unchanged. Dependency compilation or safety prerequisites may build overlapping
+code; distinct independent safety evidence is preserved. P1 prepares genuine test
+helpers before full Kit/Store/CLI tests. Already integrated PR46 bootstrap code is
+called with `--build` and the current private cache locations. Incomplete or unsafe
+host source/bootstrap fails. C5's `RetentionProcessHarness` preparation contract is
+not in this baseline; its declaration in a production package manifest blocks with
+`RETENTION_HARNESS_INTEGRATION_REQUIRED` until root integrates the actual contract.
+No old binary or another worker's implementation is copied.
+
+Root must check these **new required final status names** in addition to the
+existing independent safety/context names:
+
+- `P1 final status`
+- `Delegator final status`
+
+Their jobs use `always()`. Every selected owned job must finish successfully and
+attest its actual checkout HEAD after its commands succeed. A selected skipped,
+cancelled, failed, missing or stale-head job fails final status. A failed classifier
+also fails final status. Delegator final status additionally requires its always
+running skills/inspect job. Unselected native skips are intentional. The two final
+checks cover different workflow owners; neither reuses the other's report.
+**Repository protection/required-check settings have not been changed.** Root must
+configure or explicitly check both final statuses before accepting conditional
+native skips for merging; skipped legacy job conclusions alone are insufficient.
+
+## Timing and optional fixture pilot
+
+`apple_ci.sh` emits one `koe-ci-timing` JSON row around each actual resolve, build,
+test and replay command. The CI wrapper also records its actual tool invocations.
+Rows contain monotonic elapsed time, process exit, checked head, input fingerprint,
+numeric tool versions and optional run/attempt IDs. They never include argv, raw
+output, exception text or paths. Child output remains in private logs. Each command
+exit is propagated; final suite aggregation still fails if any required step fails.
+These timings include preparation within the indicated command, not method-level
+CPU time. Independent safety job/step costs remain separately available from
+Actions timestamps rather than being merged into the shared-domain lane.
+
+Queue and summed runner cost are computed offline from downloaded Actions jobs:
+
+```sh
+python -B tools/ci/ci_timing.py actions-cost --jobs jobs.json --created-at 2026-12-28T00:00:00Z
+```
+
+Use the actual run creation timestamp. Incomplete/misordered timestamps are rejected.
+The output separates group wall time, summed queue, summed execution and macOS/total
+runner minutes; parallel job durations are never treated as sequential wall time.
+Keep failed/cancelled runs and rerun rate separate from successful-run medians.
+
+CI keeps the original serial Swift reporting fixture entry. The optional pilot is
+available for root's scheduled experiment:
+
+```sh
+python -B tools/ci/fixture_processes.py --plan-only --workers 2
+python -B tools/ci/fixture_processes.py --workers 2
+```
+
+The second command genuinely builds fixtures and is for the native executor only.
+It runs the original three method IDs/four Swift scenarios with at most two child
+processes, each internally serial with fresh fixtures/caches. Missing/duplicate IDs,
+zero/skipped tests or failed child exits reject the aggregate. Spawn failures and
+interruptions kill isolated worker process groups and reap children, including
+native grandchildren. A failed unittest verdict rejects even a spurious zero exit.
+Use `wall_seconds` for pairs; per-case `observed_elapsed_seconds` includes result
+collection delay and is not an independent child execution clock.
+No threads, binary sharing, extra native pool,
+artifact fanout or acceptance cache is introduced. Root schedules one heavy request
+at a time, including this explicit bounded exception. Keep the serial route unless
+comparable target-platform pairs establish a benefit; never enable both routes.
+
+No native timing improvement has yet been established for this candidate. Root
+will run native acceptance and paired measurements. Ten later representative PR
+groups per comparison stage support broader conclusions; collecting them is an
+observation period, not a request to launch artificial production CI batches.
+
 `.github/workflows/koe-p1.yml` 是 JSON 形式的合法 YAML，用标准库解析，无额外 YAML 包依赖。KoeKit 位于 `apps/apple/KoeKit`，独立可执行包 KoeCLI 位于 `apps/apple/KoeCLI`，通过本地依赖引用共享包。CI 只用公开合成契约，不授权设备、凭证文件或个人录音访问。
 
 | job | 必验内容 |

@@ -204,3 +204,112 @@ change is currently justified; surface unexpected compatibility failures to root
 
 RED stop condition: handoff, baseline hashes and structured root build request are
 saved; implementor stops writing. The handoff reports actual counts and limitations.
+
+## R2A GREEN implementation
+
+Task: `CI-SPEEDUP-R2A-GREEN`. Source parent: RED commit
+`ce942092d89f93030a90f018dd25139cea59cd31`. The RED contract file remains byte-for-byte
+frozen at SHA256 `47a06f6cabed8b083b9ee574a415cf545438dae62de1607bd8ff750db28db085`.
+The earlier RED report above remains historical evidence; its failures are now
+implemented behavior seams, not a current CI/native acceptance result.
+
+- **A:** Both automatic workflow push policies explicitly cover `master` and
+  `spec/**`; PR merged checkout/manual entry, read-only permissions and existing
+  check names remain.
+- **B:** `ci_plan.py` delegates execution to unchanged local utilities, selecting
+  Probe, native App and serial native Python classes. Probe additionally requires
+  fresh `KoeProbeTests` identities. Shared acceptance domains remain in P1. P1 calls
+  already integrated PR46 bootstrap contracts with real build/current cache flags;
+  partial or unsafe prerequisites block. C5's not-yet-integrated harness contract
+  explicitly blocks rather than reusing a guessed binary. No other branch code was
+  copied. Native Python diagnostics keep the existing bounded Python bundle channel.
+- **C:** One shared classifier implementation runs in both workflows. Only six
+  exact existing ADR paths narrow native scope, based on a source-reference search
+  across tools/tests/delegator scripts/apps/workflows. New docs and all unproven
+  inputs stay full. Both policy evaluations are unioned; malformed policy/comparison
+  errors fail classification. Validated policy edits select full, including the
+  bootstrap PR where the policy did not exist on base. Final jobs require actual
+  selected job successes and post-execution checked-HEAD attestations.
+- **D:** `ci_timing.py` measures real P1 command boundaries and CI-wrapper tool
+  calls; only whitelisted metadata reaches stdout. Raw output remains private.
+  An offline Actions cost calculator separates queue/execution/group wall/runner
+  cost and rejects incomplete timestamps. No pipeline can turn a failed command
+  into success through a trailing logger.
+- **E:** A bounded process runner and exact inventory/result validation are
+  implemented. CI retains the original serial entry. Three methods/four genuine
+  Swift scenarios and their assertions are unchanged. Native pairing is root-only,
+  with no measured benefit or adoption claimed yet.
+
+New status names that root must explicitly check/configure before merge:
+
+```text
+P1 final status
+Delegator final status
+```
+
+No branch-protection or required-check configuration was changed. The legacy
+conditional native job names alone cannot establish scoped acceptance.
+
+### Protected shared test compatibility patch
+
+The filesystem rejected writing the authorized shared `test_check.py` path under
+the protected `.agents` directory. The file remains unchanged. No alternate write
+route or permission retry was used. The exact proposed patch and base/candidate
+hashes are saved privately for root:
+
+```text
+.koe-evidence/ci-speedup-r2-green/protected-test-check.patch
+.koe-evidence/ci-speedup-r2-green/protected-test-check.json
+```
+
+The original routing method still fails because it asserts the old full Apple
+profile. The proposed method passes when evaluated in memory without modifying
+the protected file. The other 32 shared pure/mock methods pass. This is an explicit
+integration blocker, not an applied patch or a waived test. Root applies it
+serially before committing GREEN and running the complete CI suite.
+
+### Verification scope and pending native evidence
+
+The implementor runs only explicit pure Python/mock suites with the authorized
+Python. Full discovery, real Swift/Xcode/resolve/signing, native fixtures, native
+App builds, actual workflow events and target-platform performance pairs remain
+root's work. Final method counts and SHA256 manifests are in the private R2 handoff.
+An actual pure-Python subprocess timing smoke is an instrumentation check only;
+it establishes no native or CI speed improvement.
+
+The earlier failed intermediate runs are retained in the execution history: an
+interpreter/environment isolation issue in the helper adapter was fixed, a CLI
+timing mock injection was corrected, and a new mock fixture's macOS canonical
+temporary path was corrected. No existing test assertion was relaxed to fix them.
+Protected-path rejection remains unresolved by this implementor.
+
+Root collects actual native evidence on the final committed candidate, then observes
+representative PR groups over time. Ten groups are a later observation target;
+this PR does not require artificially triggering twenty production CI runs. No
+wall-clock or runner-minute reduction is claimed without those measurements.
+
+Final targeted verification of the executable implementation:
+
+| Scope | Methods | Failures | Errors | Skips |
+| --- | ---: | ---: | ---: | ---: |
+| Frozen RED contracts | 28 | 0 | 0 | 0 |
+| New GREEN controls | 35 | 0 | 0 | 0 |
+| Existing selected preservation controls | 84 | 0 | 0 | 0 |
+| Unchanged shared checker controls | 32 | 0 | 0 | 0 |
+| Protected old routing method, actual unchanged source | 1 | 1 | 0 | 0 |
+| Proposed routing patch evaluated in memory only | 1 | 0 | 0 | 0 |
+
+Thus 179 actual-tree methods pass; one actual-tree method remains a root integration
+blocker. The in-memory proposal is separate evidence, not an applied-source pass.
+This is not full discovery or native/CI acceptance. Shell syntax, diff whitespace,
+write-set/frozen-input hashes and unchanged existing test-method inventory are also
+checked. Intermediate failed attempts remain recorded privately.
+
+Two real pure-Python subprocess timing smoke samples preserve exits 0 and 7; they
+measure only Python process launch/instrumentation. No target-platform improvement
+is inferred. Pilot cancellation now kills the worker's isolated process group,
+including native grandchildren; this was tested with mocks only. A FAILED unittest
+verdict rejects even a spurious zero process exit. Overall pilot wall time is
+separate from parent-observed per-case elapsed time. CLI path stdout is kept
+separate from stderr warnings. Incidental bytecode from early mock shell tests was
+removed, and the shell now suppresses bytecode generation for its Python helpers.

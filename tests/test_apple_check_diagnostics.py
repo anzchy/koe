@@ -250,24 +250,28 @@ class AppleCheckDiagnosticsTests(unittest.TestCase):
     def test_workflow_appends_failure_only_diagnostics_without_weakening_checks(self):
         workflow=json.loads((ROOT/'.github/workflows/koe-delegator.yml').read_text())
         steps=workflow['jobs']['apple-probe']['steps']
-        self.assertEqual(steps[3]['run'], 'python3 -B .agents/skills/koe-delegator/scripts/check.py --profile apple --strict-26 --output .koe-evidence/ci-apple.json')
-        self.assertNotIn('if',steps[3])
+        execution=next(s for s in steps if 'tools/ci/ci_plan.py' in s.get('run',''))
+        console=next(s for s in steps if s.get('name')=='Sanitized Apple failure diagnostics')
+        bundle=next(s for s in steps if s.get('id')=='apple-failure-bundle')
+        upload=next(s for s in steps if s.get('uses')=='actions/upload-artifact@v4')
+        self.assertEqual(execution['run'], 'python3 -B tools/ci/ci_plan.py --strict-26 --output .koe-evidence/ci-apple.json')
+        self.assertNotIn('if',execution)
         self.assertEqual(workflow['jobs']['apple-probe']['runs-on'], 'macos-26')
         self.assertEqual(workflow['permissions'], {'contents':'read'})
         self.assertFalse(steps[0]['with']['persist-credentials'])
-        self.assertEqual(steps[4]['if'], 'failure()')
-        self.assertEqual(steps[4]['run'], 'python3 -B tools/ci/apple_check_diagnostics.py')
+        self.assertEqual(console['if'], 'failure()')
+        self.assertEqual(console['run'], 'python3 -B tools/ci/apple_check_diagnostics.py')
         self.assertFalse(any('continue-on-error' in step for step in steps))
         condition="failure() && runner.environment == 'github-hosted' && runner.os == 'macOS' && github.event.repository.private == true"
-        self.assertEqual(steps[5]['if'],condition)
-        self.assertEqual(steps[6]['if'],condition+" && steps.apple-failure-bundle.outcome == 'success'")
-        self.assertEqual(steps[6]['uses'],'actions/upload-artifact@v4')
-        self.assertEqual(steps[6]['with']['retention-days'],3)
-        self.assertNotIn('include-hidden-files',steps[6]['with'])
+        self.assertEqual(bundle['if'],condition)
+        self.assertEqual(upload['if'],condition+" && steps.apple-failure-bundle.outcome == 'success'")
+        self.assertEqual(upload['uses'],'actions/upload-artifact@v4')
+        self.assertEqual(upload['with']['retention-days'],3)
+        self.assertNotIn('include-hidden-files',upload['with'])
         self.assertEqual(diagnostics.BUNDLE_DIRECTORY,'koe-apple-failure-bundle')
         expected={'${{ runner.temp }}/koe-apple-failure-bundle/'+name for name in ('probe-tests.log','python-regressions.log','manifest.json','toolchain.json')}
-        self.assertEqual(set(steps[6]['with']['path'].splitlines()),expected)
-        self.assertNotIn('*',steps[6]['with']['path'])
+        self.assertEqual(set(upload['with']['path'].splitlines()),expected)
+        self.assertNotIn('*',upload['with']['path'])
 
 
 class AppleFailureBundleTests(unittest.TestCase):

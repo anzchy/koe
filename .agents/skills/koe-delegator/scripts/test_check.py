@@ -340,7 +340,10 @@ class Checks(unittest.TestCase):
         jobs=json.loads(workflow.read_text())["jobs"]
         self.assertIn("needs.inspect.outputs.apple",jobs["apple-probe"]["if"])
         runs=[step.get("run","") for step in jobs["apple-probe"]["steps"]]
-        self.assertTrue(any("--profile apple --strict-26" in line for line in runs))
+        self.assertTrue(any("tools/ci/ci_plan.py --strict-26" in line for line in runs))
+        self.assertFalse(any("check.py --profile apple" in line for line in runs))
+        self.assertTrue(any("tools/ci/ci_scope.py classify" in step.get("run","") for step in jobs["inspect"]["steps"]))
+        self.assertIn("always()",jobs["final-status"]["if"])
         self.assertTrue(any("--profile skills" in step.get("run","") for step in jobs["inspect"]["steps"]))
 
     def fixture_skill(self,repo):
