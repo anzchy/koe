@@ -7,7 +7,334 @@ import tempfile
 import unittest
 from check import plan_checks,checked_count,real_run,attach_receipts,write_output
 from preflight import package_requirements
+
+# Discover starts in scripts; shared repository fixtures live outside that path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests"))
 class Checks(unittest.TestCase):
+    def domain_gate_run(self,root,layout="combined",domains=("KoeStoreTests","KoeKitTests"),disposition="passed",unselected_zero=False):
+        from test_ci_environment import synthetic_domain_report
+        root=root.resolve()
+        self.production_fixture(root)
+        plan=plan_checks(root,"apple",tools={n:n for n in ("swift","xcrun","xcodegen","xcodebuild")})
+        # Keep actual planned full/domain/CLI test gates; omit unrelated App/iOS
+        # builds in this mock so the test specifically detects domain proof.
+        plan["checks"]=[i for i in plan["checks"] if i["name"] in ("cli-replay","koekit-tests","cli-tests")]
+        calls=[]
+        def run(argv,**kw):
+            calls.append(argv)
+            text=""
+            if argv[:3]==["git","rev-parse","HEAD"]:text="f"*40
+            elif argv[:2]==["sw_vers","-productVersion"]:text="26.7.3"
+            elif "--show-sdk-version" in argv:text="26.5"
+            elif argv[:2]==["xcodebuild","-version"]:text="Xcode 26.6"
+            elif argv[0].endswith("KoeCLI"):text="Lists: 9/9 matched."
+            elif argv[:2]==["swift","test"]:text=synthetic_domain_report(argv,layout=layout,domains=domains,disposition=disposition,unselected_zero=unselected_zero)
+            return subprocess.CompletedProcess(argv,0,text,"")
+        out=real_run(plan,run=run,log_root=root/".koe-evidence/domain")
+        return out,calls
+
+    def test_required_domains_accept_both_actual_combined_and_split_summary_formats(self):
+        for layout in ("combined","split"):
+            with self.subTest(layout=layout),tempfile.TemporaryDirectory() as temp:
+                out,calls=self.domain_gate_run(Path(temp),layout)
+                self.assertEqual(out["status"],"passed")
+                full=[a for a in calls if a[:2]==["swift","test"] and a[a.index("--package-path")+1].endswith("KoeKit")]
+                self.assertTrue(full,"full package execution absent")
+                self.assertTrue(all("--filter" not in a and "--xunit-output" in a for a in full),"structured full-domain proof absent")
+                row=next(r for r in out["checks"] if r["name"]=="koekit-tests")
+                self.assertEqual(row["domains"],{"KoeStoreTests":18,"KoeKitTests":215})
+
+    def test_aggregate_pass_without_required_store_or_kit_domain_is_rejected(self):
+        for domain in (("KoeKitTests",),("KoeStoreTests",)):
+            with self.subTest(domain=domain),tempfile.TemporaryDirectory() as temp:
+                out,_=self.domain_gate_run(Path(temp),"split",domains=domain)
+                self.assertNotEqual(out["status"],"passed")
+
+    def test_selected_domain_handles_unselected_zero_but_rejects_missing_failed_disabled_unfinished(self):
+        with self.subTest(mode="valid selected with unselected zero"),tempfile.TemporaryDirectory() as temp:
+            out,_=self.domain_gate_run(Path(temp),unselected_zero=True)
+            self.assertEqual(out["status"],"passed")
+        for disposition in ("failed","disabled","unfinished"):
+            with self.subTest(disposition=disposition),tempfile.TemporaryDirectory() as temp:
+                out,_=self.domain_gate_run(Path(temp),"split",disposition=disposition)
+                self.assertNotEqual(out["status"],"passed")
+
+    def test_standard_checker_runs_actual_cli_test_domain_not_only_build_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out,calls=self.domain_gate_run(Path(temp),"split")
+            self.assertEqual(out["status"],"passed")
+            self.assertTrue(any(a[:2]==["swift","test"] and "--package-path" in a and a[a.index("--package-path")+1].endswith("KoeCLI") for a in calls),"CLI test domain never executed")
+
+
+    def native_consumption_fixture(self,repo,consumes_store):
+        self.production_fixture(repo)
+        kit=repo/"apps/apple/KoeKit/Package.swift"
+        kit.write_text('let package = Package(name:"KoeKit", products:[.library(name:"KoeDownload",targets:["KoeDownload"]),.library(name:"KoeStore",targets:["KoeStore"])], dependencies:[.package(url:"https://github.com/groue/GRDB.swift.git",exact:"7.12.1")], targets:[.target(name:"KoeDownload"),.target(name:"KoeStore",dependencies:["KoeDownload",.product(name:"GRDB",package:"GRDB.swift")])])')
+        dependencies=['KoeDownload']+(['KoeStore'] if consumes_store else [])
+        probe=repo/"apps/apple/KoeProbe/Package.swift"
+        refs=','.join('.product(name:"'+name+'",package:"KoeKit")' for name in dependencies)
+        probe.write_text('let package=Package(name:"KoeProbe",products:[.library(name:"KoeProbeCore",targets:["KoeProbeCore"])],dependencies:[.package(path:"../KoeKit")],targets:[.target(name:"KoeProbeCore",dependencies:['+refs+'])])')
+        (repo/"apps/apple/project.yml").write_text('name: KoeProbe\npackages:\n  KoeProbe:\n    path: KoeProbe\ntargets:\n  KoeProbe:\n    dependencies:\n      - package: KoeProbe\n        product: KoeProbeCore\n')
+        return self.native_metadata(repo,consumes_store)
+
+    @staticmethod
+    def native_metadata(repo,consumes_store=True):
+        return {
+            'KoeProbe':dict(name='KoeProbe',dependencies=[{'fileSystem':[dict(identity='koekit',path=str(repo/'apps/apple/KoeKit'))]}],products=[dict(name='KoeProbeCore',targets=['KoeProbeCore'])],targets=[dict(name='KoeProbeCore',type='regular',dependencies=[{'product':[p,'KoeKit',None,None]} for p in (['KoeDownload','KoeStore'] if consumes_store else ['KoeDownload'])])]),
+            'KoeKit':dict(name='KoeKit',dependencies=[{'sourceControl':[dict(identity='grdb.swift',location={'remote':[{'urlString':'https://github.com/groue/GRDB.swift.git'}]},requirement={'exact':['7.12.1']})]}],products=[dict(name=p,targets=[p]) for p in ['KoeDownload','KoeStore']],targets=[dict(name='KoeDownload',type='regular',dependencies=[]),dict(name='KoeStore',type='regular',dependencies=[{'byName':['KoeDownload',None]},{'product':['GRDB','GRDB.swift',None,None]}])])}
+
+    def native_metadata_reply(self,argv,repo,descriptions=None,unknown=False):
+        if argv[0]=='plutil':
+            objects={'main':dict(isa='PBXProject',targets=['target'],packageReferences=['package']), 'target':dict(isa='PBXNativeTarget',name='KoeProbe',productType='com.apple.product-type.application',packageProductDependencies=['product']),
+                     'product':dict(isa='XCSwiftPackageProductDependency',productName='KoeProbeCore',package='package'),
+                     'package':dict(isa='XCLocalSwiftPackageReference',relativePath=str(repo/'apps/apple/KoeProbe'))}
+            return subprocess.CompletedProcess(argv,0,json.dumps(dict(rootObject='main',objects=objects)),'')
+        if argv[:2]==['swift','package'] and 'dump-package' in argv:
+            descriptions=descriptions if descriptions is not None else self.native_metadata(repo)
+            package=Path(argv[argv.index('--package-path')+1]).name
+            return subprocess.CompletedProcess(argv,0,json.dumps({} if unknown else descriptions.get(package,{})),'')
+        return None
+
+    def native_consumption_run(self,repo,logs,calls,descriptions,unknown=False):
+        base=self.strict_native_run(repo,logs,calls)
+        def run(argv,**kw):
+            metadata=self.native_metadata_reply(argv,repo,descriptions,unknown)
+            if metadata is not None:
+                calls.append(argv);return metadata
+            if '-resolvePackageDependencies' in argv:
+                calls.append(argv)
+                # A real empty consumed external graph legitimately creates no
+                # generated project lock. Never copy a standalone lock here.
+                return subprocess.CompletedProcess(argv,0,'Resolved source packages: local KoeProbe and KoeKit only','')
+            return base(argv,**kw)
+        return run
+
+    def test_native_empty_consumed_external_graph_does_not_require_unrelated_store_pin(self):
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);descriptions=self.native_consumption_fixture(repo,False);logs=repo/'.koe-evidence/native';logs.mkdir(parents=True);calls=[]
+            try:argv,_=build_native(repo,logs,self.native_consumption_run(repo,logs,calls,descriptions))
+            except ValueError:self.fail('native no-remote consumption rejected by unrelated repository dependency')
+            self.assertIn('-disableAutomaticPackageResolution',argv);self.assertIn('-skipPackageUpdates',argv)
+            self.assertTrue(any('-resolvePackageDependencies' in a for a in calls))
+            self.assertFalse((logs/'project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved').exists())
+
+    def test_native_consumed_store_requires_its_real_project_pin(self):
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);descriptions=self.native_consumption_fixture(repo,True);logs=repo/'.koe-evidence/native';logs.mkdir(parents=True);calls=[]
+            with self.assertRaises(ValueError):build_native(repo,logs,self.native_consumption_run(repo,logs,calls,descriptions))
+            self.assertFalse(any(a[0]=='xcodebuild' and 'build' in a for a in calls))
+
+    def test_unknown_consumption_graph_cannot_justify_a_missing_project_pin(self):
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);descriptions=self.native_consumption_fixture(repo,False);logs=repo/'.koe-evidence/native';logs.mkdir(parents=True);calls=[]
+            with self.assertRaises(ValueError):build_native(repo,logs,self.native_consumption_run(repo,logs,calls,descriptions,unknown=True))
+            self.assertFalse(any(a[0]=='xcodebuild' and 'build' in a for a in calls))
+
+    @staticmethod
+    def supported_xcode_argv(argv):
+        if not argv or argv[0]!="xcodebuild":return True
+        pairs={"-project","-scheme","-configuration","-destination","-derivedDataPath","-clonedSourcePackagesDirPath","-packageCachePath"}
+        switches={"-disablePackageRepositoryCache","-resolvePackageDependencies","-disableAutomaticPackageResolution","-skipPackageUpdates","build","CODE_SIGNING_ALLOWED=NO"}
+        index=1
+        while index<len(argv):
+            value=argv[index]
+            if value in pairs:
+                if index+1>=len(argv) or not argv[index+1] or argv[index+1].startswith("-"):return False
+                index+=2
+            elif value in switches:index+=1
+            else:return False
+        return True
+
+    def strict_native_run(self,repo,logs,calls):
+        import plistlib
+        def run(argv,**kwargs):
+            calls.append(list(argv))
+            metadata=self.native_metadata_reply(argv,repo)
+            if metadata is not None:return metadata
+            if argv[:3]==["git","rev-parse","HEAD"]:return subprocess.CompletedProcess(argv,0,"f"*40,"")
+            if argv[:2]==["sw_vers","-productVersion"]:return subprocess.CompletedProcess(argv,0,"26.2","")
+            if argv[:2]==["xcodebuild","-version"]:return subprocess.CompletedProcess(argv,0,"Xcode 26.2","")
+            if "--show-sdk-version" in argv:return subprocess.CompletedProcess(argv,0,"26.2","")
+            if "--show-sdk-path" in argv:return subprocess.CompletedProcess(argv,0,str(repo/"Synthetic.sdk"),"")
+            if argv[0]=="xcodebuild" and not self.supported_xcode_argv(argv):
+                return subprocess.CompletedProcess(argv,64,"","synthetic unsupported tool argument")
+            if "-resolvePackageDependencies" in argv:
+                lock=logs/"project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved";lock.parent.mkdir(parents=True,exist_ok=True)
+                lock.write_text(json.dumps(dict(version=3,originHash="b"*64,pins=[dict(identity="grdb.swift",kind="remoteSourceControl",location="https://github.com/groue/GRDB.swift.git",state=dict(version="7.12.1",revision="ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d"))])))
+            if argv[0]=="xcodebuild" and "build" in argv:
+                info=logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist";info.parent.mkdir(parents=True,exist_ok=True)
+                info.write_bytes(plistlib.dumps(dict(NSBluetoothAlwaysUsageDescription="synthetic use",CFBundleIdentifier="synthetic.bundle")))
+            if argv and argv[0].endswith("KoeCLI"):return subprocess.CompletedProcess(argv,0,"Lists: 9/9 matched.","")
+            if argv[:2]==["swift","test"]:
+                from test_ci_environment import synthetic_domain_report
+                return subprocess.CompletedProcess(argv,0,synthetic_domain_report(argv,layout="split"),"")
+            return subprocess.CompletedProcess(argv,0,"","")
+        return run
+
+    def test_native_argv_rejects_swiftpm_flags_and_returns_exact_executed_command(self):
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True);calls=[]
+            run=self.strict_native_run(repo,logs,calls)
+            try:recorded,evidence=build_native(repo,logs,run)
+            except ValueError:self.fail("native build received unsupported tool arguments")
+            native=[a for a in calls if a[0]=="xcodebuild"]
+            executed=next(a for a in native if "build" in a)
+            self.assertEqual(recorded,executed)
+            self.assertEqual(evidence,logs/"app-1.log")
+            resolve=next(a for a in native if "-resolvePackageDependencies" in a)
+            for flag in ("-project","-derivedDataPath","-clonedSourcePackagesDirPath","-packageCachePath"):
+                self.assertEqual(resolve[resolve.index(flag)+1],executed[executed.index(flag)+1])
+            self.assertIn("-disableAutomaticPackageResolution",executed);self.assertIn("-skipPackageUpdates",executed)
+            for bad in ("--cache-path","--config-path","--security-path","--synthetic-unknown"):
+                self.assertEqual(run([*executed,bad,"synthetic"],cwd=repo).returncode,64)
+
+    def test_native_receipt_command_is_identical_to_strict_adapter_execution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/native";calls=[]
+            plan=dict(schema=1,profile="apple",repo=str(repo),status="ready",issues=[],apple="applicable",checks=[dict(name="native-app-build",argv=["INTERNAL_APP_BUILD"],count=None)])
+            out=real_run(plan,run=self.strict_native_run(repo,logs,calls),log_root=logs)
+            self.assertEqual(out["checks"][0]["status"],"passed")
+            executed=next(a for a in calls if a[0]=="xcodebuild" and "build" in a)
+            self.assertEqual(out["checks"][0]["command"],executed)
+
+    def test_swiftpm_operations_retain_their_own_cache_config_security_flags(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/swift";calls=[]
+            plan=dict(schema=1,profile="apple",repo=str(repo),status="ready",issues=[],apple="applicable",checks=[
+                dict(name="cli-replay",argv=["INTERNAL_CLI_REPLAY"],count="replay"),
+                dict(name="koekit-tests",argv=["swift","test","--package-path","apps/apple/KoeKit","--disable-automatic-resolution"],count="swift",expected_products=2),
+                dict(name="ios-shared-build",argv=["INTERNAL_IOS_BUILD"],count=None)])
+            out=real_run(plan,run=self.strict_native_run(repo,logs,calls),log_root=logs)
+            self.assertEqual(out["status"],"passed")
+            swift=[a for a in calls if a[0]=="swift"]
+            self.assertTrue(any(a[1]=="package" for a in swift));self.assertTrue(any(a[1]=="build" for a in swift));self.assertTrue(any(a[1]=="test" for a in swift))
+            for argv in swift:
+                for flag,suffix in (("--cache-path","swift-cache"),("--config-path","swift-config"),("--security-path","swift-security")):
+                    self.assertEqual(argv[argv.index(flag)+1],str(logs/suffix))
+
+    def test_all_swift_products_count_and_any_zero_or_failure_rejects(self):
+        from check import counts
+        report="◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed after 0.1 seconds.\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed after 0.2 seconds."
+        self.assertEqual(counts("swift",report),(233,0))
+        self.assertTrue(checked_count("swift",report))
+        self.assertFalse(checked_count("swift",report.replace("18 tests","0 tests")))
+        self.assertFalse(checked_count("swift",report.replace("18 tests in 2 suites passed","18 tests in 2 suites failed")))
+
+    def production_fixture(self,repo):
+        import plistlib
+        for name in ("KoeKit","KoeCLI","KoeProbe"):
+            path=repo/"apps/apple"/name;path.mkdir(parents=True)
+            (path/"Package.swift").write_text('let x = "KoeStore GRDB"')
+            (path/"Package.resolved").write_text(json.dumps(dict(version=3,originHash="a"*64,pins=[dict(identity="grdb.swift",kind="remoteSourceControl",location="https://github.com/groue/GRDB.swift.git",state=dict(version="7.12.1",revision="ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d"))])))
+        (repo/"contracts/p0/v1").mkdir(parents=True);(repo/"contracts/p0/v1/receive.json").write_text("{}")
+        (repo/"apps/apple/project.yml").write_text("synthetic")
+        (repo/"apps/apple/KoeProbe/Info.plist").write_bytes(plistlib.dumps(dict(NSBluetoothAlwaysUsageDescription="synthetic use")))
+
+    def test_cli_helper_is_genuinely_built_before_store_product_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo)
+            plan=plan_checks(repo,"apple",tools={n:n for n in ("swift","xcrun","xcodegen","xcodebuild")})
+            self.assertEqual(plan["status"],"ready")
+            names=[x["name"] for x in plan["checks"]]
+            self.assertLess(names.index("cli-replay"),names.index("koekit-tests"))
+
+    def test_native_project_resolves_then_verifies_actual_pin_in_same_locations(self):
+        import plistlib
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True)
+            calls=[]
+            def run(argv,**kw):
+                calls.append(argv)
+                metadata=self.native_metadata_reply(argv,repo)
+                if metadata is not None:return metadata
+                if argv[0]=="xcodebuild" and not self.supported_xcode_argv(argv):return subprocess.CompletedProcess(argv,64,"","synthetic unsupported tool argument")
+                project=logs/"project/KoeProbe.xcodeproj"
+                if "-resolvePackageDependencies" in argv:
+                    lock=project/"project.xcworkspace/xcshareddata/swiftpm/Package.resolved";lock.parent.mkdir(parents=True,exist_ok=True)
+                    lock.write_text(json.dumps(dict(version=3,originHash="b"*64,pins=[dict(identity="grdb.swift",kind="remoteSourceControl",location="https://github.com/groue/GRDB.swift.git",state=dict(version="7.12.1",revision="ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d"))])))
+                if "build" in argv:
+                    info=logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist";info.parent.mkdir(parents=True)
+                    info.write_bytes(plistlib.dumps(dict(NSBluetoothAlwaysUsageDescription="synthetic use",CFBundleIdentifier="synthetic.bundle")))
+                return subprocess.CompletedProcess(argv,0,"synthetic","synthetic-private-marker")
+            build_native(repo,logs,run)
+            resolves=[a for a in calls if "-resolvePackageDependencies" in a];builds=[a for a in calls if "build" in a]
+            self.assertEqual(len(resolves),1)
+            for flag in ("-project","-derivedDataPath","-clonedSourcePackagesDirPath","-packageCachePath"):
+                self.assertEqual(resolves[0][resolves[0].index(flag)+1],builds[0][builds[0].index(flag)+1])
+            self.assertIn("-disableAutomaticPackageResolution",builds[0]);self.assertIn("-skipPackageUpdates",builds[0])
+
+    def test_missing_or_drifted_project_pin_never_reaches_native_build(self):
+        from check import build_native
+        for drift in (None,"7.12.2"):
+            with self.subTest(drift=drift),tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);self.production_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True);built=[]
+                def run(argv,**kw):
+                    metadata=self.native_metadata_reply(argv,repo)
+                    if metadata is not None:return metadata
+                    if argv[0]=="xcodebuild" and not self.supported_xcode_argv(argv):return subprocess.CompletedProcess(argv,64,"","synthetic unsupported tool argument")
+                    if "-resolvePackageDependencies" in argv and drift:
+                        lock=logs/"project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved";lock.parent.mkdir(parents=True)
+                        lock.write_text(json.dumps(dict(version=3,originHash="b"*64,pins=[dict(identity="grdb.swift",kind="remoteSourceControl",location="https://github.com/groue/GRDB.swift.git",state=dict(version=drift,revision="f"*40))])))
+                    if "build" in argv:
+                        import plistlib
+                        built.append(argv)
+                        info=logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist";info.parent.mkdir(parents=True)
+                        info.write_bytes(plistlib.dumps(dict(NSBluetoothAlwaysUsageDescription="synthetic use",CFBundleIdentifier="synthetic.bundle")))
+                    return subprocess.CompletedProcess(argv,0,"","")
+                with self.assertRaises(ValueError):build_native(repo,logs,run)
+                self.assertEqual(built,[])
+
+    def test_real_run_prepares_and_prebuilds_before_recording_both_test_products(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);calls=[]
+            plan=dict(schema=1,profile="apple",repo=str(repo),status="ready",issues=[],apple="applicable",checks=[
+                dict(name="cli-replay",argv=["INTERNAL_CLI_REPLAY"],count="replay"),
+                dict(name="koekit-tests",argv=["swift","test","--package-path","apps/apple/KoeKit","--disable-automatic-resolution"],count="swift",expected_products=2)])
+            def run(argv,**kw):
+                calls.append(argv)
+                text=""
+                if argv[:3]==["git","rev-parse","HEAD"]:text="f"*40
+                elif argv[:2]==["sw_vers","-productVersion"]:text="26.2"
+                elif "--show-sdk-version" in argv:text="26.2"
+                elif argv[0].endswith("KoeCLI"):text="Lists: 9/9 matched."
+                elif argv[:2]==["swift","test"]:
+                    from test_ci_environment import synthetic_domain_report
+                    text=synthetic_domain_report(argv,layout="split")
+                return subprocess.CompletedProcess(argv,0,text,"")
+            out=real_run(plan,run=run,log_root=repo/".koe-evidence/check")
+            self.assertEqual(out["status"],"passed")
+            self.assertEqual(out["checks"][1]["executed"],233)
+            self.assertEqual(len(out["checks"][1]["products"]),2)
+            packages=[i for i,a in enumerate(calls) if a[:2]==["swift","package"]]
+            build=next(i for i,a in enumerate(calls) if a[:2]==["swift","build"])
+            test=next(i for i,a in enumerate(calls) if a[:2]==["swift","test"])
+            self.assertEqual(len(packages),3);self.assertLess(max(packages),build);self.assertLess(build,test)
+
+    def test_cli_failure_blocks_store_tests_instead_of_using_a_stale_helper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo);calls=[]
+            plan=dict(schema=1,profile="apple",repo=str(repo),status="ready",issues=[],apple="applicable",checks=[
+                dict(name="cli-replay",argv=["INTERNAL_CLI_REPLAY"],count="replay"),
+                dict(name="koekit-tests",argv=["swift","test"],count="swift",expected_products=2)])
+            def run(argv,**kw):
+                calls.append(argv)
+                text=""
+                if argv[:3]==["git","rev-parse","HEAD"]:text="f"*40
+                elif argv[:2]==["sw_vers","-productVersion"]:text="26.2"
+                elif "--show-sdk-version" in argv:text="26.2"
+                elif argv[:2]==["xcodebuild","-version"]:text="Xcode 26.2"
+                elif argv[:2]==["swift","build"]:text="synthetic-private-marker"
+                return subprocess.CompletedProcess(argv,1 if argv[:2]==["swift","build"] else 0,text,"")
+            out=real_run(plan,run=run,log_root=repo/".koe-evidence/check")
+            self.assertEqual(out["checks"][1]["reason"],"CLI_HELPER_PREBUILD_REQUIRED")
+            self.assertFalse(any(a[:2]==["swift","test"] for a in calls))
+            self.assertNotIn("synthetic-private-marker",json.dumps(out))
+
     def test_ci_routes_real_apple_sources_to_probe_and_app_checks(self):
         workflow=Path(__file__).resolve().parents[4]/".github/workflows/koe-delegator.yml"
         jobs=json.loads(workflow.read_text())["jobs"]

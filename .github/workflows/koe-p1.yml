@@ -89,6 +89,9 @@
           "run": "python -m unittest discover -s tests -p test_ci_swift_reports.py -v"
         },
         {
+          "run": "python -m unittest discover -s tests -p test_ci_package_locks.py -v"
+        },
+        {
           "run": "bash tools/ci/apple_ci.sh macos"
         }
       ],
@@ -109,6 +112,12 @@
           "uses": "actions/checkout@v4",
           "with": {
             "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
           }
         },
         {
@@ -148,6 +157,10 @@
         },
         {
           "run": "python -m unittest discover -s tests -p test_ci_security.py -v"
+        },
+        {
+          "name": "Prepare exact production dependencies for locked Swift safety tests",
+          "run": "bash tools/ci/apple_ci.sh prepare"
         },
         {
           "run": "python tools/ci/run_command_safety.py --package apps/apple/KoeKit"

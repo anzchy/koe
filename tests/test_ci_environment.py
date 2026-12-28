@@ -76,3 +76,43 @@ class ToolEnvironmentTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+# Shared MOCK producer for cross-version gate tests. It writes structured case
+# identities only when the consumer genuinely requests xunit output. It never
+# invokes Swift or substitutes a real Store helper.
+def synthetic_domain_report(argv,*,layout='combined',domains=('KoeStoreTests','KoeKitTests'),disposition='passed',unselected_zero=False):
+    """Synthetic identity receipts match the real test counts, not just log claims.
+
+    The suffixed output models Swift6.4's actual naming. Full-package proof does
+    not need selected reruns and therefore never emits an unselected zero run.
+    """
+    import xml.etree.ElementTree as ET
+    package=argv[argv.index('--package-path')+1] if '--package-path' in argv else ''
+    selector=argv[argv.index('--filter')+1] if '--filter' in argv else ''
+    requested=[d for d in ('KoeStoreTests','KoeKitTests','KoeCLITests') if d in selector]
+    if not requested:requested=['KoeCLITests'] if package.endswith('KoeCLI') else ['KoeStoreTests','KoeKitTests']
+    available=[d for d in requested if d in domains or d=='KoeCLITests']
+    sizes={'KoeStoreTests':18,'KoeKitTests':215,'KoeCLITests':4}
+    if '--xunit-output' in argv and disposition!='unfinished':
+        target=Path(argv[argv.index('--xunit-output')+1]);target.parent.mkdir(parents=True,exist_ok=True)
+        target=target.with_name(target.stem+'-swift-testing.xml')
+        root=ET.Element('testsuites')
+        for domain in available:
+            suite=ET.SubElement(root,'testsuite',name=domain,tests=str(sizes[domain]))
+            for i in range(sizes[domain]):
+                case=ET.SubElement(suite,'testcase',classname=domain+'.SyntheticRequiredSuite',name='syntheticReached'+str(i))
+                if domain=='KoeStoreTests' and disposition=='disabled':ET.SubElement(case,'skipped')
+                if domain=='KoeStoreTests' and disposition=='failed':ET.SubElement(case,'failure',message='synthetic failure')
+        ET.ElementTree(root).write(target,encoding='unicode')
+    lines=[]
+    groups=[requested] if layout=='combined' or selector or package.endswith('KoeCLI') else [[d] for d in requested]
+    for group in groups:
+        lines.append('◇ Test run started.')
+        for domain in group:
+            if domain in available:lines.append('✔ Suite '+domain+'.SyntheticRequiredSuite passed after 0.001 seconds.')
+        if disposition=='disabled' and 'KoeStoreTests' in group:lines.append('➜ Test synthetic() skipped: synthetic only')
+        if disposition=='unfinished' and 'KoeStoreTests' in group:continue
+        count=sum(sizes[d] for d in group if d in available)
+        state='failed' if disposition=='failed' and 'KoeStoreTests' in group else 'passed'
+        lines.append(f'✔ Test run with {count} tests in 2 suites {state} after 0.001 seconds.')
+    return '\n'.join(lines)
