@@ -27,6 +27,7 @@ public final class DownloadReception {
     private var lastNewByte: Duration
     private var allBytesAt: Duration?
     private var saved: LocalCopy?
+    private var prepared: DownloadPreparedPublication?
 
     public init(request: DownloadRequest, directory: DownloadDirectory, at: Duration = .zero, timing: DownloadTiming = DownloadTiming()) throws {
         guard request.entry.byteCount > 0, request.entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw DownloadIssue.invalidSize }
@@ -75,6 +76,34 @@ public final class DownloadReception {
             return copy
         } catch let issue as DownloadIssue { try reject(issue) }
         catch is ProtocolFailure { try reject(.invalidTransfer) }
+        catch { try reject(.storageFailure) }
+    }
+
+    // Separate observation seam; it does not publish or claim durable ownership.
+    // The complete receiver/decoder checks are exactly the finishWindow checks.
+    public func prepareWindow(at time: Duration) throws -> DownloadPreparedPublication {
+        do {
+            try checkTime(at: time)
+            guard saved == nil else { throw DownloadIssue.invalidTransfer }
+            if let prepared { return prepared }
+            try decoder.finish()
+            guard declared, completeSignal, received == target, let file else { throw DownloadIssue.missingCompletion }
+            let value = try file.prepare(request: request); prepared = value
+            return value
+        } catch let issue as DownloadIssue { try reject(issue) }
+        catch is ProtocolFailure { try reject(.invalidTransfer) }
+        catch { try reject(.storageFailure) }
+    }
+    public func publishPrepared(_ prepared: DownloadPreparedPublication, at time: Duration,
+                                observe: ((DownloadPublicationProbePhase, DownloadPreparedPublication) -> Void)? = nil) throws -> LocalCopy {
+        do {
+            try checkTime(at: time)
+            if let saved { return saved }
+            guard let file, self.prepared != nil else { throw DownloadIssue.missingCompletion }
+            let copy = try file.publish(prepared, observe: observe)
+            saved = copy; self.file = nil; self.prepared = nil
+            return copy
+        } catch let issue as DownloadIssue { try reject(issue) }
         catch { try reject(.storageFailure) }
     }
 

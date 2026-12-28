@@ -14,6 +14,30 @@ public struct DownloadDirectory: Sendable {
     }
 }
 
+// An opaque observation of actual validated staging material. Only the real
+// file store constructs it; it is not a caller-asserted completeness flag.
+public enum DownloadPreparedDisposition: Sendable {
+    case publishNew
+    case reuseVerifiedOriginal(LocalCopy)
+}
+public struct DownloadPreparedPublication: Sendable {
+    public let partialLocation: URL
+    public let byteCount: UInt64
+    public let contentDigest: String
+    public let destination: URL
+    fileprivate let validatedPart: LocalCopy
+    public let device: UInt64
+    public let inode: UInt64
+    public let disposition: DownloadPreparedDisposition
+    fileprivate let owner: UUID
+    fileprivate init(partial: LocalCopy, destination: URL, device: UInt64, inode: UInt64,
+                     disposition: DownloadPreparedDisposition, owner: UUID) {
+        self.partialLocation = partial.location; self.byteCount = partial.byteCount; self.contentDigest = partial.contentDigest
+        self.validatedPart = partial; self.destination = destination; self.device = device
+        self.inode = inode; self.disposition = disposition; self.owner = owner
+    }
+}
+
 // Owned synchronously by one reception/actor. Only its own O_EXCL-created partial
 // may be removed. No directory-wide cleanup, original deletion or filename reuse.
 final class DownloadStagingFile {
@@ -22,6 +46,7 @@ final class DownloadStagingFile {
     let destination: URL
     private let handle: FileHandle
     private var published = false
+    private let owner = UUID()
     private var written = 0
     init(directory: DownloadDirectory) throws {
         self.directory = directory
@@ -51,6 +76,9 @@ final class DownloadStagingFile {
     func discard() { try? handle.close(); try? FileManager.default.removeItem(at: partial) }
 
     func finish(request: DownloadRequest) throws -> LocalCopy {
+        try publish(prepare(request: request), revalidate: false)
+    }
+    func prepare(request: DownloadRequest) throws -> DownloadPreparedPublication {
         guard directory.fault != .syncFailure else { throw DownloadIssue.storageFailure }
         do { try handle.synchronize() } catch { throw DownloadIssue.storageFailure }
         let fresh = try inspect(partial)
@@ -75,17 +103,47 @@ final class DownloadStagingFile {
             // keeping the new complete copy, even if another candidate matches.
             if !uncertainOriginal, let original = matchingOriginals.first {
                 let rechecked = matchingOriginals.allSatisfy { (try? inspect($0.location)) == $0 }
-                if rechecked { discard(); return original }
+                if rechecked { return try material(fresh, disposition: .reuseVerifiedOriginal(original)) }
             }
         }
+        return try material(fresh, disposition: .publishNew)
+    }
+    private func material(_ fresh: LocalCopy, disposition: DownloadPreparedDisposition) throws -> DownloadPreparedPublication {
+        var object = stat(), named = stat()
+        guard fstat(handle.fileDescriptor, &object) == 0, lstat(partial.path, &named) == 0,
+              object.st_mode & S_IFMT == S_IFREG, named.st_mode & S_IFMT == S_IFREG,
+              object.st_dev == named.st_dev, object.st_ino == named.st_ino else { throw DownloadIssue.storageFailure }
+        return DownloadPreparedPublication(partial: fresh, destination: destination,
+            device: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino), disposition: disposition, owner: owner)
+    }
+    func publish(_ prepared: DownloadPreparedPublication, revalidate: Bool = true,
+                 observe: ((DownloadPublicationProbePhase, DownloadPreparedPublication) -> Void)? = nil) throws -> LocalCopy {
+        guard prepared.owner == owner, prepared.partialLocation == partial, prepared.destination == destination else { throw DownloadIssue.staleAttempt }
+        if revalidate {
+            var object = stat()
+            guard lstat(partial.path, &object) == 0, UInt64(truncatingIfNeeded: object.st_dev) == prepared.device,
+                  UInt64(object.st_ino) == prepared.inode, try inspect(partial) == prepared.validatedPart else { throw DownloadIssue.storageFailure }
+        }
+        if case .reuseVerifiedOriginal(let original) = prepared.disposition {
+            observe?(.beforeReuseDiscard, prepared)
+            if revalidate {
+                guard try inspect(original.location) == original,
+                      try sameBytes(partial, original.location) else { throw DownloadIssue.storageFailure }
+            }
+            discard(); observe?(.afterReuseDiscard, prepared)
+            return original
+        }
         guard directory.fault != .publishFailure else { throw DownloadIssue.storageFailure }
-        // Same-filesystem link is atomic and fails if the destination exists. The
-        // complete, validated inode becomes visible without replacing any file.
+        observe?(.beforeLink, prepared)
+        // No publication/receipt retention policy is inferred from a probe callback.
+        // The later managed implementation must provide its own durable barrier.
         guard link(partial.path, destination.path) == 0 else { throw DownloadIssue.storageFailure }
         published = true
+        observe?(.linkedBeforeTemporaryUnlink, prepared)
         try? handle.close()
         try? FileManager.default.removeItem(at: partial)
-        return LocalCopy(location: destination, byteCount: fresh.byteCount, contentDigest: fresh.contentDigest)
+        observe?(.afterTemporaryCleanupAttempt, prepared)
+        return LocalCopy(location: destination, byteCount: prepared.byteCount, contentDigest: prepared.contentDigest)
     }
 
     private func inspect(_ url: URL) throws -> LocalCopy {

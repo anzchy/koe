@@ -35,3 +35,40 @@ public enum DownloadQueueEvent: Sendable {
     case report(UUID, DownloadReport)
     case issue(UUID, DownloadIssue)
 }
+
+// Experimental nil-default observation seam, NOT a durable policy/ack protocol.
+// It exposes actual execution to deterministic synthetic probes. Callback return
+// currently grants no retention or registration guarantee; the managed protocol
+// is selected only after the paired sync/async experiment and behavioral RED.
+public enum DownloadPublicationProbePhase: String, Equatable, Hashable, Sendable {
+    case beforeRequest, prepared, beforeLink, linkedBeforeTemporaryUnlink
+    case beforeReuseDiscard, afterReuseDiscard, afterTemporaryCleanupAttempt
+    case beforeResult, afterResult, queueSettled, cancellationObserved
+}
+public struct DownloadPublicationProbeContext: Sendable {
+    public let itemID: UUID
+    public let attemptID: UUID
+    public let request: DownloadRequest
+    public let directory: URL
+    public let prepared: DownloadPreparedPublication?
+    public let report: DownloadReport?
+    public let automaticContinuationPlanned: Bool?
+    init(itemID: UUID, attemptID: UUID, request: DownloadRequest, directory: URL,
+         prepared: DownloadPreparedPublication? = nil, report: DownloadReport? = nil, automaticContinuationPlanned: Bool? = nil) {
+        self.itemID = itemID; self.attemptID = attemptID; self.request = request
+        self.directory = directory; self.prepared = prepared; self.report = report
+        self.automaticContinuationPlanned = automaticContinuationPlanned
+    }
+}
+public struct DownloadPublicationProbe: Sendable {
+    public let synchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) -> Void)?
+    public let asynchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) async -> Void)?
+    public init(synchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) -> Void)? = nil,
+                asynchronous: (@Sendable (DownloadPublicationProbePhase, DownloadPublicationProbeContext) async -> Void)? = nil) {
+        self.synchronous = synchronous; self.asynchronous = asynchronous
+    }
+    func observe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
+        synchronous?(phase, context)
+        await asynchronous?(phase, context)
+    }
+}
