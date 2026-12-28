@@ -32,6 +32,13 @@ public struct DownloadRegistrationHandoff: Sendable {
             return try db.downloadResolution(operation)
         }
     }
+    // Normal completion is scoped to exactly one bound operation. Only explicit
+    // reopen recovery scans historical handoffs and records recovered=true.
+    public func commit(_ operation: OperationID) async throws -> DownloadRegistrationResolution {
+        try await library.withValidatedDatabase { db in
+            try db.reconcileDownload(operation, recovered: false, observer: observer)
+        }
+    }
     public func reconcile() async throws -> [DownloadRegistrationResolution] {
         try await library.withValidatedDatabase { db in
             return try db.reconcileDownloads(observer: observer)
@@ -312,71 +319,81 @@ extension LibraryDatabase {
                 guard let id = UUID(uuidString: $0) else { throw StoreIssue.storageUnavailable }; return OperationID(id)
             }
         }
-        return try operations.map { operation in
-            guard let current = try validatedRead({ try storedDownload(operation, db: $0) }) else { throw StoreIssue.storageUnavailable }
-            // A previously committed result wins even if a later file-health
-            // check is unavailable. Do not re-register or downgrade the copy.
-            let committed = try validatedRead { db -> Bool in
-                guard let value = try registeredWithinTransaction(operation, db: db) else { return false }
-                try matchCommitted(value.registration, handoff: current, db: db); return true
+        return try operations.map { try reconcileDownload($0, recovered: true, observer: observer) }
+    }
+    func reconcileDownload(_ operation: OperationID, recovered: Bool, observer: ManagedPublicationObserver? = nil) throws -> DownloadRegistrationResolution {
+        guard let current = try validatedRead({ try storedDownload(operation, db: $0) }) else { throw StoreIssue.storageUnavailable }
+        // A previously committed result wins even if a later file-health
+        // check is unavailable. Do not re-register or downgrade the copy.
+        let committed = try validatedRead { db -> Bool in
+            guard let value = try registeredWithinTransaction(operation, db: db) else { return false }
+            try matchCommitted(value.registration, handoff: current, db: db); return true
+        }
+        if committed {
+            return try setDownloadState(current, state: .registered, recovered: current.recovered || (recovered && current.state != .registered))
+        }
+        guard let receipt = current.receipt else { return try setDownloadState(current, state: .pendingReview, recovered: false) }
+        let inspected: LibraryInspectedFile
+        do {
+            switch receipt.disposition {
+            case .reuseVerifiedOriginal:
+                guard let original = try verifyReceiptDisposition(receipt) else { throw StoreIssue.invalidCompleteFile }
+                inspected = original
+            case .replaceConfirmedUnusable:
+                _ = try verifyReceiptDisposition(receipt)
+                inspected = try inspectDownloadPublished(receipt)
+            default: inspected = try inspectDownloadPublished(receipt)
             }
-            if committed {
-                return try setDownloadState(current, state: .registered, recovered: current.recovered || current.state != .registered)
-            }
-            guard let receipt = current.receipt else { return try setDownloadState(current, state: .pendingReview, recovered: false) }
-            let inspected: LibraryInspectedFile
-            do {
-                switch receipt.disposition {
-                case .reuseVerifiedOriginal:
-                    guard let original = try verifyReceiptDisposition(receipt) else { throw StoreIssue.invalidCompleteFile }
-                    inspected = original
-                case .replaceConfirmedUnusable:
-                    _ = try verifyReceiptDisposition(receipt)
-                    inspected = try inspectDownloadPublished(receipt)
-                default: inspected = try inspectDownloadPublished(receipt)
-                }
-            } catch {
-                // Includes complete unpublished part: never link/publish here.
-                return try setDownloadState(current, state: .pendingReview, recovered: false)
-            }
-            _ = try setDownloadState(current, state: .savedPendingRegistration, recovered: false)
-            do {
-                let committed = try validatedWrite { db in
-                    guard let latest = try storedDownload(operation, db: db), latest.intent == current.intent,
-                          latest.receipt == receipt else { throw StoreIssue.operationConflict }
-                    let request = try dispositionRegistration(receipt, db: db)
-                    if case .replaceConfirmedUnusable(let id, let previous, let reason) = receipt.disposition {
-                        let old = try uniquelyAttributedOriginal(receipt, recordingID: id, copyID: previous, db: db)
-                        switch (reason, try inspectExistingDownloadCopy(old.copy)) {
-                        case (.missing, .missing), (.damaged, .damaged): break
-                        default: throw StoreIssue.invalidCompleteFile
-                        }
+        } catch {
+            // Includes complete unpublished part: never link/publish here.
+            return try setDownloadState(current, state: .pendingReview, recovered: false)
+        }
+        _ = try setDownloadState(current, state: .savedPendingRegistration, recovered: false)
+        do {
+            let committed = try validatedWrite { db in
+                guard let latest = try storedDownload(operation, db: db), latest.intent == current.intent,
+                      latest.receipt == receipt else { throw StoreIssue.operationConflict }
+                let request = try dispositionRegistration(receipt, db: db)
+                if case .replaceConfirmedUnusable(let id, let previous, let reason) = receipt.disposition {
+                    let old = try uniquelyAttributedOriginal(receipt, recordingID: id, copyID: previous, db: db)
+                    switch (reason, try inspectExistingDownloadCopy(old.copy)) {
+                    case (.missing, .missing), (.damaged, .damaged): break
+                    default: throw StoreIssue.invalidCompleteFile
                     }
-                    let registered = try registerWithinTransaction(request, inspected: inspected, db: db)
-                    try db.execute(sql: "UPDATE download_registration_handoffs SET state='registered',recovered=1,registered_operation_id=? WHERE operation_id=?",
-                                   arguments: [Self.key(operation),Self.key(operation)])
-                    try inspected.validate()
-                    observer?(.transactionBeforeCommit, operation.rawValue)
-                    return DownloadRegistrationResolution(operationID: operation, attemptID: current.intent.attemptID,
-                        state: .registered, registered: registered, recovered: true)
                 }
-                // queue.write has REALLY committed. Killing here loses the
-                // Store return, not the transaction: operation lookup resolves it.
-                observer?(.transactionCommitted, operation.rawValue)
-                return committed
-            } catch {
-                // The physical copy is still complete and never deleted. SQL
-                // errors do not become a false unsaved/cancelled result.
-                return try setDownloadState(current, state: .savedPendingRegistration, recovered: false)
+                let registered = try registerWithinTransaction(request, inspected: inspected, db: db)
+                try db.execute(sql: "UPDATE download_registration_handoffs SET state='registered',recovered=?,registered_operation_id=? WHERE operation_id=?",
+                               arguments: [recovered ? 1 : 0,Self.key(operation),Self.key(operation)])
+                try inspected.validate()
+                observer?(.transactionBeforeCommit, operation.rawValue)
+                return DownloadRegistrationResolution(operationID: operation, attemptID: current.intent.attemptID,
+                    state: .registered, registered: registered, recovered: recovered)
             }
+            // queue.write has REALLY committed. Killing here loses the
+            // Store return, not the transaction: operation lookup resolves it.
+            observer?(.transactionCommitted, operation.rawValue)
+            return committed
+        } catch {
+            // The physical copy is still complete and never deleted. SQL
+            // errors do not become a false unsaved/cancelled result.
+            return try setDownloadState(current, state: .savedPendingRegistration, recovered: false)
         }
     }
     private func setDownloadState(_ current: C2StoredHandoff, state: DownloadRegistrationState, recovered: Bool) throws -> DownloadRegistrationResolution {
-        try validatedWrite { db in
+        if current.state == state && current.recovered == recovered {
+            return try validatedRead { db in
+                guard let latest = try storedDownload(current.intent.operationID, db: db),
+                      latest.intent == current.intent, latest.receipt == current.receipt,
+                      latest.state == state, latest.recovered == recovered else { throw StoreIssue.operationConflict }
+                return try resolutionValue(latest, db: db)
+            }
+        }
+        return try validatedWrite { db in
             guard let latest = try storedDownload(current.intent.operationID, db: db), latest.intent == current.intent,
                   latest.receipt == current.receipt else { throw StoreIssue.operationConflict }
             let op = Self.key(current.intent.operationID)
-            var chosen = state, recoveredResult = recovered || latest.recovered
+            var chosen = state
+            let recoveredResult = recovered || latest.recovered
             if latest.state == .savedPendingRegistration && state == .pendingReview {
                 // Later file health is separate from the settled physical-save
                 // fact, even before a logical recording/copy row can be linked.
@@ -387,7 +404,6 @@ extension LibraryDatabase {
             if let committed = try registeredWithinTransaction(current.intent.operationID, db: db) {
                 try matchCommitted(committed.registration, handoff: latest, db: db)
                 chosen = .registered
-                recoveredResult = recoveredResult || latest.state != .registered
             } else if latest.state == .registered { throw StoreIssue.storageUnavailable }
             try db.execute(sql: "UPDATE download_registration_handoffs SET state=?,recovered=?,registered_operation_id=? WHERE operation_id=?",
                            arguments: [chosen.rawValue, recoveredResult ? 1 : 0, chosen == .registered ? op : nil,op])

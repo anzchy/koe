@@ -89,6 +89,12 @@ else
   replay cli-contract-replay "${clean_env[@]}" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
   mkdir "$scratch/no-python-path"
   replay cli-replay-without-python-path env -i "PATH=$scratch/no-python-path" "$bin_path/KoeCLI" contracts/p0/v1/receive.json
+  # Synthetic process tests require a fresh actual host, not an ignored
+  # developer artifact. Preparation archives only its own marked prior output.
+  # A failed resolve/pin/build is a prerequisite failure and full tests NEVER run.
+  if [[ -f "$ci_dir/prepare_pr46_host.py" ]]; then
+    run_captured pr46-host-build "${clean_env[@]}" python3 "$ci_dir/prepare_pr46_host.py" --repo . --build --logs "$scratch" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" || fail PR46_HOST_PREREQUISITE_FAILED
+  fi
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
   # Fresh report directories prevent accepting stale or convenient receipts.
   mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"

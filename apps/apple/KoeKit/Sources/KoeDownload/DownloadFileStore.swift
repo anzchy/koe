@@ -55,6 +55,8 @@ final class DownloadStagingFile {
     let partial: URL
     let destination: URL
     private let handle: FileHandle
+    private var discarded = false
+    private var temporaryRemoved = false
     private var published = false
     private var experimentRetained = false
     private let owner = UUID()
@@ -78,7 +80,7 @@ final class DownloadStagingFile {
             handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } catch { throw DownloadIssue.storageFailure }
     }
-    deinit { if !published && !experimentRetained { removeIncompleteOwnedName() }; try? handle.close() }
+    deinit { if !discarded && !published && !experimentRetained { removeIncompleteOwnedName() }; try? handle.close() }
     func read(offset: UInt64, count: Int) throws -> Data {
         do { try handle.seek(toOffset: offset); return try handle.read(upToCount: count) ?? Data() }
         catch { throw DownloadIssue.storageFailure }
@@ -98,7 +100,9 @@ final class DownloadStagingFile {
         } else { try? FileManager.default.removeItem(at: partial) }
     }
     func discard() {
+        guard !discarded else { return }
         if !experimentRetained { removeIncompleteOwnedName() }
+        discarded = true
         try? handle.close()
     }
 
@@ -224,6 +228,23 @@ final class DownloadStagingFile {
         guard let authority = directory.managedAuthority, material.owner == owner, plan.materialID == owner,
               plan.permitID == permit.id else { throw DownloadIssue.staleAttempt }
         try authority.validateNow()
+        if temporaryRemoved {
+            // This live owner already removed its exact redundant name. A
+            // failed final sync must not require that name to exist again.
+            switch plan.disposition {
+            case .reuseVerifiedOriginal(let original):
+                try plan.validateOriginal?()
+                guard try inspect(original.location) == original else { throw DownloadIssue.storageFailure }
+            case .publishNew:
+                let target = try authority.object(destination.lastPathComponent)
+                guard UInt64(truncatingIfNeeded: target.st_dev) == material.device,
+                      UInt64(target.st_ino) == material.inode,
+                      try inspect(destination).byteCount == material.byteCount,
+                      try inspect(destination).contentDigest == material.contentDigest else { throw DownloadIssue.storageFailure }
+            }
+            try authority.synchronize()
+            return
+        }
         switch plan.disposition {
         case .reuseVerifiedOriginal(let original):
             permit.observe(.reuseBeforeDiscard)
@@ -243,6 +264,7 @@ final class DownloadStagingFile {
             guard try inspect(original.location) == original else { throw DownloadIssue.storageFailure }
         }
         try authority.unlinkOwned(partial.lastPathComponent, expectedDevice: material.device, inode: material.inode)
+        temporaryRemoved = true
         try authority.synchronize()
     }
     private func sameBytes(_ first: URL, _ second: URL) throws -> Bool {
