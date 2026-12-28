@@ -5,6 +5,10 @@ import KoeTestSupport
 @main struct KoeCLI {
     static func main() async {
         #if os(macOS)
+        if let code = await PublicationBoundaryFixture.run(Array(CommandLine.arguments.dropFirst())) {
+            if code != 0 { exit(code) }
+            return
+        }
         if let code = await StoreCommands.run(Array(CommandLine.arguments.dropFirst())) {
             if code != 0 { exit(code) }
             return

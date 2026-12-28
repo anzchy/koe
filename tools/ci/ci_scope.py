@@ -164,9 +164,11 @@ def event_scope(repo, *, event, base, expected_head, run=invoke):
     checked = _git(repo, ['rev-parse', 'HEAD'], run).strip()
     if not SHA.fullmatch(checked) or checked != expected_head:
         raise ValueError('CHECKOUT_HEAD_MISMATCH')
-    if event == 'workflow_dispatch' or event == 'push' and base == '0' * 40:
+    # push.before is only the previous tip, not an accepted baseline. A docs push
+    # can cancel an earlier code run, so every integration push rechecks the tree.
+    if event in ('workflow_dispatch', 'push'):
         return dict(head=checked, lanes=sorted(LANES), comparison_ok=True, reason='full_event')
-    if event not in ('pull_request', 'push'):
+    if event != 'pull_request':
         return dict(head=checked, lanes=sorted(LANES), comparison_ok=False, reason='unknown_event')
     return classify_git(repo, base=base, head=checked, run=run)
 

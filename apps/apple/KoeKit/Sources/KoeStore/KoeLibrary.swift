@@ -21,12 +21,16 @@ public actor KoeLibrary {
     }
     deinit { database?.close(); lease?.release() }
     public static func open(_ intent: LibraryOpenIntent) async throws -> KoeLibrary {
+        try await open(intent, identityTesting: nil)
+    }
+    static func open(_ intent: LibraryOpenIntent, identityTesting: LibraryIdentityTestHooks?) async throws -> KoeLibrary {
         do {
-            let (lease, create) = try LibraryRootLease.acquire(intent)
+            let (lease, create) = try LibraryRootLease.acquire(intent, identityTesting: identityTesting)
             do {
                 let database = try LibraryDatabase(root: lease, create: create)
                 do {
                     if create { try lease.publishIdentity() }
+                    else { try lease.upgradeLegacyIdentityAfterValidatedDatabase() }
                     try lease.validate()
                     return KoeLibrary(root: lease.reference, database: database, lease: lease)
                 } catch { database.close(); throw error }
@@ -80,12 +84,21 @@ public actor KoeLibrary {
         database = nil; lease = nil
         ownedDatabase?.close(); ownedLease?.release()
     }
+    // Synchronous actor turn: no public connection, root lease or FD export.
+    func withValidatedDatabase<Value: Sendable>(
+        _ body: @Sendable (LibraryDatabase) throws -> Value
+    ) throws -> Value {
+        do {
+            let (database, _) = try resources()
+            return try body(database)
+        } catch { throw Self.issue(error) }
+    }
     private func resources() throws -> (LibraryDatabase, LibraryRootLease) {
         guard let database, let lease else { throw StoreIssue.closed }
         try lease.validate()
         return (database, lease)
     }
-    private static func validateSource(_ source: RecordingSource) throws {
+    static func validateSource(_ source: RecordingSource) throws {
         guard !source.verifiedSerial.isEmpty, !source.originalName.isEmpty, !source.recordedTime.isEmpty,
               source.byteCount > 0, source.byteCount <= 128 * 1024 * 1024 else { throw StoreIssue.invalidRequest }
     }

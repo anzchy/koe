@@ -1,9 +1,10 @@
 # CI speedup: RED contract and GREEN implementation plan
 
-Status: RED only. Starting commit `7dddb9eefb81663e83e203133843a7877cbbfc6a`,
+Historical R1 RED plan. Original starting commit `7dddb9eefb81663e83e203133843a7877cbbfc6a`,
 branch `task/ci-speedup-owner-gates`, PR base `spec/35-local-library`.
-The integrator commits RED, dispatches GREEN, executes native/CI checks and opens
-the separate PR. No implementation, workflow or existing test is changed by RED.
+The original RED phase changed only tests/documentation. Later implementation,
+root verification and PR #49 review/fix rounds are recorded below. The latest
+section describes the current prepared C2 merge; its index/commit remain root-owned.
 
 ## Evidence and limits
 
@@ -385,3 +386,95 @@ Implementor native, performance, full discovery and CI execution for R4 are all
 `NOT_RUN`. Root next reproduces the new tests against the old checkpoint, verifies
 the fixed candidate, and checks real target 26 success logs against actual private
 executor counts before PR and independent reviews. No speed benefit is claimed.
+
+## PR49 R3: full push verification and prepared C2 merge
+
+Task: `CI-PR49-R3-GREEN`. Parent HEAD:
+`4ee7e6a4b7db8749d0f5e7342b48ef46a7378203`. Root prepared MERGE_HEAD
+`a6d844bc91404e8b1c944dbe829277cf3dd7280b`. The 41 automatically merged/staged C2
+files are root-owned and frozen. This implementor does not stage, merge or commit.
+PR #49 remains Draft according to the brief; no GitHub state was changed here.
+
+For CI49R1-F1, the shared `event_scope` now checks the actual HEAD first, then selects
+all lanes for every push and manual event. It never treats `event.before` as an
+accepted integration baseline. Only PRs reach the existing merge-base/double-policy
+classifier. Unknown events and HEAD/Git/policy failures retain their prior guards.
+Feature branch push de-duplication in the workflow is unchanged. No status query,
+receipt reuse, cache or network mechanism was added. The frozen ten-method push
+regression now passes, including the code-A/docs-B final-status sequence.
+
+The sole shell conflict was resolved by retaining the accepted C2 direct PR46Host
+bootstrap block verbatim, under the existing timed `run_captured` boundary. The
+duplicate CI adapter call was removed. Source presence/partial/symlink/dangling-link
+and missing/symlink-bootstrap guards remain; the same bootstrap continues to verify
+production pins, its own resolved lock, private paths and fresh executable. Replay,
+no-Python-PATH replay, strict platform gates and Kit/Store/CLI tests are unchanged.
+Conflict markers are gone from the working file, but the index intentionally still
+records the unresolved merge until root stages the resolution.
+
+`tests/test_ci_speedup_integration.py` supplies new pure/mock combination controls:
+the actual Python bootstrap runs beneath the actual timing/shell code, while only
+Swift/platform executables are synthetic. A complete feature resolves/builds its
+host exactly once, before both test packages; host resolve/build/pin/missing-binary
+failures reject with actual nonzero parent timing. Guard, owned-stale archive,
+foreign/private-path and absent-feature controls retain the original boundaries.
+No native performance result is inferred from these mocked timings.
+
+Owner compatibility was checked through the actual C2 plan/execution paths, not
+by adding a guessed filter. CI-only execution retains exactly Probe/App/native
+Python and never calls the host builder, even with PR46 sources present. Its actual
+result remains accepted by the frozen execution-summary allowlist. A paired full
+local Kit run still invokes preparation and inserts one `pr46-host-build` build
+row at execution time, with zero test-count contribution. `ci_plan.py` is unchanged;
+no extra host owner name or C5 retention interface was introduced.
+
+### Frozen C2 fixture dependency compatibility
+
+One root-owned test setup is incompatible with the timed shell: the isolated
+`PR46ShellApplicabilityTests` fixture copies the shell and four helper scripts but
+omits the existing `ci_timing.py` dependency. Its four methods currently fail early
+(nine assertion events), before the intended host behavior is reached. This is
+reported separately from passing combination controls; no assertion was removed.
+
+The exact proposed change only adds `ci_timing.py` to that fixture's copy tuple.
+All four methods pass when that one-line candidate is evaluated in memory. The
+actual frozen file is **NOT_APPLIED**, preserving root's automatic-merge hash:
+
+```text
+.koe-evidence/ci-pr49-r3-green/proposed-c2-fixture-dependency.patch
+.koe-evidence/ci-pr49-r3-green/proposed-c2-fixture-dependency.json
+```
+
+Root must approve/apply that test setup compatibility change before full discovery.
+This implementor does not expand the write set or alter any of the 41 frozen files.
+
+### Evidence boundaries
+
+The brief reports old-baseline PR49 target 26 CI as two runs / ten jobs green,
+Kit237/CLI4/Probe180/native Python11/skills250, both final statuses and a single
+317-second wall time. Incoming C2 has root-verified three runs / twelve jobs,
+Swift331/CLI15/Probe180/Python272/skills250 and dual PASS reviews. These are separate
+prior candidates, not proof of this combination or stable speed improvement.
+
+Final per-suite counts, index/frozen-file hashes and build requests are recorded
+under `.koe-evidence/ci-pr49-r3-green/`. Full discovery, actual Swift/Xcode/resolve,
+signing/native fixtures, target 26 CI and performance measurements for this combined
+candidate remain `NOT_RUN`; root schedules them serially after integration. No
+device, App launch, recording, credential or permission operation was performed.
+
+Final selected R3 results (methods, not loop scenarios):
+
+| Scope | Methods | Passed | Failed methods | Assertion events | Errors | Skips |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Frozen push RED after fix | 10 | 10 | 0 | 0 | 0 | 0 |
+| New integration controls | 9 | 9 | 0 | 0 | 0 | 0 |
+| Existing pure/mock preservation | 192 | 192 | 0 | 0 | 0 | 0 |
+| Frozen incoming C2 controls, actual file | 18 | 14 | 4 | 9 | 0 | 0 |
+| Proposed C2 fixture setup, memory only | 4 | 4 | 0 | 0 | 0 | 0 |
+
+Actual-tree selected total is 225 passed / 4 failed methods, zero errors/skips. The
+four in-memory passes are separate and do not waive or replace the frozen failures.
+An initial new stale-host fixture incorrectly created an intermediate directory
+with non-private default mode; the new fixture now creates its own private parents
+with the required mode. The production private-path guard and all old assertions
+were retained, and the nine-method integration suite passed on rerun.
