@@ -60,11 +60,31 @@ if [[ $store_required == true ]]; then
   done
 fi
 [[ $mode != prepare ]] || exit 0
+# C5's public cross-process tests need a freshly compiled host fixture.
+# Legacy P1/C1 trees without that declared target remain compatible; a source
+# marker without its declaration is a hard failure, never a silent skip.
+retention_required=false
+if python3 "$ci_dir/../../.agents/skills/koe-delegator/scripts/check.py" --repo . --requires-retention-helper >"$scratch/retention-mode.log" 2>&1; then
+  retention_required=true
+else
+  retention_code=$?
+  [[ $retention_code == 3 ]] || fail RETENTION_HELPER_REQUIREMENT_UNAVAILABLE
+fi
 if [[ $mode == ios ]]; then
   ios_build=(swift build --package-path apps/apple/KoeKit --triple arm64-apple-ios26.0-simulator --sdk "$sdk_path" --scratch-path "$scratch/ios")
-  run_captured shared-ios-compile "${clean_env[@]}" "${ios_build[@]}" "${common[@]}"
+  # Manifest host conditionals do not remove the helper for an iOS triple.
+  # These two explicit targets cover all six current shared library targets.
+  if [[ $retention_required == true ]]; then
+    run_captured shared-ios-compile "${clean_env[@]}" "${ios_build[@]}" --target KoeTestSupport "${common[@]}"
+  else
+    run_captured shared-ios-compile "${clean_env[@]}" "${ios_build[@]}" "${common[@]}"
+  fi
   if [[ $store_required == true ]]; then
-    run_captured store-ios-compile "${clean_env[@]}" "${ios_build[@]}" --product KoeStore "${common[@]}"
+    if [[ $retention_required == true ]]; then
+      run_captured store-ios-compile "${clean_env[@]}" "${ios_build[@]}" --target KoeStore "${common[@]}"
+    else
+      run_captured store-ios-compile "${clean_env[@]}" "${ios_build[@]}" --product KoeStore "${common[@]}"
+    fi
   fi
 else
   [[ -f apps/apple/KoeCLI/Package.swift ]] || fail KOECLI_NOT_INTEGRATED
@@ -103,6 +123,9 @@ else
     run_captured pr46-host-build "${clean_env[@]}" python3 "$ci_dir/prepare_pr46_host.py" --repo . --build --logs "$scratch" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security" || fail PR46_HOST_PREREQUISITE_FAILED
   fi
   if ! run_captured shared-macos-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit "${common[@]}"; then failed=1; fi
+  if [[ $retention_required == true ]]; then
+    run_captured retention-process-helper-build "${clean_env[@]}" swift build --package-path apps/apple/KoeKit --product RetentionProcessHarness "${common[@]}"
+  fi
   # Fresh report directories prevent accepting stale or convenient receipts.
   mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"
   if ! run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}" --xunit-output "$scratch/shared-xunit/execution.xml"; then
