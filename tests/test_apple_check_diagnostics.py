@@ -48,6 +48,104 @@ class AppleCheckDiagnosticsTests(unittest.TestCase):
             self.assertNotIn(forbidden, text)
         return text
 
+    def test_swift_caught_error_reports_only_exact_approved_empty_type_signatures(self):
+        for spelling, expected in (('DownloadTestTimeout()', 'DownloadTestTimeout'),
+                                   ('CancellationError()', 'CancellationError')):
+            with self.subTest(spelling=spelling):
+                self.summary([self.row('koekit-tests',
+                    f'✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Caught error: {spelling}\n')])
+                result=diagnostics.diagnose(self.repo)
+                record=result['failures'][0]['records'][0]
+                self.assertEqual(record.get('issue_kind'),'caught-error')
+                self.assertEqual(record.get('exception'),expected)
+                self.assertEqual(record['reason'],'SWIFT_ISSUE')
+                self.assertEqual(record['source'],{'basename':'ExampleTests.swift','line':3})
+                self.serialized(result)
+
+    def test_expectation_payload_mentions_never_become_caught_exception_types(self):
+        for payload in (f'payload == "{SECRET}"',
+                        'expected error "DownloadTestTimeout()" but no error was thrown',
+                        f'"Caught error: CancellationError()" == "{SECRET}"'):
+            with self.subTest(payload=payload):
+                self.summary([self.row('koekit-tests',
+                    f'✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Expectation failed: {payload}\n')])
+                result=diagnostics.diagnose(self.repo)
+                record=result['failures'][0]['records'][0]
+                self.assertEqual(record.get('issue_kind'),'expectation')
+                self.assertNotIn('exception',record)
+                self.serialized(result)
+
+    def test_caught_unknown_or_nonempty_values_drop_identifiers_messages_and_paths(self):
+        payloads=(SECRET+'()', f'DownloadTestTimeout(token: "{SECRET}")',
+                  f'CancellationError(reason: "{SECRET}")', f'DownloadTestTimeout() /private/{SECRET}',
+                  f'UnknownError(message: "DownloadTestTimeout() {SECRET}")',
+                  'PrivateNamespace.DownloadTestTimeout()', 'DownloadTestTimeoutSuffix()',
+                  '"DownloadTestTimeout()"', 'error '+SECRET+' DownloadTestTimeout()')
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                self.summary([self.row('koekit-tests',
+                    f'✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Caught error: {payload}\n')])
+                result=diagnostics.diagnose(self.repo)
+                record=result['failures'][0]['records'][0]
+                self.assertEqual(record.get('issue_kind'),'caught-error')
+                self.assertNotIn('exception',record)
+                self.serialized(result)
+                self.assertNotIn('PrivateNamespace',json.dumps(result))
+                self.assertNotIn('DownloadTestTimeoutSuffix',json.dumps(result))
+
+    def test_issue_type_is_not_inferred_from_parameters_comments_or_unsupported_syntax(self):
+        lines=(
+            f'✘ Test keepsExistingCopy(value:) recorded an issue with 1 argument value → "Caught error: DownloadTestTimeout() {SECRET}" at ExampleTests.swift:3:9: Expectation failed: false',
+            '✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Caught error while saving attachment: DownloadTestTimeout()',
+            f'✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: comment="Caught error: DownloadTestTimeout() {SECRET}"',
+            '✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Requirement failed: CancellationError()',
+            '✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: unknown DownloadTestTimeout()',
+        )
+        for line in lines:
+            with self.subTest(line=line):
+                self.summary([self.row('koekit-tests',line+'\n')])
+                result=diagnostics.diagnose(self.repo)
+                record=result['failures'][0]['records'][0]
+                self.assertEqual(record.get('issue_kind'),'unknown')
+                self.assertNotIn('exception',record)
+                self.serialized(result)
+
+    def test_issue_detail_requires_verified_reporter_location_and_keeps_other_unknowns(self):
+        lines=(
+            f'✘ Test keepsExistingCopy() recorded an issue at /private/{SECRET}.swift:3:9: Caught error: DownloadTestTimeout()',
+            '✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:9999999:9: Caught error: DownloadTestTimeout()',
+            f'✘ Test {SECRET}() recorded an issue at ExampleTests.swift:3:9: Caught error: CancellationError()',
+            'payload recorded an issue at ExampleTests.swift:3:9: Caught error: DownloadTestTimeout()',
+        )
+        for line in lines:
+            with self.subTest(line=line):
+                self.summary([self.row('koekit-tests',line+'\n')])
+                result=diagnostics.diagnose(self.repo)
+                record=result['failures'][0]['records'][0]
+                self.assertEqual(record.get('issue_kind'),'unknown')
+                self.assertNotIn('exception',record)
+                self.serialized(result)
+        self.summary([self.row('koekit-tests',SECRET+' DownloadTestTimeout()\n')])
+        self.assertEqual(diagnostics.diagnose(self.repo)['failures'][0]['records'],[{'reason':'UNKNOWN'}])
+        self.summary([self.row('koekit-tests',f'{self.swift}:3:9: error: recorded an issue Caught error: DownloadTestTimeout()\n')])
+        record=diagnostics.diagnose(self.repo)['failures'][0]['records'][0]
+        self.assertEqual(record['reason'],'SWIFT_COMPILE_ERROR')
+        self.assertNotIn('issue_kind',record)
+        self.assertNotIn('exception',record)
+
+    def test_typed_issue_records_keep_existing_six_record_and_schema_bounds(self):
+        self.swift.write_text(self.swift.read_text()+'\n'*10)
+        text=''.join(f'✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:{line}:9: Caught error: DownloadTestTimeout()\n' for line in range(1,8))
+        self.summary([self.row('koekit-tests',text)])
+        result=diagnostics.diagnose(self.repo)
+        self.assertEqual(result['schema'],1)
+        self.assertEqual(diagnostics.MAX_RECORDS,6)
+        self.assertEqual(len(result['failures'][0]['records']),6)
+        self.assertTrue(result['truncated'])
+        self.assertTrue(all(record.get('issue_kind')=='caught-error' and record.get('exception')=='DownloadTestTimeout'
+                            for record in result['failures'][0]['records']))
+        self.serialized(result)
+
     def test_swift_issue_and_compile_error_localize_only_static_ids_and_sources(self):
         row = self.row('probe-tests',
             f'✘ Test keepsExistingCopy(value:) recorded an issue with 1 argument value → "{SECRET}" at ExampleTests.swift:3:9: Expectation failed: payload={SECRET}\n'

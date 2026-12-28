@@ -22,3 +22,9 @@ let package = Package(
     ],
     swiftLanguageModes: [.v6]
 )
+
+// This isolated synthetic helper is a host test fixture, never an iOS product.
+#if os(macOS)
+package.products.append(.executable(name: "RetentionProcessHarness", targets: ["RetentionProcessHarness"]))
+package.targets.append(.executableTarget(name: "RetentionProcessHarness", dependencies: ["KoeStore", "KoeDownload"], path: "Tests/RetentionProcessHarness"))
+#endif

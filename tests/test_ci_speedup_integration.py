@@ -23,18 +23,29 @@ class ShellHostTimingTests(unittest.TestCase):
             root = Path(temp).resolve()
             environment, log = AppleScriptOrchestrationTests().fixture(root)
             # Use the approved interpreter, not the macOS Python SDK locator.
-            (root / 'bin/python3').symlink_to(sys.executable)
             production(root)
-            ci = root / 'ci'; ci.mkdir()
+            ci = root / 'tools/ci'; ci.mkdir(parents=True)
             for name in ('apple_ci.sh', 'ci_timing.py', 'verify_package_locks.py',
-                         'verify_swift_execution.py', 'replay_summary.py', 'prepare_pr46_host.py'):
+                         'verify_swift_execution.py', 'replay_summary.py', 'prepare_pr46_host.py',
+                         'native_package_graph.py'):
                 (ci / name).write_bytes((ROOT / 'tools/ci' / name).read_bytes())
+            scripts = root / '.agents/skills/koe-delegator/scripts'; scripts.mkdir(parents=True)
+            for name in ('check.py', 'preflight.py'):
+                (scripts / name).write_bytes((ROOT / '.agents/skills/koe-delegator/scripts' / name).read_bytes())
             # A second adapter call is a bug: this installed poison must never run.
             (ci / 'ci_plan.py').write_text('raise SystemExit(91)\n')
-            if bootstrap != 'regular':
-                (ci / 'prepare_pr46_host.py').unlink()
-                if bootstrap == 'symlink':
-                    (ci / 'prepare_pr46_host.py').symlink_to(ci / 'ci_plan.py')
+            # Run the real retention query with its imports intact; inject an
+            # absent/linked bootstrap only after query completion, before guards.
+            adapter = root / 'bin/python3'
+            adapter.write_text('#!' + sys.executable + '\nimport os,sys,subprocess\nfrom pathlib import Path\n'
+                'if "--requires-retention-helper" in sys.argv:\n'
+                ' code=subprocess.call([sys.executable,"-B",*sys.argv[1:]])\n'
+                ' if code in (0,3) and ' + repr(bootstrap != 'regular') + ':\n'
+                '  path=Path(' + repr(str(ci / 'prepare_pr46_host.py')) + ');path.unlink()\n'
+                + ('  path.symlink_to(' + repr(str(ci / 'ci_plan.py')) + ')\n' if bootstrap == 'symlink' else '') +
+                ' raise SystemExit(code)\n'
+                'os.execv(' + repr(sys.executable) + ',[' + repr(sys.executable) + ',"-B",*sys.argv[1:]])\n')
+            adapter.chmod(0o700)
             for index, name in enumerate(host.INPUTS):
                 path = root / name
                 if source == 'absent' or source == 'partial' and index == 1:

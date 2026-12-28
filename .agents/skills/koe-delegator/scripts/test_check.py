@@ -11,6 +11,117 @@ from preflight import package_requirements
 # Discover starts in scripts; shared repository fixtures live outside that path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests"))
 class Checks(unittest.TestCase):
+    def retention_gate_run(self,repo,*,declared=True,marker=True,fail_build=False):
+        from test_ci_environment import synthetic_domain_report
+        repo=repo.resolve()
+        self.production_fixture(repo)
+        manifest=repo/"apps/apple/KoeKit/Package.swift"
+        if declared:
+            with manifest.open("a") as stream:stream.write('\npackage.targets.append(.executableTarget(name: "RetentionProcessHarness", dependencies: ["KoeStore"], path: "Tests/RetentionProcessHarness"))\n')
+        if marker:
+            source=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift";source.parent.mkdir(parents=True);source.write_text("// synthetic fixture, never compiled")
+            tests=repo/"apps/apple/KoeKit/Tests/KoeStoreTests/RetentionObservationProcessTests.swift";tests.parent.mkdir(parents=True);tests.write_text("// synthetic test marker")
+        plan=plan_checks(repo,"apple",tools={n:n for n in ("swift","xcrun","xcodegen","xcodebuild")})
+        plan["checks"]=[i for i in plan["checks"] if i["name"] in ("cli-replay","koekit-tests")]
+        # A stale executable must not bypass a failed fresh compiler build.
+        stale=repo/"apps/apple/KoeKit/.build/debug/RetentionProcessHarness";stale.parent.mkdir(parents=True);stale.write_text("synthetic old binary")
+        calls=[]
+        def run(argv,**kw):
+            calls.append(argv)
+            text="";code=0
+            if argv[:3]==["git","rev-parse","HEAD"]:text="f"*40
+            elif argv[:2]==["sw_vers","-productVersion"]:text="26.7.3"
+            elif "--show-sdk-version" in argv:text="26.5"
+            elif argv[:2]==["xcodebuild","-version"]:text="Xcode 26.6"
+            elif argv[0].endswith("KoeCLI"):text="Lists: 9/9 matched."
+            elif argv[:2]==["swift","build"] and "RetentionProcessHarness" in argv:
+                code=65 if fail_build else 0;text="synthetic-private-build-detail"
+            elif argv[:2]==["swift","test"]:text=synthetic_domain_report(argv)
+            return subprocess.CompletedProcess(argv,code,text,"")
+        return real_run(plan,run=run,log_root=repo/".koe-evidence/retention-gate"),calls
+
+    def test_retention_helper_is_freshly_built_before_full_tests_with_build_receipt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);out,calls=self.retention_gate_run(repo)
+            self.assertEqual(out["status"],"passed")
+            host=next(i for i,a in enumerate(calls) if a[:2]==["swift","build"] and "RetentionProcessHarness" in a)
+            test=next(i for i,a in enumerate(calls) if a[:2]==["swift","test"])
+            self.assertLess(host,test)
+            self.assertEqual(calls[host][calls[host].index("--package-path")+1],"apps/apple/KoeKit")
+            self.assertIn("--disable-automatic-resolution",calls[host]);self.assertIn("-strict-concurrency=complete",calls[host])
+            for flag in ("--cache-path","--config-path","--security-path"):
+                self.assertEqual(calls[host][calls[host].index(flag)+1],calls[test][calls[test].index(flag)+1])
+            row=next(r for r in out["checks"] if r["name"]=="koekit-tests")
+            self.assertEqual(row["executed"],233) # build did not inflate test count
+            prerequisite=row["prerequisites"][0]
+            self.assertEqual((prerequisite["kind"],prerequisite["status"],prerequisite["exit_code"],prerequisite["test_count"]),("build","passed",0,0))
+            self.assertEqual(prerequisite["command"],calls[host])
+            self.assertEqual(len(prerequisite["sha256"]),64)
+            receipt=attach_receipts(out,"C5","R6")["trusted_checks"]["koekit-tests"]
+            self.assertEqual(receipt["prerequisites"],[prerequisite])
+
+    def test_failed_retention_build_blocks_tests_even_with_stale_executable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out,calls=self.retention_gate_run(Path(temp),fail_build=True)
+            self.assertNotEqual(out["status"],"passed")
+            row=next(r for r in out["checks"] if r["name"]=="koekit-tests")
+            self.assertEqual(row["reason"],"RETENTION_HELPER_PREBUILD_FAILED")
+            self.assertEqual(row["prerequisites"][0]["exit_code"],65)
+            self.assertFalse(any(a[:2]==["swift","test"] for a in calls))
+            self.assertNotIn("synthetic-private-build-detail",json.dumps(out))
+            self.assertNotIn("koekit-tests",attach_receipts(out,"C5","R6")["trusted_checks"])
+
+    def test_legacy_package_without_retention_target_or_sources_keeps_existing_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out,calls=self.retention_gate_run(Path(temp),declared=False,marker=False)
+            self.assertEqual(out["status"],"passed")
+            self.assertFalse(any("RetentionProcessHarness" in a for a in calls))
+            self.assertTrue(any(a[:2]==["swift","test"] for a in calls))
+
+    def test_retention_source_without_declaration_cannot_silently_skip_prerequisite(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out,calls=self.retention_gate_run(Path(temp),declared=False)
+            row=next(r for r in out["checks"] if r["name"]=="koekit-tests")
+            self.assertEqual(row["reason"],"RETENTION_HELPER_DECLARATION_MISSING")
+            self.assertFalse(any(a[:2]==["swift","test"] for a in calls))
+
+    def test_retention_requirement_rejects_symlinked_source_without_exposing_path(self):
+        from check import retention_helper_required
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo)
+            source=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift";source.parent.mkdir(parents=True)
+            target=repo/"synthetic-private-source";target.write_text("private-marker");source.symlink_to(target)
+            with self.assertRaisesRegex(ValueError,"^RETENTION_HELPER_SOURCE_UNSAFE$"):retention_helper_required(repo)
+
+    def test_read_only_retention_requirement_query_returns_required_or_legacy_absent(self):
+        from check import main
+        for declared,code in ((True,0),(False,3)):
+            with self.subTest(declared=declared),tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);self.production_fixture(repo)
+                if declared:
+                    manifest=repo/"apps/apple/KoeKit/Package.swift"
+                    with manifest.open("a") as stream:stream.write('\nlet fixture = .executableTarget(name: "RetentionProcessHarness", dependencies: [])\n')
+                    source=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift";source.parent.mkdir(parents=True);source.write_text("// synthetic")
+                with patch("sys.argv",["check.py","--repo",str(repo),"--requires-retention-helper"]),patch("check.plan_checks") as plan,patch("check.real_run") as run:
+                    self.assertEqual(main(),code)
+                    plan.assert_not_called();run.assert_not_called()
+                self.assertFalse((repo/".koe-evidence").exists())
+
+    def test_ios_with_declared_host_fixture_builds_shared_targets_without_host_main(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo)
+            manifest=repo/"apps/apple/KoeKit/Package.swift"
+            with manifest.open("a") as stream:stream.write('\nlet fixture = .executableTarget(name: "RetentionProcessHarness", dependencies: ["KoeStore"])\n')
+            source=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift";source.parent.mkdir(parents=True);source.write_text("// synthetic fixture")
+            logs=repo/".koe-evidence/retention-ios";calls=[]
+            plan=dict(schema=1,profile="apple",repo=str(repo),status="ready",issues=[],apple="applicable",checks=[dict(name="ios-shared-build",argv=["INTERNAL_IOS_BUILD"],count=None)])
+            out=real_run(plan,run=self.strict_native_run(repo,logs,calls),log_root=logs)
+            self.assertEqual(out["status"],"passed")
+            builds=[a for a in calls if a[:2]==["swift","build"]]
+            self.assertEqual([a[a.index("--target")+1] for a in builds],["KoeTestSupport","KoeStore"])
+            self.assertTrue(all("arm64-apple-ios26.0-simulator" in a for a in builds))
+            self.assertFalse(any("RetentionProcessHarness" in a or a[:2]==["swift","test"] for a in calls))
+
     def domain_gate_run(self,root,layout="combined",domains=("KoeStoreTests","KoeKitTests"),disposition="passed",unselected_zero=False):
         from test_ci_environment import synthetic_domain_report
         root=root.resolve()
