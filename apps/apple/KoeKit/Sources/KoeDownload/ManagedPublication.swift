@@ -88,10 +88,17 @@ public final class ManagedPublicationDirectory: @unchecked Sendable {
     private let device: dev_t
     private let inode: ino_t
     private let validateIdentity: @Sendable () throws -> Void
-    public init(existing root: URL, validateIdentity: @escaping @Sendable () throws -> Void) throws {
+    private let testingFsyncResult: (@Sendable () -> Int32?)?
+    public convenience init(existing root: URL, validateIdentity: @escaping @Sendable () throws -> Void) throws {
+        try self.init(existing: root, validateIdentity: validateIdentity, testingFsyncResult: nil)
+    }
+    // Internal fixture constructor only. Nil always executes the real syscall;
+    // the optional result may inject failure, never successful durability.
+    init(existing root: URL, validateIdentity: @escaping @Sendable () throws -> Void,
+         testingFsyncResult: (@Sendable () -> Int32?)?) throws {
         guard root.isFileURL else { throw DownloadIssue.storageFailure }
         let normalized = root.standardizedFileURL
-        self.root = normalized; self.validateIdentity = validateIdentity
+        self.root = normalized; self.validateIdentity = validateIdentity; self.testingFsyncResult = testingFsyncResult
         try validateIdentity()
         let opened = try Self.walk(normalized.path)
         var info = stat()
@@ -168,7 +175,14 @@ public final class ManagedPublicationDirectory: @unchecked Sendable {
         guard unlinkat(fd, part, 0) == 0 else { throw DownloadIssue.storageFailure }
     }
     func synchronize() throws {
-        try validateNow(); guard fsync(fd) == 0 else { throw DownloadIssue.storageFailure }; try validateNow()
+        try validateNow()
+        let code: Int32
+        if let injected = testingFsyncResult?() {
+            guard injected == -1 else { throw DownloadIssue.storageFailure }
+            code = injected
+        } else { code = Darwin.fsync(fd) }
+        guard code == 0 else { throw DownloadIssue.storageFailure }
+        try validateNow()
     }
 }
 

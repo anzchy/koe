@@ -254,6 +254,14 @@ final class LibraryRootLease: @unchecked Sendable {
             guard try matchesPersistentIdentity(readIdentity().record) else { throw StoreIssue.rootIdentityMismatch }
         }
     }
+    // Inert unless this instance has a test observer. This is an actual mutex
+    // availability measurement, not an authorization flag or an FD export.
+    func observeInspectionBoundary() throws {
+        guard let observe = identityTesting?.inspection else { return }
+        let available = releaseLock.try()
+        if available { releaseLock.unlock() }
+        try observe(available) // a throwing RED observer aborts before audioFD use
+    }
     func inspect(_ copy: LibraryCopy) throws -> LibraryInspectedFile {
         try validate()
         let parts = copy.relativePath.value.split(separator: "/").map(String.init)
@@ -419,6 +427,7 @@ final class LibraryInspectedFile: @unchecked Sendable {
     deinit { Darwin.close(fd) }
     func validate() throws {
         try root.validate()
+        try root.observeInspectionBoundary()
         var after = stat(), named = stat()
         guard fstat(fd, &after) == 0, fstatat(root.audioFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
               named.st_mode & S_IFMT == S_IFREG, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
