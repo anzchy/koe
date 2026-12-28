@@ -150,3 +150,33 @@ iOS目标、owner和timing函数不改。
 真实Swift/native/签名、完整discovery、生产原生、新头目标26CI与性能本轮均 **NOT_RUN**。
 root应在实际GREEN候选复跑同一真实失败/撤销因果对照，再做完整验收和双审；PR49仍Draft。
 本轮补齐观测能力，不把原UNKNOWN产品失败说成已修复或flaky，也不声称提速收益。
+
+## Opus R3 CI49R3-F1：默认 native 门禁 RED
+
+本轮起点 `2e92476a533292e2dca3d311f271e7570d7c0541`，仅新增
+`tests/test_ci_native_default_gate.py` 并追加本节。生产实现、旧测试及13个诊断方法均冻结，
+没有提前移除环境 guard、修改workflow/ci_plan或放宽本地checker零skip契约。
+
+root提供的默认反例本轮也实际复现：清除 `CI_SHARED_FAILURE_NATIVE`，仅运行原
+NativeSharedFailureIntegrationTests，得到1方法、1skip、0failure/error、unittest退出0；
+实际 `check.checked_count('python', 原始日志)` 为False，counts为executed0/skipped1。
+fixture调用0，没有执行Swift。完整local apple/auto的Python discovery包含该类，因而默认
+受支持Mac也会被这项新skip使整份收据失败。先前启用变量的395结果不覆盖此默认路径。
+
+新增纯gating组有8个方法：5通过、3个断言失败、0错误、0framework skip，suite exit=1。
+失败是支持Mac/可用Swift但未设变量仍skip，以及显式变量在Linux触发平台断言、缺Swift
+时仍尝试fixture。SkipTest被显式捕获并转为观察结果，默认缺陷因此是断言RED，未将
+framework skip或真实工具环境错误冒充RED。
+
+支持条件在fresh import前mock，兼容未来decorator-time或runtime判断；fixture-entry
+sentinel在任何实际工具查询/编译之前阻断。unsupported平台/工具、向后兼容变量及原
+checker对真实unittest skip日志的拒绝、对纯Python零skip控制的接受均有配对。
+这些只是纯条件/原谓词控制，不是平台伪造出的原生验收PASS。另14个既有纯/mock控制通过，
+0错误/skip。默认反例的1个真实framework skip单独计，不混入新RED组的0skip。
+
+最小GREEN另待root授权：去掉native方法必须设置环境变量的条件，按
+`test_ci_swift_reports.py`的darwin+可用Swift工具链条件支持Mac默认真执行，unsupported
+正常skip，显式变量不能制造实际支持。保留原两阶段Swift因果方法及全部后续断言；
+`check.py`零skip规则不得放宽。root下一阶段需要不设变量跑真正Swift因果对照及标准
+默认full/checker。本轮真实Swift/native、完整默认full/CI与性能均 **NOT_RUN**。
+不套用旧395/257或未核的新头CI作为本轮结果；PR49仍Draft，无Spec/master或PR51权限。
