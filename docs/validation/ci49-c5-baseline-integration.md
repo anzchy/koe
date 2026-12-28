@@ -105,3 +105,15 @@ Python，并在真实查询后注入 bootstrap 故障。九个方法 AST（含�
 候选9个通过也另计，不能替代实际源码通过。4个失败方法仍阻塞完整 discovery，root 须
 处理所述 setup 候选。没有 expectedFailure、skip 或放宽断言；循环子场景不另算方法。
 本表是本轮实际发现/执行数量，与旧 Kit356/CLI15 等真实平台数据口径不同。
+
+## root 已固定同步的后续里程碑
+
+root 随后独立复现旧 speedup fixture 的4个失败方法/7次断言事件，接受仅setup候选，并核对
+九个方法 AST 完全不变。在实际源码应用后，root 实际复跑 integration9、host18、C5fixture5、
+diagnostics46、environment9、private combination6 和 skills257 通过。上文内存候选记录保留
+为当时交付历史，不能混算为这些后续实际源码通过。
+
+正常合并已固定为 `c5041db86a03f667fdb0ee6bc858c199b5971908`，父提交为2f42250与5c75e65，
+MERGE_HEAD已结束。root 核对 Apps 与 C5逐字相同，protected checker/test_check 与其自动
+合并字节相同。组合真实 Swift／目标26验收仍待 root 后续整体执行。本轮新授权只设计标准
+shared失败诊断的 RED；原真实失败根因仍UNKNOWN，不回写或抹去前述原反例。
