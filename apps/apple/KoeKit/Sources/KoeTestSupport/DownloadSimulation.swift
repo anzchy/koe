@@ -1,0 +1,77 @@
+import Foundation
+import KoeDownload
+import KoeTransport
+
+public actor DownloadManualClock: DownloadClock {
+    private var value: Duration = .zero
+    private var sleepers: [UUID: (Duration, CheckedContinuation<Void, any Error>)] = [:]
+    public init() {}
+    public func elapsed() -> Duration { value }
+    public func advance(to time: Duration) throws {
+        guard time >= value else { throw DownloadIssue.invalidTransfer }
+        value = time
+        for id in Array(sleepers.keys) {
+            if let (deadline, continuation) = sleepers[id], deadline <= time { sleepers.removeValue(forKey: id); continuation.resume() }
+        }
+    }
+    public func sleep(until deadline: Duration) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else if deadline <= value { continuation.resume() }
+                else { sleepers[id] = (deadline, continuation) }
+            }
+        } onCancel: { Task { await self.cancelSleeper(id) } }
+    }
+    private func cancelSleeper(_ id: UUID) { sleepers.removeValue(forKey: id)?.1.resume(throwing: CancellationError()) }
+}
+
+public actor DownloadScriptedSource: DownloadSource {
+    private var check: DownloadVerification = .unchanged
+    private var outcome: SendOutcome = .sent
+    private var channels: [UUID: AsyncThrowingStream<DownloadInput, Error>.Continuation] = [:]
+    private var starts: [UUID] = []
+    private var requests: [DownloadRequest] = []
+    private var ends: [UUID] = []
+    private var holdClosing = false
+    private var closing: [CheckedContinuation<Void, Never>] = []
+    private var closeArrivals: [CheckedContinuation<Void, Never>] = []
+    public init() {}
+    public func setVerification(_ value: DownloadVerification) { check = value }
+    public func setOutcome(_ value: SendOutcome) { outcome = value }
+    public func verify(_ request: DownloadRequest) -> DownloadVerification { check }
+    public func begin(_ request: DownloadRequest, attempt: UUID) -> DownloadTransferStart {
+        let pair = AsyncThrowingStream<DownloadInput, Error>.makeStream()
+        channels[attempt] = pair.continuation; starts.append(attempt); requests.append(request)
+        return DownloadTransferStart(outcome: outcome, input: pair.stream)
+    }
+    public func end(attempt: UUID) async {
+        channels.removeValue(forKey: attempt)?.finish()
+        if holdClosing {
+            await withCheckedContinuation { continuation in
+                closing.append(continuation)
+                for waiter in closeArrivals { waiter.resume() }
+                closeArrivals.removeAll()
+            }
+        }
+        ends.append(attempt)
+    }
+    public func attempts() -> [UUID] { starts }
+    public func begunRequests() -> [DownloadRequest] { requests }
+    public func endedAttempts() -> [UUID] { ends }
+    public func send(_ data: Data, on attempt: UUID) { channels[attempt]?.yield(.bytes(attempt: attempt, data)) }
+    public func finish(on attempt: UUID) { channels[attempt]?.yield(.windowEnded(attempt: attempt)) }
+    public func fail(on attempt: UUID) { channels[attempt]?.finish(throwing: DownloadIssue.invalidTransfer) }
+    public func injectLate(_ data: Data, oldAttempt: UUID, into current: UUID) { channels[current]?.yield(.bytes(attempt: oldAttempt, data)) }
+    public func holdEnd() { holdClosing = true }
+    public func waitForEnd() async {
+        if !closing.isEmpty { return }
+        await withCheckedContinuation { closeArrivals.append($0) }
+    }
+    public func releaseEnd() {
+        holdClosing = false
+        let waiting = closing; closing.removeAll()
+        for continuation in waiting { continuation.resume() }
+    }
+}
