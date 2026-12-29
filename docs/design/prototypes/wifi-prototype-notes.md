@@ -1,75 +1,63 @@
-# Wi-Fi 主传输 · Throwaway UI variants
+# Wi-Fi 快传 A · 完整 User Journey 修订
 
-**模拟 / 未定案 / 不作生产实现。** 本稿回答：怎样让现有 Mac 录音卡页面优先 Wi-Fi，并在切网、失败和恢复时清楚保留蓝牙退路？使用 mattpocock prototype skill 的 UI 分支、sub-shape A；三个方案在已有 Card 路由中替换主体，保留原窗口、交通灯、侧栏、52 px 工具栏和系统字体。
+**Throwaway / 合成模拟 / A 为用户选定设计方向，非产品实现或投产验收。** 本轮依据 Agy/Opus 对 f532e36c 的 UX 双审及用户随后明确批准的默认项修订。双审汇总中“待定/未获批”是上一轮历史，不作为当前阻塞；B/C 仅保留历史结构对比，不重新设计。
 
-Wi-Fi 是录音正文主传输，蓝牙文件传输是备用。蓝牙仍承担发现、认证及开关卡热点的控制；未就绪时须先连接控制面。本原型不提供真实密钥输入、设备发现、网络操作、上传或删除。
+Wi-Fi 是文件主传输；BLE 发现、认证、热点开关保留，蓝牙文件传输只在用户明确确认时备用。没有设备、权限、系统设置、网络切换、上传或真实文件操作。所有录音名称、2032 年日期、时长、MB 大小都是新造合成资料，不是设备实测。
 
-#8 / PR53 的硬件情况来自本轮任务输入：已有 Mac 热点连接与同源录音取回比较的脚本报告；长样本全程切换阈值及网络恢复边界尚未完成。本轮没有读取研究中的凭据或重新验证硬件，不承诺速度倍数、网络无影响、加密或访问隔离。页面不显示真实速率；所有标题和场景为新造示例，不使用实际设备、SSID、密码、录音哈希、大小或时间。
-
-## 启动与入口
-
-在仓库根目录，由 Root 执行：
+## 启动、入口与完整旅程
 
 ```sh
 python3 docs/design/prototypes/serve-wifi-prototype.py --port 8798
 ```
 
-标准库服务只绑定 `127.0.0.1`，serve 脚本所在的 prototype 目录，打印 Card 三方案和 Journey 地址。实施者没有启动服务或浏览器。
+仅标准库、bind 127.0.0.1、serve 当前 prototype 目录。也支持直接打开 file:// HTML 并附 query。实施者没有启动 HTTP 服务。
 
-- [A 一键快传](card.html?prototype=wifi&variant=A)
-- [B 连接向导](card.html?prototype=wifi&variant=B)
-- [C 队列中心](card.html?prototype=wifi&variant=C)
-- [Wi-Fi 优先旅程预览](user-journey.html?prototype=wifi&variant=A)
-- [原 Card](card.html)、[原旅程](user-journey.html)：没有 opt-in query 时继续原逻辑，不表示已选定 Wi-Fi 方案。
+- [canonical 完整旅程](user-journey.html)：**无 query** 也整合 Wi-Fi A；保留 A 首次、B 日常、C 异常、D 云端重转和界面索引。
+- [完整旅程的 Wi-Fi 别名](user-journey.html?prototype=wifi&variant=A)：不再覆盖成三段增量页，不会丢 D。
+- [A Wi-Fi 快传](card.html?prototype=wifi&variant=A)：选定方向，沿用真实窗口/侧栏/列表与详情密度。
+- [B 历史向导](card.html?prototype=wifi&variant=B)、[C 历史队列](card.html?prototype=wifi&variant=C)：同一模拟行为，不重做主体。
+- [普通 Card 历史演示](card.html)：原场景仍可独立使用。首次连接/认证的旅程链接使用 memory=1；认证后转入 A，不再接回旧下载主线。
 
-HTTP 入口为 `http://127.0.0.1:8798/card.html?prototype=wifi&variant=A` 和 `http://127.0.0.1:8798/user-journey.html?prototype=wifi&variant=A`。也可直接打开本目录的 HTML 文件并附相同 query；使用普通 classic script，无 module fetch 或构建要求。`file://` 与 HTTP 实际浏览器走查均由 Root 完成，本轮 NOT_RUN。
+旅程步骤按原约定新标签、rel=noopener，缩略 iframe 使用 embed=1；memory=1 让历史回听/转录/编辑/导出/设置页面及后续链接跳过共享持久化。canonical journey 自己的主题也只在内存中。既有云端目标服务/首次上传确认路径保留，快传授权不会替代上传同意。
 
-## 三种主体结构
+## A 的默认与布局
 
-| 方案 | 主体结构 | 可操作的设计重点 |
-| --- | --- | --- |
-| A「一键快传」 | 窄录音列表 + 详情区内嵌连接/快传控件 | 勾选录音，点「Wi-Fi 快传」，在原卡页内确认切网、加入热点、推进传输/校验/网络恢复。蓝牙备用为次要操作。 |
-| B「连接向导」 | 六步 stepper + 单一居中 sheet | 选择 → 切网确认 → 加入卡热点 → 传输 → 校验入库 → 恢复网络。当前步骤集中呈现一个决定，不复用 A 的列表/详情布局。 |
-| C「队列中心」 | 批次任务表 + 底部停靠连接面板 | 查看全部/未完成/已完成，按录音查看状态和通道，在任务面板连接与处理异常；完成行不会因网络恢复失败回退。不是 card grid。 |
+- 默认选全部未入库项，显示本批条数、合成总大小，提供全选/清空、刷新合成清单。历史已入库与本批提交数分开；未选项明确“未选入本批次”。
+- 同意开始后本批锁定，结束后点“继续选择下一批”，默认再选未入库/非待核对项。传输期间不追加清单。
+- 每批先确认当前网络 → 卡热点，醒目提示通话、远程连接、云同步可能中断；不估计耗时、不保证互联网恢复。初始蓝牙为次级链接，拒绝/故障后明确呈现。
+- 动态阶段标题取代固定快传宣传标题；右侧可滚动内容与固定网络/操作底栏分开，停止入口不随内容滚走。1020×560 深浅色需 Root 实际复核，不能只靠 CSS 推定通过。
+- 侧栏“全部录音”、全局“查看录音”会切到真正可点击的**同页内存库**；可查看/模拟回听已入库项并回任务。任务和网络提醒持续保留，切视图不取消、不丢内存。后续回听/转录/编辑/导出完整历史演示可在新标签继续，明确是独立示例。
 
-三者仅共享 chrome、示例资料、小控件和一份内存模拟状态，分别由 `renderVariantA/B/C` 构造主体。切换方案保留当前内存任务，便于比较同一异常的层级差异；刷新丢弃操作状态。默认两个录音被选中，可在开始前调整。
+## 文件结果与网络结果独立
 
-## 快速交互清单
+1. 加入 → 接收 → 完整性校验 → 本机写入 → 模拟提交。接收完成不显示入库成功；校验不是满格成功条，只有提交或核对已提交才增加保存数。
+2. joining、transferring、verifying、writing、interrupted、controlLost、非原网络 joinFailed 均有停止恢复出口。中止校验说明本条不入库，接收件保留待核对；写入中停止按登记待核对保留。
+3. 校验失败、本机写入失败、登记结果未知各有独立状态：重新核验、修复本机后补登记、先核对提交。不能把本机失败归咎 Wi-Fi，不靠反复下载解决未知登记。
+4. 最后一条提交、主动停止、最终放弃会**直接进入自动恢复阶段**，不等待第二个生产按钮。结果仍需标明“模拟”的按钮推进，不用真实定时器冒充自动硬件执行。
+5. Mac 网络恢复与关闭卡热点分别出结果。蓝牙断开先保守暂停，保留当前阶段/已保存数；Mac 恢复不等蓝牙。没有确认热点关闭时只称“未知/可能仍开/关闭失败”，不承诺超时自关。
+6. 恢复失败提供页面内手动设置指引、模拟连接另一网络、重新检查、查看录音/回任务。连接另一网络只证明离开卡热点，互联网仍显示未确认；需要独立“模拟检查互联网可达”才变为可调度网络任务。
+7. 转录设置是独立内存视图：默认手动，本地自动与网络自动分开；网络自动另需显式上传同意，并等待离开卡热点且互联网确认。这里只显示是否可调度，**不执行转录或上传**。
 
-每个方案均可按以下路线走查。进度不自动流逝，以标明「模拟」的按钮手动推进，便于停留比较。
+## 蓝牙确认与焦点
 
-1. **正常快传**：选择录音 → Wi-Fi 快传 → 阅读“可能暂时无法上网”并同意 → 模拟加入 → 模拟本条传输完成 → 模拟校验通过入库。多条选择逐条推进，最后关闭热点并尝试恢复原网络。
-2. **加入失败**：在“正在加入”点“模拟加入失败”，或从产品框外场景入口直接打开预设；不会自动切到蓝牙。可重新确认 Wi-Fi，或主动选择蓝牙备用。
-3. **拒绝切网**：确认页选择“不切换”；未开始新的传输。可重新选 Wi-Fi 或明确确认蓝牙备用，不用猜测阈值替用户选择。
-4. **传输中断**：第一条已入库后推进第二条，再模拟中断；或用中断预设（一个已完成项）。已完成项保留。点“改用蓝牙备用…”后还需确认，只重试未完成项，从零开始，不能称为断点续传。
-5. **备用与网络恢复**：若仍在卡网络，确认蓝牙备用后先关闭热点、尝试恢复原网络；失败时显示尚未恢复。用户可重试恢复，或再明确点击“网络未恢复，仍用蓝牙备用”。没有静默 fallback。
-6. **已保存但恢复失败**：传输/校验完成后，在恢复步骤模拟失败，或选对应预设。产品仍显示已入库项可用；网络问题单独重试，不把已保存项改成下载失败。
-7. **蓝牙未就绪**：产品框外可切控制连接。开启 Wi-Fi 前或关闭仍开启的热点前要求控制面就绪；断开后未完成项暂停，已入库项不变。
-8. **方案/队列**：底部左右箭头循环 A/B/C，URL 用 replaceState 更新 variant，刷新保留方案。键盘左右箭头同样可切，但 input、textarea、select、contenteditable 和修饰键不会被拦截。C 的队列筛选独立于当前选择和完成结果。
+确认列出本次剩余 N 条名称，已保存不重传，仅本次有效，下批仍 Wi-Fi。未传过项叫“开始”，中断项才称从零重试，绝非断点续传。网络未恢复时保留警告，不静默继续；用户若仍选择备用必须再次明确确认。
 
-当前/原网络仅称“录音卡网络（示例）”“原网络（示例）”。恢复操作是尝试，不保证成功。侧栏的录音库/设置控件只保留既有 chrome，点击在设计状态中说明本轮范围，不跳入另一个旧模拟器；页面外“退出预览”是明确回原索引的出口。
+用户触发阶段变化时焦点去阶段标题或安全取消；备用确认默认取消，Esc 退出确认。后台模拟事件不主动聚焦产品标题，稳定的 aria-live 节点播报阶段/结果/网络。侧栏不再承担反复 status 播报。iframe 不移焦、不显示设计面板/切换浮层。VoiceOver 未运行，不宣称可访问性验收通过。
 
-## 旅程增量，不替用户定案
+## 静态场景 URL
 
-`user-journey.html?prototype=wifi&variant=A` 保留当前 variant 到每个 Card 链接及主 CTA，可切 B/C。
+以下均为白名单合成预设，不代表已经发生实际操作。手动动作只在内存中，刷新回入口预设；variant 保留在 URL。
 
-- **旅程 A / 首次**：在蓝牙发现/认证与卡上清单之后，增加选择录音、切网同意、热点加入、校验入库及恢复网络。
-- **旅程 B / 日常**：从已有录音库的卡入口增加批次取回，保留热点不可用及拒绝切网出口。
-- **旅程 C / 异常**：在原下载中断分支增加 Wi-Fi 中断从零重试，以及“文件已保存但原网络未恢复”的独立恢复。
+- [首次选择](card.html?prototype=wifi&variant=A&demo=normal)、[日常历史/刷新](card.html?prototype=wifi&variant=A&demo=daily)
+- [切网确认](card.html?prototype=wifi&variant=A&demo=confirm)、[卡热点重试确认](card.html?prototype=wifi&variant=A&demo=retryConfirm)
+- [部分完成后中断](card.html?prototype=wifi&variant=A&demo=interrupted)、[主动停止后的自动恢复](card.html?prototype=wifi&variant=A&demo=stopped)
+- [途中控制断开](card.html?prototype=wifi&variant=A&demo=controlLost)、[加入时控制断开](card.html?prototype=wifi&variant=A&demo=controlLostJoining)
+- [恢复失败](card.html?prototype=wifi&variant=A&demo=restoreFailed)、[手动连接其他网络](card.html?prototype=wifi&variant=A&demo=manualNetwork)
+- [校验失败](card.html?prototype=wifi&variant=A&demo=validationFailed)、[写入失败](card.html?prototype=wifi&variant=A&demo=writeFailed)、[登记待核对](card.html?prototype=wifi&variant=A&demo=registrationPending)
+- [已保存库](card.html?prototype=wifi&variant=A&demo=library)、[热点关闭失败](card.html?prototype=wifi&variant=A&demo=hotspotCloseFailed)
 
-这里的旅程 A/B/C 不是方案 A/B/C；每个插入点都可用所选方案体验。`demo` 仅是白名单静态情境入口，不编码录音内容或操作进度；刷新回该入口的预设。手动切换场景只改内存，重置按钮回正常入口并去掉 demo。未选 winner，不改无 query 原旅程的定案状态。
+## 检查与生产待验证
 
-## 无持久化与显示门禁
+本轮 Node/链接/白空格等静态检查见私有交接。Playwright MCP 打开 file:// 被环境拒绝：需要 approval，但 approval policy 为 never；未打开页面，不换入口绕过。因此本轮实际 Chrome 点击、最小窗口视觉/焦点、存储拦截、file:// 兼容、iframe 与 VoiceOver 均 NOT_RUN，需 Root 按 verification-request 走查。
 
-- `proto.js`、`onboarding.js`、`journey.js` 在 IIFE 最开始，仅当 `prototype=wifi` 时 return，早于旧模拟/主题的所有 storage 访问。其余原字节逻辑保留。
-- 新 JS 在没有该 query 时立即 return；所有新 CSS 都以 `html[data-wifi-prototype]` 为作用域。静态原型使用 query opt-in 作为隐藏等价门禁，不增加生产功能开关服务。
-- 不使用 localStorage / sessionStorage / IndexedDB，不调用 fetch / XHR / WebSocket，不访问真实网络/设备接口。HTTP 模式仅由浏览器加载本地静态文件，不等同设备或互联网调用。
-- 产品框外的“设计状态（模拟）”在每次动作/切换后展示完整相关内存状态，包括控制、正文通道、当前网络/热点/恢复、阶段、选择/完成/未完成、当前条目、明确 fallback 和队列筛选。
-- iframe 或 `embed=1` 隐藏设计状态区和浮动控制，Card 还隐藏产品框外标题/说明，且禁止切换方案；顶层页面可切换。Journey 仍保留旅程内容。没有 iframe 与顶层之间的消息或状态持久化。
-- 已校验入库是本原型的独立完成事实；原网络恢复失败不会删除或改写这些项。所有状态只供设计讨论，不证明生产实现或文件校验真实发生。
-
-## 本轮检查与交接
-
-仅做 Node 语法、Python AST、静态链接、scope/guard 和白空格检查；不写测试、不运行浏览器、服务、App、Swift、包解析、硬件或网络切换。1120×720 / 1020×560 使用既有窗口尺寸，可在框外控件切换；视觉密度及交互实际可用性仍待 Root Chrome 走查。
-
-Root 后续负责启动服务、Chrome 正反路径和无 query 对照，再捕获到 throwaway 分支并在 #8 留指针。遵循 skill 的捕获阶段，但本轮无 Git/GitHub 写授权；不提交、不合 master、不选 winner、不关票。
+生产仍待技术验证：BLE 断开后 Wi-Fi 能否独立继续、热点开启/关闭/不可达的确切证据、Mac 恢复与其他网络/互联网判定、真实校验/磁盘写入/提交未知、批次取消与完整文件保全、系统生命周期和辅助功能。关窗/退出/睡眠/拔卡不在网页中伪造结果；生产需独立设计和验证，刷新仅重置模拟。既有 PR53 长样本/恢复未知边界未因 UI 修订解决。没有真实 Swift/App、设备、凭据、网络设置、上传或库访问。

@@ -17,7 +17,8 @@ def main():
     print('THROWAWAY / simulated / undecided. No real Wi-Fi or Bluetooth operations.', flush=True)
     for variant in ('A', 'B', 'C'):
         print(f'Card {variant}: {origin}/card.html?prototype=wifi&variant={variant}', flush=True)
-    print(f'Journey: {origin}/user-journey.html?prototype=wifi&variant=A', flush=True)
+    print(f'Journey (canonical, full): {origin}/user-journey.html', flush=True)
+    print(f'Journey (A comparison alias): {origin}/user-journey.html?prototype=wifi&variant=A', flush=True)
     print('Normal Card (unchanged): ' + origin + '/card.html', flush=True)
     server.serve_forever()
 

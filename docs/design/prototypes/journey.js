@@ -1,7 +1,17 @@
 // 地图与原型使用同一组场景地址。缩略图取固定状态，不沿用上次的窗口尺寸。
 (() => {
-  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
-  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
+  // Full canonical journey, including Wi-Fi A; query variants only select historical comparison.
+  // No persistence, including embedded historical screens.
+  const params = new URLSearchParams(location.search);
+  const variant = ['A','B','C'].includes(params.get('variant')) ? params.get('variant') : 'A';
+  function sceneURL(page, scene) {
+    const url = new URL(page + '.html', location.href);
+    if (scene?.startsWith('wifi:')) {
+      url.searchParams.set('prototype','wifi'); url.searchParams.set('variant',variant); url.searchParams.set('demo',scene.slice(5));
+    } else if (scene) url.searchParams.set('scene',scene);
+    url.searchParams.set('memory','1');
+    return url.href;
+  }
   const main = document.querySelector('main');
   const nav = document.querySelector('nav');
   const links = [...nav.querySelectorAll('a')];
@@ -25,7 +35,8 @@
   function step([page, scene, title, note], number) {
     const link = document.createElement('a');
     link.className = 'step';
-    link.href = page + '.html' + (scene ? '?scene=' + scene : '');
+    link.href = sceneURL(page, scene);
+    link.target = '_blank'; link.rel = 'noopener';
     link.innerHTML = '<div class="preview"></div><div class="caption"><span>' +
       number + '</span><strong>' + title + '</strong></div><small>' + note + '</small>';
     const frame = document.createElement('iframe');
@@ -50,23 +61,37 @@
     panel.append(flow);
   }
 
-  const first = section('jA','A','首次使用','从空库到第一份转录稿。全程跟随「客户访谈」，校验完成后本机录音从 0 条变为 1 条。');
+  main.insertAdjacentHTML('afterbegin', `<aside class="journey-wifi-note"><b>Wi-Fi 快传 A 为选定设计方向 · Throwaway，非投产验收</b><p>完整保留首次连接、回听、转录、编辑、导出、云端重转与异常路径。当前取回布局：${variant}。<a href="user-journey.html">canonical A</a> · <a href="user-journey.html?prototype=wifi&variant=B">B 历史对比</a> · <a href="user-journey.html?prototype=wifi&variant=C">C 历史对比</a></p></aside>`);
+  const first = section('jA','A','首次使用','从蓝牙发现/认证到 Wi-Fi 取回、校验入库，再回到回听与转录主线。各页均为独立合成示例，不是实际传输。');
   lane(first, '连接录音卡','先关闭「得到」App，等录音卡白灯闪烁。',[
     ['empty','','打开空库','点击「连接录音卡」'],
     ['card','scan','扫描附近设备','查看扫描结果'],
     ['card','found','选择自己的录音卡','核对设备名并连接'],
     ['card','key','验证密钥','填入示例密钥并验证'],
-    ['card','list','查看卡上清单','选择「客户访谈」下载']
+    ['card','wifi:normal','查看卡上清单','A：默认选未入库项，确认条数与合成总大小']
   ]);
-  lane(first, '取回录音，开始阅读','默认手动转录。若已勾选下载后自动转录，校验通过后直接进入本机转录。',[
-    ['card','download','下载到本机','查看已传大小和剩余时间'],
-    ['card','verify','检查完整性','校验通过才会进入录音库'],
-    ['detail','ready','先听或转录','录音已可播放，选择本机转录'],
-    ['detail','transcribing','本机转录','录音留在这台 Mac 上'],
-    ['detail','read','阅读与回听','点时间戳，定位到对应段落']
+  lane(first, 'Wi-Fi 快传 · 每批确认切网','蓝牙仍负责发现、认证、热点开关；文件走 Wi-Fi。拒绝不改变首次网络，备用需明确确认。',[
+    ['card','wifi:confirm','确认本批切网','当前网络 → 卡热点；通话、远程连接、云同步可能中断'],
+    ['card','wifi:transferring','取回本批录音','本批锁定，可停止并恢复网络；已入库项保留'],
+    ['card','wifi:verifying','接收完成，仍需校验','不是入库成功，可中止且保留接收件待核对']
   ],5);
+  lane(first, '提交后自动恢复网络','只有校验与库提交成功才计入库；批次结束/停止后自动尝试网络恢复，结果不保证。',[
+    ['card','wifi:writing','写入与登记','本机失败不归咎 Wi-Fi；结果未知先核对'],
+    ['card','wifi:restoring','自动尝试恢复','Mac 恢复和卡热点关闭分别确认；离开热点不等于能上网'],
+    ['card','wifi:library','查看已保存录音','真实可点击的内存库与回任务入口，切视图不取消任务']
+  ],8);
+  lane(first, '回听、转录与阅读','以下沿用既有独立演示。默认手动转录；自动转录和云端上传须独立设置/同意，网络任务等待互联网确认。',[
+    ['detail','ready','先听或转录','录音已可播放，选择本机转录'],
+    ['detail','transcribing','本机转录','独立转录设置；不是 Wi-Fi 传输授权的一部分'],
+    ['detail','read','阅读与回听','点时间戳，定位到对应段落']
+  ],11);
 
   const daily = section('jB','B','日常浏览与导出','在已有录音的 Mac 上，找到一条访谈，核对原声并带走整理后的文字。');
+  lane(daily,'日常新增录音','原库与本批计数分开；刷新合成清单，完成本批后再选，不在传输中追加。',[
+    ['card','wifi:daily','刷新与选择新录音','全选未入库或清空；已完成历史不重传'],
+    ['card','wifi:interrupted','部分完成后处理剩余','停止恢复网络，或明确确认蓝牙备用；中断项从零'],
+    ['card','wifi:library','边传输边查看已保存','全局任务条保留状态，可回到当前任务']
+  ]);
   lane(daily,'查找与编辑','在正文中选一段修改，保留原文。',[
     ['library','library','浏览录音库','按日期或转录状态查找'],
     ['library','search','搜索客户访谈','⌘F 查标题和当前稿正文'],
@@ -87,8 +112,18 @@
     ['没找到录音卡','关闭占用连接的 App → 重新扫描','重新选择自己的设备','card','missing'],
     ['固件尚未验证','了解风险 → 仍然尝试','继续验证录音卡，或取消连接','card','firmware'],
     ['密钥不匹配','修改密钥 → 验证并重连','回到这张卡的录音清单','card','rejected'],
-    ['下载中断','重新下载 → 校验完整性','同一条录音只入库一次','card','interrupted'],
-    ['本机空间不足','管理录音 → 腾出空间后重试','继续下载原来的录音','card','space'],
+    ['Wi-Fi 中断 / 部分完成','重试 Wi-Fi、明确蓝牙备用或停止恢复','已入库项保留；未完成项从零','card','wifi:interrupted'],
+    ['本机写入失败','保留完整文件，修复本机条件后补登记','不反复重连 Wi-Fi，不假报入库','card','wifi:writeFailed'],
+    ['主动停止 / 中止校验','停止后自动进入恢复阶段','本条不计入库；已入库项保留','card','wifi:stopped'],
+    ['途中蓝牙断开','保守暂停；不等蓝牙先恢复 Mac 网络','热点未确认关闭不称已关闭','card','wifi:controlLost'],
+    ['加入时控制断开','尚未开始接收，重新核对加入结果','不是首次未连接或已传输中断','card','wifi:controlLostJoining'],
+    ['加入卡热点失败','Wi-Fi 重试、确认备用或停止恢复','不自动转蓝牙','card','wifi:joinFailedAway'],
+    ['卡热点上取消重试','取消后进入 Mac 恢复，而非谎称已在原网络','当前网络与动作一致','card','wifi:retryConfirm'],
+    ['原网络恢复失败','手动设置指引、重新检查、先查看录音','已入库结果不回退','card','wifi:restoreFailed'],
+    ['手动连接另一网络','接受另一可用网络；单独核对互联网','离开卡热点不等于互联网可达','card','wifi:manualNetwork'],
+    ['Mac 已恢复但卡热点关不掉','重连蓝牙再关热点；保留独立提醒','不能假称热点已关闭','card','wifi:hotspotCloseFailed'],
+    ['完整性校验失败','保留接收件并重新核验，或停止恢复','未通过校验不入库','card','wifi:validationFailed'],
+    ['库登记待核对','完整文件保留；核对已提交或补登记','未知结果不当成功也不重传','card','wifi:registrationPending'],
     ['尚未配置转录','设置转录 → 选择可用方式','回到当前录音开始转录','settings','transcription'],
     ['缺少中文模型','下载模型 → 本机转录','无需改为云端服务','library','model'],
     ['整条转录失败','查看原因 → 重新转录','保留录音，可先回听','library','failed'],
@@ -98,7 +133,7 @@
   for (const [name,action,result,page,scene] of branches) {
     const a = document.createElement('a');
     a.className = 'jm-panel branch';
-    a.href = page + '.html?scene=' + scene;
+    a.href = sceneURL(page, scene); a.target = '_blank'; a.rel = 'noopener';
     a.innerHTML = '<b>' + name + '</b><span>' + action + '</span><small>' + result + '</small>';
     recovery.append(a);
   }
@@ -115,7 +150,7 @@
   const screens = section('screens','↗','界面索引','直接打开一个独立的原型页面。设置窗口和多任务示例也可以从这里查看。');
   lane(screens,'','',[
     ['empty','','空库','首次打开'],
-    ['card','','录音卡','查看设备状态和待下载项'],
+    ['card','wifi:normal','录音卡 · Wi-Fi 快传 A','选定方向，非投产验收'],
     ['library','','录音库','筛选、搜索、播放'],
     ['detail','','录音详情','阅读、编辑和导出'],
     ['settings','','设置','通用、转录、录音卡、关于'],
@@ -129,6 +164,7 @@
     buttons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
     document.querySelectorAll('main a, .start').forEach(link => {
       const url = new URL(link.href);
+      url.searchParams.set('memory','1');
       url.searchParams.set('mode', mode);
       link.href = url.href;
       link.target = '_blank';
@@ -139,15 +175,15 @@
         frame.src = url.href;
       }
     });
-    try { localStorage.setItem('koe-jm-mode',mode); } catch {}
+    // Theme is deliberately memory-only.
   }
   buttons.forEach(b => b.onclick = () => setMode(b.dataset.mode));
   document.addEventListener('keydown', e => {
+    if (e.target.matches('input, textarea, select') || e.target.isContentEditable) return;
     if (e.key.toLowerCase() === 'd' && !(e.metaKey || e.ctrlKey || e.altKey))
       setMode(document.documentElement.dataset.mode === 'light' ? 'dark' : 'light');
   });
   let mode = new URLSearchParams(location.search).get('mode');
-  try { mode ||= localStorage.getItem('koe-jm-mode'); } catch {}
   setMode(mode === 'dark' || (!mode && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light');
 
   function activate() {
