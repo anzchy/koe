@@ -1,0 +1,56 @@
+name: C1 dependency probe
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tools/c1-dependency-probe/**'
+      - '.github/workflows/c1-dependency-probe.yml'
+  push:
+    paths:
+      - 'tools/c1-dependency-probe/**'
+      - '.github/workflows/c1-dependency-probe.yml'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [host, ios]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bootstrap missing lock or verify existing candidate
+        id: bootstrap
+        env:
+          REQUIRE_26: '1'
+        run: |
+          set -euo pipefail
+          lock=tools/c1-dependency-probe/Package.resolved
+          generated=false
+          if [[ ! -e "$lock" && ! -L "$lock" ]]; then
+            bash tools/c1-dependency-probe/scripts/run.sh prepare
+            generated=true
+          fi
+          python3 -B tools/c1-dependency-probe/scripts/verify_pin.py "$lock"
+          echo "generated=$generated" >> "$GITHUB_OUTPUT"
+      - name: Synthetic metadata controls
+        run: python3 -B tools/c1-dependency-probe/scripts/test_verify_pin.py
+      - name: Cold explicit resolution and locked target verification
+        env:
+          REQUIRE_26: '1'
+        run: bash tools/c1-dependency-probe/scripts/run.sh '${{ matrix.mode }}'
+      - name: Revalidate runner-generated lock for artifact
+        id: artifact-pin
+        if: ${{ always() && steps.bootstrap.outputs.generated == 'true' }}
+        run: python3 -B tools/c1-dependency-probe/scripts/verify_pin.py tools/c1-dependency-probe/Package.resolved
+      - name: Upload only validated runner-generated dependency lock
+        if: ${{ always() && steps.bootstrap.outputs.generated == 'true' && steps.artifact-pin.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: c1-grdb-lock-${{ matrix.mode }}-${{ github.sha }}
+          path: tools/c1-dependency-probe/Package.resolved
+          if-no-files-found: error
+          retention-days: 3
