@@ -1,4 +1,4 @@
-/* THROWAWAY R2: A is the chosen design direction, not a shipped implementation.
+/* THROWAWAY: the selected Wi-Fi fast-transfer UI, not a shipped implementation.
    All records, connection/results and transcription scheduling are synthetic.
    Memory only. Canonical full journey is owned by journey.js, never replaced here. */
 (() => {
@@ -6,9 +6,7 @@
   if (query.get('prototype') !== 'wifi' || location.pathname.endsWith('user-journey.html')) return;
   const root = document.documentElement;
   const embedded = window.top !== window || ['1','true'].includes(query.get('embed'));
-  const variants = ['A','B','C'];
-  const names = { A:'Wi-Fi 快传 · 选定方向', B:'连接向导 · 历史对比', C:'队列中心 · 历史对比' };
-  let variant = variants.includes(query.get('variant')) ? query.get('variant') : 'A';
+  const variant = 'A'; // Normalize legacy variant URLs; no alternate layouts remain.
   const recordings = [
     { id:'leaf', title:'林间随记（示例）', date:'2032-04-12 09:20', duration:'12:40', mb:5.4 },
     { id:'idea', title:'灵感片段（示例）', date:'2032-04-12 10:35', duration:'08:15', mb:3.2 },
@@ -40,7 +38,6 @@
   const canSelect = () => !state.locked;
   const activePhases = ['joining','transferring','verifying','writing','interrupted','controlLost','joinFailed','validationFailed','writeFailed','registrationPending'];
   const button = (action,text,primary=false,disabled=false) => `<button id="wifi-action-${action}" type="button" class="btn${primary?' pri':''}" data-wifi-action="${action}"${disabled?' disabled':''}>${text}</button>`;
-  const link = (demo='normal') => `card.html?prototype=wifi&variant=${variant}&demo=${demo}`;
   function freezeBatch() {
     if (state.locked) return;
     state.batch = [...state.selected].filter(id => !state.completed.has(id) && !state.pendingReview.has(id));
@@ -51,7 +48,7 @@
       channel:'none', network:'original', internet:'unknown', hotspot:'closed', restore:'notNeeded', selected:new Set(['leaf','idea','draft']),
       completed:new Set(), completedVia:{}, batch:[], batchSaved:new Set(), locked:false, current:null, attempted:new Set(),
       received:new Set(), receivedVia:{}, validated:new Set(), pendingReview:new Set(), itemResults:{}, fallbackConfirmed:false, fallbackFrom:null, fallbackContext:null,
-      nextTransport:null, queueFilter:'all', outcome:null, pauseFrom:null, manualGuide:false, playing:false,
+      nextTransport:null, outcome:null, pauseFrom:null, manualGuide:false, playing:false,
       autoTranscription:'manual', networkConsent:false, refreshNote:'清单为合成示例', lastNetworkCheck:'未检查互联网' };
     if (state.daily) { state.completed.add('archive'); state.completedVia.archive='wifi'; }
     if (scene==='controlWait') { state.control=false; state.phase='controlWait'; return; }
@@ -135,7 +132,6 @@
     }
   }
   function recoveryNote() { return state.restore==='failed'?'<p class="wifi-warning">原网络尚未恢复；已入库录音仍可查看。</p>':''; }
-  function connectionStrip() { return `<div class="wifi-connection"><span>蓝牙连接：${state.control?'已连接':'未就绪'}</span><span>${channelLabel()}</span></div>`; }
   function progressMarkup() {
     if (state.phase==='transferring') return '<div class="wifi-progress"><label for="wifi-progress">本条接收进度（模拟）</label><progress id="wifi-progress" value="46" max="100">46%</progress></div>';
     if (['verifying','writing','registrationPending'].includes(state.phase)) return `<p class="wifi-checking">接收完成 ✓ → ${state.validated.has(state.current)?'校验通过 ✓ → 库登记尚未确认':'完整性校验中…尚未入库'}</p>`;
@@ -166,20 +162,6 @@
     const [heading,note]=statusMessage();
     return `<div class="wifi-layout-a"><section class="wifi-a-list"><div class="wifi-list-head"><b>卡上共 ${inventory().length} 条 · 待取回 ${inventory().filter(r=>!state.completed.has(r.id)&&!state.pendingReview.has(r.id)).length} 条</b><div>${button('selectAll','全选未入库',false,state.locked)}${button('clear','清空选择',false,state.locked)}</div><small>${state.locked?'本批已锁定，结束后再选':'开始前可调整本批范围'} · ${state.refreshNote}</small></div>${selectionList('a')}</section><section class="wifi-a-detail"><div class="wifi-phase-content"><div class="wifi-eyebrow">Wi-Fi 文件主传输 · 蓝牙发现/认证/热点控制</div><h2 id="wifi-phase-title" tabindex="-1">${heading}</h2>${summaryMarkup()}<p class="wifi-phase-copy">${note}</p>${progressMarkup()}${phaseExtras()}${recoveryNote()}${state.current?`<p class="wifi-muted">当前：${titleFor(state.current)} · 卡上原件不删、不上传。</p>`:''}</div><div class="wifi-action-shelf">${networkStrip()}<p class="wifi-muted">${state.lastNetworkCheck}</p><div class="wifi-actions ${state.phase==='select'?'wifi-initial-actions':''}">${actionMarkup()}</div><p class="wifi-muted">${state.locked?'已入库项保留；未完成项下次从零。':'快传需每批确认临时切网。'}</p></div></section></div>`;
   }
-  // R2 keeps the historical B/C body hierarchy; only shared semantics are repaired.
-  function renderVariantB() {
-    const [heading, note] = statusMessage();
-    const phaseIndex = { select:0, controlWait:0, confirm:1, refused:1, joining:2, joinFailed:2, transferring:3, interrupted:3, fallbackConfirm:3, verifying:4, saved:5, restoring:5, restoreFailed:5, done:5, controlLost:3, writing:4, validationFailed:4, writeFailed:4, registrationPending:4 }[state.phase];
-    const steps = ['选择', '切网确认', '加入卡热点', '传输', '校验入库', '恢复网络'];
-    return `<div class="wifi-layout-b"><ol class="wifi-stepper" aria-label="快传连接向导">${steps.map((text, i) => `<li ${i === phaseIndex ? 'aria-current="step"' : ''} class="${i < phaseIndex ? 'past' : ''}"><span>${i+1}</span>${text}</li>`).join('')}</ol><section class="wifi-guide-sheet"><div class="wifi-guide-title"><span class="wifi-eyebrow">连接向导 · ${phaseIndex+1} / 6</span><span class="wifi-muted">Wi-Fi 优先</span></div><h2 id="wifi-phase-title" tabindex="-1">${heading}</h2><p class="wifi-guide-copy">${note}</p>${state.phase === 'select' || state.phase === 'controlWait' ? selectionList('b') : `<div class="wifi-guide-selection"><strong>本批次录音</strong>${inventory().filter(r => state.selected.has(r.id)).map(r => `<p>${r.title}<span class="${state.completed.has(r.id) ? 'wifi-ok' : 'wifi-muted'}">${itemStatus(r)}</span></p>`).join('')}</div>`}${progressMarkup()}${recoveryNote()}${state.phase === 'confirm' ? `<div class="wifi-network-change"><span>${networkNames[state.network]}</span><b aria-hidden="true">→</b><span>录音卡网络（示例）</span></div><p class="wifi-warning">切网期间可能暂时无法上网。不同意可以取消，不会自动转用蓝牙。</p>` : ''}<footer class="wifi-guide-footer"><div class="wifi-actions">${actionMarkup()}</div><small>蓝牙控制：${state.control ? '已连接' : '未就绪'} · ${channelLabel()}</small></footer></section><div class="wifi-guide-context">${summaryMarkup()}<p>当前网络：${networkNames[state.network]} · 恢复：${restoreNames[state.restore]}</p></div></div>`;
-  }
-  // Variant C: queue/table first, with a docked task-level connection control.
-  function renderVariantC() {
-    const [heading, note] = statusMessage();
-    const visible = inventory().filter(r => state.queueFilter === 'all' || (state.queueFilter === 'completed' ? state.completed.has(r.id) : !state.completed.has(r.id)));
-    return `<div class="wifi-layout-c"><section class="wifi-queue"><header class="wifi-queue-head"><div><h2>录音取回队列</h2><p class="wifi-muted">完成项留在队列，只重试未完成项。</p></div><div class="wifi-tabs" role="group" aria-label="查看队列">${[['all','全部'],['waiting','未完成'],['completed','已完成']].map(([id,text]) => `<button id="wifi-filter-${id}" type="button" data-queue-filter="${id}" aria-pressed="${state.queueFilter === id}">${text}</button>`).join('')}</div></header><table class="wifi-queue-table"><caption class="wifi-muted">选择录音加入当前 Wi-Fi 批次；蓝牙只作确认后的备用。</caption><thead><tr><th scope="col">选择</th><th scope="col">录音</th><th scope="col">任务状态</th><th scope="col">本次通道</th></tr></thead><tbody>${visible.length ? visible.map(r => `<tr class="${r.id === state.current ? 'current' : ''}"><td><input id="c-${r.id}" aria-label="选择${r.title}" type="checkbox" data-record="${r.id}" ${state.selected.has(r.id) ? 'checked' : ''} ${!canSelect() || state.completed.has(r.id) ? 'disabled' : ''}></td><th scope="row"><label for="c-${r.id}">${r.title}</label></th><td class="${state.completed.has(r.id) ? 'wifi-ok' : ''}">${itemStatus(r)}</td><td>${state.completed.has(r.id) ? (state.completedVia[r.id] === 'wifi' ? 'Wi-Fi' : '蓝牙备用') : state.selected.has(r.id) && state.channel !== 'none' ? (state.channel === 'wifi' ? 'Wi-Fi' : '蓝牙备用') : '—'}</td></tr>`).join('') : '<tr><td colspan="4" class="wifi-empty">这里还没有记录，切换「全部」查看待取回项。</td></tr>'}</tbody></table>${summaryMarkup()}<p class="wifi-muted">录音完成状态与网络恢复分别记录；恢复网络失败不会将完成项移回失败队列。</p></section><aside class="wifi-task-dock" aria-label="本批次的连接与传输"><div><span class="wifi-eyebrow">本批次连接</span><h3 id="wifi-phase-title" tabindex="-1">${heading}</h3><p>${note}</p>${progressMarkup()}${recoveryNote()}</div><div class="wifi-dock-controls">${connectionStrip()}<p class="wifi-muted">${networkNames[state.network]} · 热点${hotspotNames[state.hotspot]}</p><div class="wifi-actions">${actionMarkup()}</div></div></aside></div>`;
-  }
-
   function renderLibrary() {
     const ids=[...state.completed];
     return `<section class="wifi-library"><h2 id="wifi-phase-title" tabindex="-1">已保存录音 · ${ids.length} 条</h2><p>这是当前内存库，切换视图不取消传输/恢复。只有校验且模拟提交成功的项出现在这里。</p><div class="wifi-library-list">${ids.length?ids.map(id=>`<article><div><strong>${titleFor(id)}</strong><p class="wifi-ok">已校验入库 · ${state.completedVia[id]==='bluetooth'?'蓝牙备用':'Wi-Fi'}</p><small>${recordings.find(r=>r.id===id).date}（合成）</small></div><button id="wifi-open-${id}" type="button" class="btn" data-open-record="${id}">查看 / 模拟回听</button></article>`).join(''):'<p>还没有已入库录音。可回任务继续，未校验或待登记项不冒充成功。</p>'}</div>${state.pendingReview.size?`<aside><b>完整文件待核对 · ${state.pendingReview.size} 条，不计入库</b>${[...state.pendingReview].map(id=>`<p>${titleFor(id)} <button class="btn" type="button" data-review-record="${id}" ${state.locked&&!['done','restoreFailed'].includes(state.phase)?'disabled':''}>核对登记（模拟）</button></p>`).join('')}</aside>`:''}${button('task','回到当前任务',true)}${button('settings','查看独立转录设置')}</section>`;
@@ -301,7 +283,8 @@
   if (query.get('size')==='min') root.dataset.win='min';
   if (embedded) document.body.classList.add('embed');
   applyScenario(Object.hasOwn(scenarioNames,query.get('demo'))?query.get('demo'):'normal');
-  document.querySelector('.proto-head h1').textContent='koe · Wi-Fi 快传 A 修订 · Throwaway';
+  document.title='koe · Wi-Fi 快传（合成原型）';
+  document.querySelector('.proto-head h1').textContent='koe · Wi-Fi 快传 · 合成原型';
   document.querySelector('.proto-head .meta').textContent='选定设计方向，不是投产验收。所有资料与动作均为模拟；无设备、网络请求或持久化。';
   document.querySelector('.proto-head .back-link').textContent='返回完整旅程'; document.querySelector('.proto-head .back-link').href='user-journey.html';
   document.querySelector('.side-item.on > span:nth-child(2)').textContent='示例录音卡';
@@ -314,12 +297,10 @@
   workspace.innerHTML='<div class="col-bar"><span class="tb-title">示例录音卡</span><span class="tb-sp"></span><button id="wifi-refresh" class="btn btn-sm" type="button" data-wifi-action="refresh">刷新清单</button><a class="btn btn-sm" href="user-journey.html" target="_blank" rel="noopener">完整旅程 ↗</a></div><div class="wifi-global-task"><span id="wifi-global-message"></span><button id="wifi-global-return" class="btn btn-sm" type="button" data-wifi-action="task">回到任务</button><button id="wifi-global-library" class="btn btn-sm" type="button" data-wifi-action="library">查看录音</button><button id="wifi-global-stop" class="btn btn-sm" type="button" data-wifi-action="stop">停止并恢复网络</button></div><div id="wifi-view" class="wifi-view"></div><div id="wifi-live" class="wifi-live" role="status" aria-live="polite" aria-atomic="true"></div>';
   document.querySelector('.split').append(workspace);
   const live=document.querySelector('#wifi-live'); const view=document.querySelector('#wifi-view');
-  document.querySelector('.cap').innerHTML='<a href="user-journey.html" class="back-link" target="_blank" rel="noopener">完整用户旅程 ↗</a> · A 为选定方向，B/C 留作历史对比；刷新重置。';
+  document.querySelector('.cap').innerHTML='<a href="user-journey.html" class="back-link" target="_blank" rel="noopener">完整用户旅程 ↗</a> · 已选定的 Wi-Fi 快传界面；刷新重置模拟状态。';
   const design=document.createElement('section'); design.className='wifi-design'; design.hidden=embedded;
   design.innerHTML=`<h2>设计状态（模拟）</h2><div class="wifi-design-controls"><label for="wifi-scenario">场景 <select id="wifi-scenario">${Object.entries(scenarioNames).map(([id,text])=>`<option value="${id}">${text}</option>`).join('')}</select></label><label for="wifi-size">窗口 <select id="wifi-size"><option value="default">1120 × 720</option><option value="min">1020 × 560</option></select></label>${button('theme','切换深浅色')}${button('reset','重置模拟')}</div><div class="wifi-design-controls" id="wifi-fault-tools"></div><p>框外模拟结果按钮不属于产品；不使用真实网络或计时。后台变化不主动移动产品焦点。</p><details><summary>完整相关状态</summary><pre id="wifi-state-json"></pre></details>`;
   document.body.append(design);
-  const switcher=document.createElement('div'); switcher.className='wifi-switcher'; switcher.hidden=embedded; switcher.setAttribute('role','group'); switcher.setAttribute('aria-label','A 选定方向及 B/C 历史对比');
-  switcher.innerHTML='<button type="button" data-variant-direction="-1" aria-label="上一个方案">←</button><strong id="wifi-variant-label"></strong><button type="button" data-variant-direction="1" aria-label="下一个方案">→</button>'; document.body.append(switcher);
   function faultTools() {
     let actions=button(state.control?'controlOff':'controlOn',state.control?'模拟蓝牙断开（后台事件）':'模拟蓝牙重连（后台事件）');
     if (state.phase==='joining') actions+=button('joinFailed','模拟加入失败');
@@ -332,7 +313,7 @@
   function render({user=false,phaseChanged=false,viewChanged=false}={}) {
     const focused=document.activeElement; const focusId=focused?.id;
     view.dataset.variant=variant;
-    view.innerHTML=state.view==='library'?renderLibrary():state.view==='record'?renderRecord():state.view==='settings'?renderSettings():({A:renderVariantA,B:renderVariantB,C:renderVariantC})[variant]();
+    view.innerHTML=state.view==='library'?renderLibrary():state.view==='record'?renderRecord():state.view==='settings'?renderSettings():renderVariantA();
     const [heading,note]=statusMessage();
     const message=`${heading} · 本批入库 ${batchSaved().length}/${batchIds().length} · Mac：${networkNames[state.network]} · 卡热点：${hotspotNames[state.hotspot]} · 互联网：${state.internet==='available'?'可达（模拟）':'未确认可达'}`;
     document.querySelector('#wifi-global-message').textContent=message;
@@ -350,7 +331,6 @@
     document.querySelectorAll('.col-side a.side-item .n').forEach((el,i)=>{el.textContent=i<2?state.completed.size:0;});
     cardSide.querySelector('.n').textContent=inventory().filter(r=>!state.completed.has(r.id)&&!state.pendingReview.has(r.id)).length;
     cardSide.querySelector('.n').title='卡上尚未取回数（不含待核对文件）';
-    document.querySelector('#wifi-variant-label').textContent=`${variant} · ${names[variant]}`;
     document.querySelector('#wifi-scenario').value=state.scenario;
     document.querySelector('#wifi-size').value=root.dataset.win==='min'?'min':'default';
     document.querySelector('#wifi-fault-tools').innerHTML=faultTools();
@@ -364,17 +344,12 @@
   function dispatchAction(action,user=true) {
     const before=state.phase, oldView=state.view; act(action); render({user,phaseChanged:before!==state.phase,viewChanged:oldView!==state.view});
   }
-  function switchVariant(direction) {
-    if(embedded)return; variant=variants[(variants.indexOf(variant)+direction+3)%3]; const url=new URL(location.href); url.searchParams.set('variant',variant); history.replaceState(null,'',url); lastAction='切换历史对比，不改变任务'; render();
-  }
   document.addEventListener('click',e=>{
     const record=e.target.closest('[data-open-record],[data-review-record]');
     if(record) { if(record.disabled)return; const before=state.view; if(record.dataset.openRecord){state.recordId=record.dataset.openRecord;state.view='record';} else {state.current=record.dataset.reviewRecord;state.batch=[state.current];state.batchSaved=new Set();state.locked=true;state.phase='registrationPending';state.view='card';} render({user:true,viewChanged:before!==state.view}); return; }
-    const target=e.target.closest('[data-wifi-action],[data-variant-direction],[data-queue-filter]'); if(!target||target.disabled)return;
+    const target=e.target.closest('[data-wifi-action]'); if(!target||target.disabled)return;
     e.preventDefault();
-    if(target.dataset.variantDirection) switchVariant(Number(target.dataset.variantDirection));
-    else if(target.dataset.queueFilter){state.queueFilter=target.dataset.queueFilter;render();}
-    else dispatchAction(target.dataset.wifiAction,!target.closest('.wifi-design'));
+    dispatchAction(target.dataset.wifiAction,!target.closest('.wifi-design'));
   });
   document.addEventListener('change',e=>{
     if(e.target.dataset.record&&!state.locked){ const id=e.target.dataset.record; if(e.target.checked)state.selected.add(id);else state.selected.delete(id);render(); }
@@ -388,9 +363,6 @@
     if(e.key==='Escape'&&['confirm','fallbackConfirm'].includes(state.phase)&&state.view==='card'&&!e.target.closest('.wifi-design')){e.preventDefault();dispatchAction(state.phase==='confirm'?'refuse':'cancelFallback');return;}
     if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='r'){e.preventDefault();if(!state.locked)dispatchAction('refresh');else {lastAction='本批锁定，结束后才能刷新清单';render();}return;}
     if(e.target===cardSide&&['Enter',' '].includes(e.key)){e.preventDefault();dispatchAction('task');return;}
-    const focused=document.activeElement;
-    if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey||focused?.matches('input,textarea,select')||focused?.isContentEditable)return;
-    if(['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();switchVariant(e.key==='ArrowLeft'?-1:1);}
   });
   const url=new URL(location.href);url.searchParams.set('variant',variant);history.replaceState(null,'',url);render();
 })();

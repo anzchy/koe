@@ -1,13 +1,16 @@
 // 地图与原型使用同一组场景地址。缩略图取固定状态，不沿用上次的窗口尺寸。
 (() => {
-  // Full canonical journey, including Wi-Fi A; query variants only select historical comparison.
+  // Full canonical journey with the selected Wi-Fi UI; journey B/C/D are chapters, not variants.
   // No persistence, including embedded historical screens.
   const params = new URLSearchParams(location.search);
-  const variant = ['A','B','C'].includes(params.get('variant')) ? params.get('variant') : 'A';
+  if (params.has('variant') || params.get('prototype') === 'wifi') {
+    const url = new URL(location.href); url.searchParams.set('variant','A');
+    history.replaceState(null,'',url);
+  }
   function sceneURL(page, scene) {
     const url = new URL(page + '.html', location.href);
     if (scene?.startsWith('wifi:')) {
-      url.searchParams.set('prototype','wifi'); url.searchParams.set('variant',variant); url.searchParams.set('demo',scene.slice(5));
+      url.searchParams.set('prototype','wifi'); url.searchParams.set('variant','A'); url.searchParams.set('demo',scene.slice(5));
     } else if (scene) url.searchParams.set('scene',scene);
     url.searchParams.set('memory','1');
     return url.href;
@@ -61,14 +64,14 @@
     panel.append(flow);
   }
 
-  main.insertAdjacentHTML('afterbegin', `<aside class="journey-wifi-note"><b>Wi-Fi 快传 A 为选定设计方向 · Throwaway，非投产验收</b><p>完整保留首次连接、回听、转录、编辑、导出、云端重转与异常路径。当前取回布局：${variant}。<a href="user-journey.html">canonical A</a> · <a href="user-journey.html?prototype=wifi&variant=B">B 历史对比</a> · <a href="user-journey.html?prototype=wifi&variant=C">C 历史对比</a></p></aside>`);
+  main.insertAdjacentHTML('afterbegin', '<aside class="journey-wifi-note"><b>Wi-Fi 快传 · 合成原型，非投产验收</b><p>保留首次连接、回听、转录、编辑、导出、云端重转与异常恢复完整路径。录音文件优先通过 Wi-Fi 取回，蓝牙传输仅在明确确认后备用。</p></aside>');
   const first = section('jA','A','首次使用','从蓝牙发现/认证到 Wi-Fi 取回、校验入库，再回到回听与转录主线。各页均为独立合成示例，不是实际传输。');
   lane(first, '连接录音卡','先关闭「得到」App，等录音卡白灯闪烁。',[
     ['empty','','打开空库','点击「连接录音卡」'],
     ['card','scan','扫描附近设备','查看扫描结果'],
     ['card','found','选择自己的录音卡','核对设备名并连接'],
     ['card','key','验证密钥','填入示例密钥并验证'],
-    ['card','wifi:normal','查看卡上清单','A：默认选未入库项，确认条数与合成总大小']
+    ['card','wifi:normal','查看卡上清单','默认选未入库项，确认条数与合成总大小']
   ]);
   lane(first, 'Wi-Fi 快传 · 每批确认切网','蓝牙仍负责发现、认证、热点开关；文件走 Wi-Fi。拒绝不改变首次网络，备用需明确确认。',[
     ['card','wifi:confirm','确认本批切网','当前网络 → 卡热点；通话、远程连接、云同步可能中断'],
@@ -150,7 +153,7 @@
   const screens = section('screens','↗','界面索引','直接打开一个独立的原型页面。设置窗口和多任务示例也可以从这里查看。');
   lane(screens,'','',[
     ['empty','','空库','首次打开'],
-    ['card','wifi:normal','录音卡 · Wi-Fi 快传 A','选定方向，非投产验收'],
+    ['card','wifi:normal','录音卡 · Wi-Fi 快传','选定方向，非投产验收'],
     ['library','','录音库','筛选、搜索、播放'],
     ['detail','','录音详情','阅读、编辑和导出'],
     ['settings','','设置','通用、转录、录音卡、关于'],

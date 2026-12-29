@@ -14,12 +14,10 @@ def main():
     server = ThreadingHTTPServer(('127.0.0.1', args.port),
                                  partial(SimpleHTTPRequestHandler, directory=str(directory)))
     origin = f'http://127.0.0.1:{server.server_port}'
-    print('THROWAWAY / simulated / undecided. No real Wi-Fi or Bluetooth operations.', flush=True)
-    for variant in ('A', 'B', 'C'):
-        print(f'Card {variant}: {origin}/card.html?prototype=wifi&variant={variant}', flush=True)
+    print('THROWAWAY / simulated / selected Wi-Fi fast-transfer UI; not production. No real Wi-Fi or Bluetooth operations.', flush=True)
+    print(f'Wi-Fi fast transfer: {origin}/card.html?prototype=wifi&variant=A', flush=True)
     print(f'Journey (canonical, full): {origin}/user-journey.html', flush=True)
-    print(f'Journey (A comparison alias): {origin}/user-journey.html?prototype=wifi&variant=A', flush=True)
-    print('Normal Card (unchanged): ' + origin + '/card.html', flush=True)
+    print(f'Journey (Wi-Fi alias): {origin}/user-journey.html?prototype=wifi&variant=A', flush=True)
     server.serve_forever()
 
 
