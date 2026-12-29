@@ -95,7 +95,7 @@ class CommandPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_sender_mutation_causes_ci_failure_not_text_match(self):
         with tempfile.TemporaryDirectory(prefix='koe-ci-mutant-') as temp:
             root=Path(temp);folder=root/'getseed-cli';folder.mkdir()
-            names=('getseed.py','validation.py','credentials.py','result_history.py','p0_readonly.py','p0_single_download.py','p0_batch_download.py','p0_pages.py')
+            names=('getseed.py','validation.py','credentials.py','result_history.py','p0_readonly.py','p0_single_download.py','p0_batch_download.py','p0_pages.py','wifi_hotspot_probe.py')
             for name in names:shutil.copyfile(ROOT/'getseed-cli'/name,folder/name)
             path=folder/'getseed.py';tree=ast.parse(path.read_text())
             marker='synthetic-private-runtime-marker'

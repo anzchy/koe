@@ -40,9 +40,10 @@ async def probe_repository(root):
     from p0_readonly import ReadOnlyCard,ProbeStop
     from p0_single_download import SingleTargetCard,Journal
     from p0_batch_download import BatchTargetCard,BatchReadOnlyCard
+    from wifi_hotspot_probe import HotspotCard
     with tempfile.TemporaryDirectory(prefix='koe-ci-command-') as temp:
         path=Path(temp)
-        senders=[getseed.Card(verbose=False),ReadOnlyCard(),BatchReadOnlyCard(),
+        senders=[getseed.Card(verbose=False),ReadOnlyCard(),BatchReadOnlyCard(),HotspotCard(verbose=False),
             SingleTargetCard(claim_path=path/'single.claim',journal=Journal(path/'single.json')),
             BatchTargetCard(allowed_row=dict(name='synthetic',time='20260101000000',size=1),
                             claim_path=path/'batch.claim',journal=Journal(path/'batch.json'))]
