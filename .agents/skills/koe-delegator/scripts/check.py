@@ -3,6 +3,11 @@
 import argparse,json,os,re,shutil,subprocess,sys,tempfile,time,plistlib,hashlib,uuid,stat
 from pathlib import Path
 from preflight import package_requirements
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/"tools/ci"))
+from prepare_pr46_host import build_host as build_pr46_host, applicable as pr46_applicable, HostPreparationFailure
+from verify_swift_execution import verify_execution
+from native_package_graph import native_requires_grdb,verify_native_lock
+from verify_package_locks import verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
 
 def command(name,argv,count=None):return dict(name=name,argv=argv,count=count)
 
@@ -25,9 +30,10 @@ def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
             if item.get("missing"):out["issues"].append("missing_package_dependency:"+item["path"])
             if item.get("error"):out["issues"].append("unsafe_package_source:"+item["path"])
         out["checks"].extend([
-            command("koekit-tests",["swift","test","--package-path","apps/apple/KoeKit","-Xswiftc","-strict-concurrency=complete"],"swift"),
-            command("probe-tests",["swift","test","--package-path","apps/apple/KoeProbe","-Xswiftc","-strict-concurrency=complete"],"swift"),
-            command("cli-replay",["swift","run","--package-path","apps/apple/KoeCLI","KoeCLI","contracts/p0/v1/receive.json"],"replay"),
+            command("cli-replay",["INTERNAL_CLI_REPLAY"],"replay"),
+            dict(command("koekit-tests",["swift","test","--package-path","apps/apple/KoeKit","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeStoreTests","KoeKitTests"] if (repo/"apps/apple/KoeKit/Package.swift").is_file() and not (repo/"apps/apple/KoeKit/Package.swift").is_symlink() and uses_store(repo) else ["KoeKitTests"]),
+            dict(command("cli-tests",["swift","test","--package-path","apps/apple/KoeCLI","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeCLITests"]),
+            command("probe-tests",["swift","test","--package-path","apps/apple/KoeProbe","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),
             command("ios-shared-build",["INTERNAL_IOS_BUILD"]),command("native-app-build",["INTERNAL_APP_BUILD"])])
         for name,file in (("contracts","check_contracts.py"),("command-safety","command_guard.py"),("credentials","credential_guard.py"),("swift-credentials","swift_credential_guard.py")):
             if (repo/"tools/ci"/file).is_file():out["checks"].append(command(name,[python,"-B",str(repo/"tools/ci"/file)]))
@@ -38,10 +44,9 @@ def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
 def invoke(argv,*,cwd,timeout=900,env=None):
     return subprocess.run(argv,cwd=cwd,text=True,capture_output=True,timeout=timeout,env=env,check=False)
 
-def checked_count(kind,output):
+def checked_count(kind,output,expected_products=None):
     if kind=="swift":
-        executed,skipped=counts(kind,output)
-        return executed>0 and skipped==0
+        return swift_summary(output,expected_products)["passed"]
     if kind=="python":
         match=re.search(r"Ran (\d+) tests? in",output)
         return bool(match) and int(match.group(1))>0 and not re.search(r"\bskipped=[1-9]",output)
@@ -52,14 +57,8 @@ def checked_count(kind,output):
 
 def counts(kind,output):
     if kind=="swift":
-        clean=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",output)
-        matches=re.findall(r"Test run with (\d+) tests? in .*passed",clean)
-        summaries=[int(n) for n in re.findall(r"(?i)\b(\d+)\s+(?:tests?\s+)?(?:skipped|disabled)\b",clean)]
-        lines={line.strip() for line in clean.splitlines() if
-            re.search(r"(?i)^\s*(?:[➜↷◇✔✘✓-]\s*)?Test(?: Case)?\s+.+\s+(?:was\s+)?(?:skipped|disabled)(?=[:.\s]|$)",line)}
-        suites=any(re.search(r"(?i)^\s*(?:[➜↷◇✔✘✓-]\s*)?Suite\s+.+\s+(?:skipped|disabled)(?=[:.\s]|$)",line) for line in clean.splitlines())
-        skipped=max([len(lines),int(suites),*summaries])
-        return (max(0,int(matches[-1])-skipped) if matches else 0,skipped)
+        summary=swift_summary(output)
+        return summary["executed"],summary["skipped"]
     if kind=="python":
         match=re.search(r"Ran (\d+) tests? in",output);skip=re.search(r"skipped=(\d+)",output)
         return (max(0,int(match.group(1))-(int(skip.group(1)) if skip else 0)) if match else 0,int(skip.group(1)) if skip else 0)
@@ -68,26 +67,71 @@ def counts(kind,output):
         return (int(match.group(1)) if match and match.group(1)==match.group(2) else 0,0)
     return (1,0)
 
+def private_log(path,process):
+    path.write_text(process.stdout+process.stderr);path.chmod(0o600)
+
+def swift_locations(logs):
+    return ["--cache-path",str(logs/"swift-cache"),"--config-path",str(logs/"swift-config"),"--security-path",str(logs/"swift-security")]
+
+def prepare_production(repo,logs,run):
+    if not verify_production_locks(repo):return
+    for package in ("KoeKit","KoeCLI","KoeProbe"):
+        argv=["swift","package","--package-path",str(repo/"apps/apple"/package),*swift_locations(logs),"resolve"]
+        try:process=run(argv,cwd=repo)
+        except (OSError,subprocess.SubprocessError):raise PackageLockFailure("PRODUCTION_PACKAGE_PREPARATION_FAILED") from None
+        private_log(logs/("resolve-"+package+".log"),process)
+        if process.returncode:raise PackageLockFailure("PRODUCTION_PACKAGE_PREPARATION_FAILED")
+        verify_production_locks(repo)
+
+def retention_helper_required(repo):
+    """Trigger a real host build; fixture sources cannot silently lose its gate.
+
+    This conservative declaration scan does not replace Swift's manifest/product
+    validation: the mandatory build below is the compiler's actual proof.
+    """
+    repo=Path(repo)
+    manifest=repo/"apps/apple/KoeKit/Package.swift"
+    helper=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift"
+    tests=repo/"apps/apple/KoeKit/Tests/KoeStoreTests/RetentionObservationProcessTests.swift"
+    if any(path.is_symlink() for path in (manifest,helper,tests)):
+        raise PackageLockFailure("RETENTION_HELPER_SOURCE_UNSAFE")
+    try:text=manifest.read_text(encoding="utf-8")
+    except (OSError,UnicodeError):raise PackageLockFailure("RETENTION_HELPER_REQUIREMENT_UNAVAILABLE") from None
+    declared=bool(re.search(r'\.executableTarget\s*\(\s*name\s*:\s*"RetentionProcessHarness"\s*[,)]',text))
+    if not declared and not helper.exists() and not tests.exists():return False
+    if not declared:raise PackageLockFailure("RETENTION_HELPER_DECLARATION_MISSING")
+    if not helper.is_file():raise PackageLockFailure("RETENTION_HELPER_SOURCE_MISSING")
+    return True
+
 def build_native(repo,logs,run):
     project=logs/"project";project.mkdir(exist_ok=True)
-    commands=[
-        ["xcodegen","generate","--spec",str(repo/"apps/apple/project.yml"),"--project",str(project)],
-        ["xcodebuild","-project",str(project/"KoeProbe.xcodeproj"),"-scheme","KoeProbe","-configuration","Debug","-destination","platform=macOS","-derivedDataPath",str(logs/"derived"),"-clonedSourcePackagesDirPath",str(logs/"packages"),"-packageCachePath",str(logs/"package-cache"),"-disablePackageRepositoryCache","-disableAutomaticPackageResolution","-skipPackageUpdates","build","CODE_SIGNING_ALLOWED=NO"]]
-    for n,argv in enumerate(commands):
-        if n==1:
-            for name in ("KoeKit","KoeProbe"):
-                target=project/name
-                if target.exists() and not target.is_symlink():
-                    target.rename(project/(name+"-generated"))
-                if not target.exists():target.symlink_to(repo/"apps/apple"/name,target_is_directory=True)
-        p=run(argv,cwd=repo);f=logs/f"app-{n}.log";f.write_text(p.stdout+p.stderr);f.chmod(0o600)
-        if p.returncode:raise ValueError("native_app_build_failed")
+    generation=["xcodegen","generate","--spec",str(repo/"apps/apple/project.yml"),"--project",str(project)]
+    process=run(generation,cwd=repo);private_log(logs/"app-0.log",process)
+    if process.returncode:raise ValueError("native_app_generation_failed")
+    for name in ("KoeKit","KoeProbe"):
+        target=project/name
+        if target.exists() and not target.is_symlink():target.rename(project/(name+"-generated"))
+        if not target.exists():target.symlink_to(repo/"apps/apple"/name,target_is_directory=True)
+    common=["xcodebuild","-project",str(project/"KoeProbe.xcodeproj"),"-scheme","KoeProbe","-configuration","Debug","-destination","platform=macOS","-derivedDataPath",str(logs/"derived"),"-clonedSourcePackagesDirPath",str(logs/"packages"),"-packageCachePath",str(logs/"package-cache"),"-disablePackageRepositoryCache"]
+    verify_production_locks(repo)
+    required=native_requires_grdb(repo,project,run,logs,swift_options=swift_locations(logs))
+    # Always genuinely resolve the selected local App graph, including an
+    # empty external graph. Resolve and strict build share all Xcode locations.
+    resolution=run(common+["-resolvePackageDependencies"],cwd=repo)
+    private_log(logs/"app-resolve.log",resolution)
+    if resolution.returncode:raise PackageLockFailure("NATIVE_PACKAGE_PREPARATION_FAILED")
+    verify_native_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",required)
+    verify_production_locks(repo)
+    build=common+["-disableAutomaticPackageResolution","-skipPackageUpdates","build","CODE_SIGNING_ALLOWED=NO"]
+    process=run(build,cwd=repo);private_log(logs/"app-1.log",process)
+    if process.returncode:raise ValueError("native_app_build_failed")
+    verify_native_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",required)
     with (logs/"derived/Build/Products/Debug/KoeProbe.app/Contents/Info.plist").open("rb") as stream:info=plistlib.load(stream)
     value=info.get("NSBluetoothAlwaysUsageDescription")
     if not isinstance(value,str) or not value.strip() or not info.get("CFBundleIdentifier"):raise ValueError("bundle_declaration_missing")
     with (repo/"apps/apple/KoeProbe/Info.plist").open("rb") as stream:expected=plistlib.load(stream)
     if value!=expected.get("NSBluetoothAlwaysUsageDescription"):raise ValueError("bundle_declaration_differs_from_source")
-    return commands[-1], logs/"app-1.log"
+    return build,logs/"app-1.log"
 
 def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
     repo=Path(plan["repo"]);out={k:v for k,v in plan.items() if k!="checks"};out["checks"]=[]
@@ -110,24 +154,87 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
     out["environment"]=facts
     if strict_26 and plan["apple"]=="applicable" and (not facts.get("os","").startswith("26.") or not facts.get("ios_sdk","").startswith("26.")):
         out.update(status="blocked",issues=["required_26_environment_unavailable"]);return out
+    if plan["apple"]=="applicable":
+        try:prepare_production(repo,logs,run)
+        except PackageLockFailure as error:
+            out.update(status="blocked",issues=[str(error)]);return out
+    helper_ready=False
     for item in plan["checks"]:
-        name=item["name"];started=time.monotonic()
+        name=item["name"];started=time.monotonic();prerequisites=[]
         try:
             argv=item["argv"]
+            if name=="koekit-tests" and uses_store(repo) and not helper_ready:
+                raise PackageLockFailure("CLI_HELPER_PREBUILD_REQUIRED")
+            if name=="koekit-tests" and retention_helper_required(repo):
+                build=["swift","build","--package-path","apps/apple/KoeKit","--product","RetentionProcessHarness","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete",*swift_locations(logs)]
+                before=time.monotonic();process=run(build,cwd=repo)
+                evidence=logs/"retention-helper-build.log";private_log(evidence,process)
+                prerequisites.append(dict(name="retention-process-helper",kind="build",status="passed" if not process.returncode else "failed",
+                    command=build,exit_code=process.returncode,duration=time.monotonic()-before,
+                    evidence=str(evidence.relative_to(repo)),sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),executed=1,test_count=0,skipped=0))
+                if process.returncode:raise PackageLockFailure("RETENTION_HELPER_PREBUILD_FAILED")
+                verify_production_locks(repo)
+            if name=="koekit-tests" and pr46_applicable(repo):
+                prerequisite_started=time.monotonic()
+                try:
+                    host_argv=build_pr46_host(repo,logs,run,swift_locations(logs))
+                except (ValueError,OSError,subprocess.SubprocessError):
+                    out["checks"].append(dict(name="pr46-host-build",status="blocked",reason="PR46_HOST_PREREQUISITE_FAILED",kind="build",executed=0,test_count=0,skipped=0,exit_code=None,duration=time.monotonic()-prerequisite_started))
+                    out["checks"].append(dict(name=name,status="blocked",reason="PR46_HOST_PREREQUISITE_REQUIRED",kind="swift",executed=0,test_count=0,skipped=0,exit_code=None,duration=time.monotonic()-started))
+                    continue
+                out["checks"].append(dict(name="pr46-host-build",status="passed",kind="build",command=host_argv,executed=1,test_count=0,skipped=0,exit_code=0,duration=time.monotonic()-prerequisite_started,evidence=str((logs/"pr46-host-1.log").relative_to(repo)),sha256=hashlib.sha256((logs/"pr46-host-1.log").read_bytes()).hexdigest()))
+            if argv==["INTERNAL_CLI_REPLAY"]:
+                build=["swift","build","--package-path","apps/apple/KoeCLI","--product","KoeCLI","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"]
+                process=run([*build,*swift_locations(logs)],cwd=repo);private_log(logs/"cli-helper-build.log",process)
+                if process.returncode:raise PackageLockFailure("CLI_HELPER_PREBUILD_FAILED")
+                verify_production_locks(repo)
+                argv=[str(repo/"apps/apple/KoeCLI/.build/debug/KoeCLI"),"contracts/p0/v1/receive.json"]
             if argv==["INTERNAL_IOS_BUILD"]:
                 sdk=run(["xcrun","--sdk","iphonesimulator","--show-sdk-path"],cwd=repo,timeout=30)
                 if sdk.returncode:raise ValueError("sdk_unavailable")
-                argv=["swift","build","--package-path","apps/apple/KoeKit","--scratch-path",str(logs/"ios"),"--triple","arm64-apple-ios26.0-simulator","--sdk",sdk.stdout.strip(),"-Xswiftc","-strict-concurrency=complete"]
+                if verify_production_locks(repo):
+                    preparation=["swift","package","--package-path","apps/apple/KoeKit","--scratch-path",str(logs/"ios"),*swift_locations(logs),"resolve"]
+                    prepared=run(preparation,cwd=repo);private_log(logs/"ios-resolve.log",prepared)
+                    if prepared.returncode:raise PackageLockFailure("IOS_PACKAGE_PREPARATION_FAILED")
+                    verify_production_locks(repo)
+                argv=["swift","build","--package-path","apps/apple/KoeKit","--scratch-path",str(logs/"ios"),"--disable-automatic-resolution","--triple","arm64-apple-ios26.0-simulator","--sdk",sdk.stdout.strip(),"-Xswiftc","-strict-concurrency=complete"]
+                retention_host=retention_helper_required(repo)
+                if uses_store(repo):
+                    # The host-evaluated manifest also declares the executable
+                    # while cross-compiling. Compile all current shared library
+                    # targets through TestSupport and Store, never the host main.
+                    shared=argv+(["--target","KoeTestSupport"] if retention_host else [])
+                    whole=run([*shared,*swift_locations(logs)],cwd=repo);private_log(logs/"ios-all-shared.log",whole)
+                    if whole.returncode:raise ValueError("ios_shared_build_failed")
+                    argv.extend(["--target","KoeStore"] if retention_host else ["--product","KoeStore"])
             if argv==["INTERNAL_APP_BUILD"]:
                 argv,evidence=build_native(repo,logs,run);row=dict(name=name,status="passed",duration=time.monotonic()-started,exit_code=0,evidence=str(evidence.relative_to(repo)),command=argv,executed=1,test_count=1,skipped=0,kind="build",sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
             else:
+                if argv and argv[0]=="swift":argv=[*argv,*swift_locations(logs)]
+                domains=item.get("required_domains")
+                # Existing manually supplied C1 plans still receive identity gates.
+                if domains is None and name=="koekit-tests" and uses_store(repo):domains=["KoeStoreTests","KoeKitTests"]
+                if domains:
+                    report_dir=logs/(name+"-xunit");report_dir.mkdir(mode=0o700)
+                    xunit=report_dir/"execution.xml"
+                    argv=[*argv,"--xunit-output",str(xunit)]
                 p=run(argv,cwd=repo);output=p.stdout+p.stderr
                 file=logs/(name+".log");file.write_text(output);file.chmod(0o600)
-                good=not p.returncode and checked_count(item.get("count"),output)
+                good=not p.returncode and checked_count(item.get("count"),output,None if domains else item.get("expected_products"))
+                domain_receipt=None
+                if domains and not p.returncode:
+                    domain_receipt=verify_execution(output,xunit,domains)
+                    good=good and domain_receipt["passed"]
+                if name=="cli-replay":helper_ready=good
                 executed,skipped=counts(item.get("count"),output)
                 row=dict(name=name,status="passed" if good else "failed",exit_code=p.returncode,duration=time.monotonic()-started,evidence=str(file.relative_to(repo)),command=argv,executed=executed,test_count=executed+skipped,skipped=skipped,kind=item.get("count") or "static",sha256=hashlib.sha256(file.read_bytes()).hexdigest())
+                if item.get("count")=="swift":row["products"]=swift_summary(output)["products"]
+                if domain_receipt:row["domains"]=domain_receipt["domains"]
+        except PackageLockFailure as error:
+            row=dict(name=name,status="blocked",reason=str(error),duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
         except (OSError,ValueError,subprocess.SubprocessError):
             row=dict(name=name,status="blocked",reason="check_execution_failed",duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
+        if prerequisites:row["prerequisites"]=prerequisites
         out["checks"].append(row)
     out["status"]="passed" if out["checks"] and all(r["status"]=="passed" for r in out["checks"]) else "failed"
     return out
@@ -143,6 +250,7 @@ def attach_receipts(result,task_id,attempt):
         receipts[item["name"]]=dict(task_id=task_id,attempt=attempt,head=head,status="PASS",
             executed=item["executed"],skipped=item["skipped"],kind=item["kind"],
             command=item["command"],exit_code=item["exit_code"],evidence=item["evidence"],sha256=item["sha256"])
+        if item.get("prerequisites"):receipts[item["name"]]["prerequisites"]=item["prerequisites"]
     result["trusted_checks"]=receipts
     return result
 
@@ -194,9 +302,11 @@ def main():
     p.add_argument("--repo",type=Path,default=Path.cwd());p.add_argument("--profile",choices=("skills","apple","auto"),default="auto")
     p.add_argument("--python",default=sys.executable);p.add_argument("--strict-26",action="store_true")
     p.add_argument("--plan-only",action="store_true",help="read-only plan, no builds, logs or writes");p.add_argument("--output",type=Path);p.add_argument("--evidence-root",type=Path);p.add_argument("--task-id");p.add_argument("--attempt")
+    p.add_argument("--requires-retention-helper",action="store_true",help="read-only host fixture requirement query; exit 3 when absent")
     a=p.parse_args()
     try:
         repo=a.repo.resolve()
+        if a.requires_retention_helper:return 0 if retention_helper_required(repo) else 3
         if a.output and not a.plan_only:output_relative(repo,a.output)
         plan=plan_checks(repo,a.profile,a.python)
         result=plan if a.plan_only else real_run(plan,strict_26=a.strict_26,log_root=a.evidence_root)

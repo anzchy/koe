@@ -7,7 +7,14 @@ let package = Package(
     products: [.executable(name: "KoeCLI", targets: ["KoeCLI"])],
     dependencies: [.package(path: "../KoeKit")],
     targets: [.executableTarget(name: "KoeCLI", dependencies: [
-        .product(name: "KoeTestSupport", package: "KoeKit")
-    ])],
+        .product(name: "KoeTestSupport", package: "KoeKit"),
+        .product(name: "KoeStore", package: "KoeKit"),
+        .product(name: "KoeDownload", package: "KoeKit")
+    ]),
+        .testTarget(name: "KoeCLITests", dependencies: [
+            .product(name: "KoeStore", package: "KoeKit"),
+            .product(name: "KoeDownload", package: "KoeKit")
+        ], path: "Tests/KoeCLITests")
+    ],
     swiftLanguageModes: [.v6]
 )

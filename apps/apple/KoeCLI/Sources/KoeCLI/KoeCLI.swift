@@ -4,6 +4,16 @@ import KoeTestSupport
 
 @main struct KoeCLI {
     static func main() async {
+        #if os(macOS)
+        if let code = await PublicationBoundaryFixture.run(Array(CommandLine.arguments.dropFirst())) {
+            if code != 0 { exit(code) }
+            return
+        }
+        if let code = await StoreCommands.run(Array(CommandLine.arguments.dropFirst())) {
+            if code != 0 { exit(code) }
+            return
+        }
+        #endif
         guard CommandLine.arguments.count == 2 else {
             fail("Usage: KoeCLI contracts/p0/v1/receive.json", code: 2)
         }

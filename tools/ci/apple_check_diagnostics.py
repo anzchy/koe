@@ -26,12 +26,15 @@ MAX_LINES = 12000
 MAX_LINE_CHARS = 4096
 CHECKS = frozenset(('koekit-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
                    'native-app-build', 'contracts', 'command-safety', 'credentials',
-                   'swift-credentials', 'python-regressions', 'delegator-tests'))
+                   'swift-credentials', 'python-regressions', 'python-native-regressions', 'delegator-tests'))
 EXCEPTIONS = frozenset(('AssertionError', 'ImportError', 'ModuleNotFoundError', 'TypeError',
     'NameError', 'AttributeError', 'ValueError', 'KeyError', 'IndexError', 'OSError',
     'FileNotFoundError', 'PermissionError', 'RuntimeError', 'TimeoutError', 'SyntaxError',
     'IndentationError', 'CalledProcessError', 'TimeoutExpired', 'JSONDecodeError',
     'NotImplementedError', 'RecursionError', 'UnicodeDecodeError'))
+# Closed, public type names only. Match the complete empty-value spelling in a
+# verified Swift Testing issue; never guess a type from a message or source line.
+SWIFT_CAUGHT_EXCEPTIONS = frozenset(('DownloadTestTimeout', 'CancellationError'))
 SOURCE_ROOTS = ('apps/apple/KoeKit/Sources', 'apps/apple/KoeKit/Tests',
     'apps/apple/KoeProbe/Core', 'apps/apple/KoeProbe/Tests', 'apps/apple/KoeProbe/App',
     'apps/apple/KoeCLI/Sources', 'tests', 'tools/ci', '.agents/skills/koe-delegator/scripts')
@@ -284,6 +287,27 @@ class SourceIndex:
         return dict(basename=basename, line=number)
 
 
+def swift_issue_details(line, index):
+    result = dict(issue_kind='unknown')
+    # Support the unparameterized reporter envelope only. Parameter values and
+    # unverified locations cannot supply a forged issue body or exception type.
+    match = re.fullmatch(r'\s*✘ Test (?:' + IDENTIFIER + r'\.)*(' + IDENTIFIER +
+        r')\([A-Za-z0-9_,: ]*\) recorded an issue at ([^:\r\n]+\.swift):([0-9]{1,7}):[1-9][0-9]{0,6}: (.*)', line)
+    if not match or match.group(1) not in index.swift_tests or not index.location(match.group(2), match.group(3)):
+        return result
+    detail = match.group(4)
+    if detail.startswith('Caught error: '):
+        result['issue_kind'] = 'caught-error'
+        rendered = detail[len('Caught error: '):]
+        for name in SWIFT_CAUGHT_EXCEPTIONS:
+            if rendered == name + '()':
+                result['exception'] = name
+                break
+    elif detail.startswith('Expectation failed: '):
+        result['issue_kind'] = 'expectation'
+    return result
+
+
 def operational(line):
     lower = line.lower()
     if 'library not loaded:' in lower and 'dyld' in lower: return 'DYLD_LIBRARY_NOT_LOADED'
@@ -345,6 +369,7 @@ def parse_log(text, index, python=False):
                 if location:
                     source = index.location(location.group(1), location.group(2))
                     if source: record['source'] = source
+                if issue and not compile_error: record.update(swift_issue_details(line, index))
                 code = operational(line)
                 if code: record['reason'] = code
                 records.append(record)
@@ -397,7 +422,7 @@ def diagnose(repo, summary=DEFAULT_SUMMARY):
             else:
                 try:
                     log = managed.evidence_path(row['evidence'], 'LOG')
-                    records, clipped = parse_log(managed.read(log, MAX_LOG_BYTES, 'LOG'), index, name in ('python-regressions', 'delegator-tests'))
+                    records, clipped = parse_log(managed.read(log, MAX_LOG_BYTES, 'LOG'), index, name in ('python-regressions', 'python-native-regressions', 'delegator-tests'))
                 except DiagnosticFailure as error:
                     records, clipped = [dict(reason=error.code)], False
             result['failures'].append(dict(check=name, records=records))
@@ -689,9 +714,11 @@ def _create_bundle(repo, summary, *, failure, runner_environment, runner_os, run
         if not isinstance(source_head,str) or not re.fullmatch(r'[0-9a-f]{40}',source_head): raise DiagnosticFailure('BUNDLE_CONTEXT_UNSAFE')
         rows = []
         for name in BUNDLE_CHECKS:
-            selected = [row for row in value['checks'] if isinstance(row,dict) and row.get('name') == name and row.get('status') == 'failed']
+            aliases = (name, 'python-native-regressions') if name == 'python-regressions' else (name,)
+            selected = [row for row in value['checks'] if isinstance(row,dict) and row.get('name') in aliases and row.get('status') == 'failed']
             if len(selected) > 1: raise DiagnosticFailure('SUMMARY_INVALID')
-            rows.extend(selected)
+            # Keep the fixed upload allowlist and legacy local row support.
+            rows.extend(dict(row, name=name) for row in selected)
         if not rows: raise DiagnosticFailure('NO_ELIGIBLE_FAILED_LOGS')
         paths = selected_runner_paths(runner_paths)
         for path_value in paths.values():

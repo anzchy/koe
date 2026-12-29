@@ -16,7 +16,7 @@ WORKFLOW = ROOT / '.github/workflows/koe-delegator.yml'
 CONTENTS_READ = {'contents': 'read'}
 INSPECT_READ = {'contents': 'read', 'pull-requests': 'read'}
 LOADER_RUN_SHA256 = '8a421a4ce7e437e63d7ef199124d50db17d89ef6020c5f31629023f8b3b8f879'
-APPLE_JOB_SHA256 = '33bbe3da15e4f7126110636d73991b43b48bcb92b97e1af9489e5815ea7c996a'
+APPLE_JOB_SHA256 = '3a058ad77871edd242b18ee45c0d0c06d970bc069bf96234dca23c5097cb0f65'
 TOKEN_EXPRESSION = re.compile(r'\$\{\{\s*(?:github\.token|secrets\.GITHUB_TOKEN)\s*\}\}', re.IGNORECASE)
 
 

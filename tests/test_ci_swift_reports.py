@@ -52,4 +52,31 @@ class SwiftReportingIntegrationTests(unittest.TestCase):
             self.assertEqual(self.run_fixture(root),1)
 
 
+class SwiftMultiProductReportTests(unittest.TestCase):
+    def checker(self):
+        scripts=ROOT/'.agents/skills/koe-delegator/scripts'
+        if str(scripts) not in sys.path:sys.path.insert(0,str(scripts))
+        import check
+        return check
+
+    def report(self,first='18',state='passed',extra=''):
+        return ('◇ Test run started.\n'+extra+'\n✔ Test run with '+first+' tests in 2 suites '+state+' after 0.1 seconds.\n'
+                '◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed after 0.2 seconds.')
+
+    def test_target26_combined_and_local_split_have_same_execution_total(self):
+        combined='◇ Test run started.\n✔ Test run with 233 tests in 66 suites passed after 1.0 seconds.'
+        self.assertEqual(self.checker().counts('swift',combined),(233,0))
+        self.assertEqual(self.checker().counts('swift',self.report()),(233,0))
+        # Domain completeness is a separate selected/structured execution gate,
+        # not inference that a successful framework summary implies two domains.
+
+    def test_two_real_product_summaries_aggregate_instead_of_last_only(self):
+        self.assertEqual(self.checker().counts('swift',self.report()),(233,0))
+
+    def test_any_zero_failed_disabled_product_is_not_success(self):
+        checker=self.checker()
+        for report in (self.report('0'),self.report(state='failed'),self.report(extra='➜ Test synthetic() skipped: synthetic-only')):
+            with self.subTest(kind=report.splitlines()[1][:12]):self.assertFalse(checker.checked_count('swift',report))
+
+
 if __name__=='__main__':unittest.main()

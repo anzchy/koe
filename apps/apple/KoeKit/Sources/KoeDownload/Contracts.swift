@@ -36,8 +36,9 @@ public struct RetentionResult: Equatable, Sendable {
 public struct DownloadReport: Equatable, Sendable {
     public let download: DownloadOutcome
     public let retention: RetentionResult
-    public init(download: DownloadOutcome, retention: RetentionResult) {
-        self.download = download; self.retention = retention
+    public let registration: ManagedRegistrationAcknowledgement?
+    public init(download: DownloadOutcome, retention: RetentionResult, registration: ManagedRegistrationAcknowledgement? = nil) {
+        self.download = download; self.retention = retention; self.registration = registration
     }
 }
 
