@@ -116,6 +116,14 @@ class WifiProtocolTests(unittest.TestCase):
             asyncio.run(download_over_wifi('x', opener=opener))
 
 
+class RealNetWiringTests(unittest.TestCase):
+    def test_realnet_exposes_callable_tcp_opener(self):
+        import asyncio as _a
+        from wifi_connect_probe import RealNet
+        self.assertTrue(callable(RealNet.opener))
+        self.assertIs(RealNet().opener, _a.open_connection)
+
+
 class DownloadRunTests(unittest.TestCase):
     def test_match_passes_and_restores_and_closes_hotspot(self):
         ogg = make_ogg()

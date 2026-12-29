@@ -38,6 +38,9 @@ def candidates(mac=None, sn=None, extra=()):
 class RealNet:
     """macOS 网络操作；每个方法都是协程，便于测试替身。"""
 
+    # TCP 连接工厂；测试用假网络会覆盖它。
+    opener = staticmethod(asyncio.open_connection)
+
     async def _run(self, *args, timeout=12.0):
         proc = await asyncio.create_subprocess_exec(
             *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
