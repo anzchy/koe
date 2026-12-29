@@ -83,6 +83,26 @@ def prepare_production(repo,logs,run):
         if process.returncode:raise PackageLockFailure("PRODUCTION_PACKAGE_PREPARATION_FAILED")
         verify_production_locks(repo)
 
+def retention_helper_required(repo):
+    """Trigger a real host build; fixture sources cannot silently lose its gate.
+
+    This conservative declaration scan does not replace Swift's manifest/product
+    validation: the mandatory build below is the compiler's actual proof.
+    """
+    repo=Path(repo)
+    manifest=repo/"apps/apple/KoeKit/Package.swift"
+    helper=repo/"apps/apple/KoeKit/Tests/RetentionProcessHarness/main.swift"
+    tests=repo/"apps/apple/KoeKit/Tests/KoeStoreTests/RetentionObservationProcessTests.swift"
+    if any(path.is_symlink() for path in (manifest,helper,tests)):
+        raise PackageLockFailure("RETENTION_HELPER_SOURCE_UNSAFE")
+    try:text=manifest.read_text(encoding="utf-8")
+    except (OSError,UnicodeError):raise PackageLockFailure("RETENTION_HELPER_REQUIREMENT_UNAVAILABLE") from None
+    declared=bool(re.search(r'\.executableTarget\s*\(\s*name\s*:\s*"RetentionProcessHarness"\s*[,)]',text))
+    if not declared and not helper.exists() and not tests.exists():return False
+    if not declared:raise PackageLockFailure("RETENTION_HELPER_DECLARATION_MISSING")
+    if not helper.is_file():raise PackageLockFailure("RETENTION_HELPER_SOURCE_MISSING")
+    return True
+
 def build_native(repo,logs,run):
     project=logs/"project";project.mkdir(exist_ok=True)
     generation=["xcodegen","generate","--spec",str(repo/"apps/apple/project.yml"),"--project",str(project)]
@@ -140,11 +160,20 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
             out.update(status="blocked",issues=[str(error)]);return out
     helper_ready=False
     for item in plan["checks"]:
-        name=item["name"];started=time.monotonic()
+        name=item["name"];started=time.monotonic();prerequisites=[]
         try:
             argv=item["argv"]
             if name=="koekit-tests" and uses_store(repo) and not helper_ready:
                 raise PackageLockFailure("CLI_HELPER_PREBUILD_REQUIRED")
+            if name=="koekit-tests" and retention_helper_required(repo):
+                build=["swift","build","--package-path","apps/apple/KoeKit","--product","RetentionProcessHarness","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete",*swift_locations(logs)]
+                before=time.monotonic();process=run(build,cwd=repo)
+                evidence=logs/"retention-helper-build.log";private_log(evidence,process)
+                prerequisites.append(dict(name="retention-process-helper",kind="build",status="passed" if not process.returncode else "failed",
+                    command=build,exit_code=process.returncode,duration=time.monotonic()-before,
+                    evidence=str(evidence.relative_to(repo)),sha256=hashlib.sha256(evidence.read_bytes()).hexdigest(),executed=1,test_count=0,skipped=0))
+                if process.returncode:raise PackageLockFailure("RETENTION_HELPER_PREBUILD_FAILED")
+                verify_production_locks(repo)
             if name=="koekit-tests" and pr46_applicable(repo):
                 prerequisite_started=time.monotonic()
                 try:
@@ -169,10 +198,15 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
                     if prepared.returncode:raise PackageLockFailure("IOS_PACKAGE_PREPARATION_FAILED")
                     verify_production_locks(repo)
                 argv=["swift","build","--package-path","apps/apple/KoeKit","--scratch-path",str(logs/"ios"),"--disable-automatic-resolution","--triple","arm64-apple-ios26.0-simulator","--sdk",sdk.stdout.strip(),"-Xswiftc","-strict-concurrency=complete"]
+                retention_host=retention_helper_required(repo)
                 if uses_store(repo):
-                    whole=run([*argv,*swift_locations(logs)],cwd=repo);private_log(logs/"ios-all-shared.log",whole)
+                    # The host-evaluated manifest also declares the executable
+                    # while cross-compiling. Compile all current shared library
+                    # targets through TestSupport and Store, never the host main.
+                    shared=argv+(["--target","KoeTestSupport"] if retention_host else [])
+                    whole=run([*shared,*swift_locations(logs)],cwd=repo);private_log(logs/"ios-all-shared.log",whole)
                     if whole.returncode:raise ValueError("ios_shared_build_failed")
-                    argv.extend(["--product","KoeStore"])
+                    argv.extend(["--target","KoeStore"] if retention_host else ["--product","KoeStore"])
             if argv==["INTERNAL_APP_BUILD"]:
                 argv,evidence=build_native(repo,logs,run);row=dict(name=name,status="passed",duration=time.monotonic()-started,exit_code=0,evidence=str(evidence.relative_to(repo)),command=argv,executed=1,test_count=1,skipped=0,kind="build",sha256=hashlib.sha256(evidence.read_bytes()).hexdigest())
             else:
@@ -200,6 +234,7 @@ def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
             row=dict(name=name,status="blocked",reason=str(error),duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
         except (OSError,ValueError,subprocess.SubprocessError):
             row=dict(name=name,status="blocked",reason="check_execution_failed",duration=time.monotonic()-started,executed=0,test_count=0,skipped=0,exit_code=None,kind=item.get("count") or "build")
+        if prerequisites:row["prerequisites"]=prerequisites
         out["checks"].append(row)
     out["status"]="passed" if out["checks"] and all(r["status"]=="passed" for r in out["checks"]) else "failed"
     return out
@@ -215,6 +250,7 @@ def attach_receipts(result,task_id,attempt):
         receipts[item["name"]]=dict(task_id=task_id,attempt=attempt,head=head,status="PASS",
             executed=item["executed"],skipped=item["skipped"],kind=item["kind"],
             command=item["command"],exit_code=item["exit_code"],evidence=item["evidence"],sha256=item["sha256"])
+        if item.get("prerequisites"):receipts[item["name"]]["prerequisites"]=item["prerequisites"]
     result["trusted_checks"]=receipts
     return result
 
@@ -266,9 +302,11 @@ def main():
     p.add_argument("--repo",type=Path,default=Path.cwd());p.add_argument("--profile",choices=("skills","apple","auto"),default="auto")
     p.add_argument("--python",default=sys.executable);p.add_argument("--strict-26",action="store_true")
     p.add_argument("--plan-only",action="store_true",help="read-only plan, no builds, logs or writes");p.add_argument("--output",type=Path);p.add_argument("--evidence-root",type=Path);p.add_argument("--task-id");p.add_argument("--attempt")
+    p.add_argument("--requires-retention-helper",action="store_true",help="read-only host fixture requirement query; exit 3 when absent")
     a=p.parse_args()
     try:
         repo=a.repo.resolve()
+        if a.requires_retention_helper:return 0 if retention_helper_required(repo) else 3
         if a.output and not a.plan_only:output_relative(repo,a.output)
         plan=plan_checks(repo,a.profile,a.python)
         result=plan if a.plan_only else real_run(plan,strict_26=a.strict_26,log_root=a.evidence_root)

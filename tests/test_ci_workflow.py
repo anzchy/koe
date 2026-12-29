@@ -15,17 +15,21 @@ class WorkflowTests(unittest.TestCase):
     def test_jobs_are_independent_and_no_missing_package_skip_or_secrets(self):
         workflow=json.loads((ROOT/'.github/workflows/koe-p1.yml').read_text())
         jobs=workflow['jobs']
-        self.assertEqual(set(jobs),{'python-contracts','swift-macos','swift-ios','command-safety','credential-safety'})
+        self.assertEqual(set(jobs),{'changes','final-status','python-contracts','swift-macos','swift-ios','command-safety','credential-safety'})
         self.assertEqual(workflow['permissions'],{'contents':'read'})
+        self.assertNotIn('if',jobs['changes'])
+        self.assertIn('always()',jobs['final-status']['if'])
+        for name,lane in (('python-contracts','python'),('swift-macos','macos'),('swift-ios','ios'),('command-safety','command'),('credential-safety','credentials')):
+            self.assertEqual(jobs[name]['if'],"needs.changes.outputs."+lane+" == 'true'")
+            self.assertIn('changes',jobs[name]['needs'])
         for job in jobs.values():
-            self.assertNotIn('if',job)
             for step in job['steps']:
                 self.assertNotIn('continue-on-error',step)
                 self.assertNotIn('if',step)
                 self.assertTrue('secrets.' not in json.dumps(step),'workflow must not reference secret inputs')
         self.assertTrue(any(shlex.split(s.get('run',''))[:2]==['python','tools/ci/run_command_safety.py'] for s in jobs['command-safety']['steps']))
         self.assertTrue(any(s.get('run')=='python tools/ci/check_contracts.py' for s in jobs['python-contracts']['steps']))
-        self.assertEqual(jobs['swift-ios']['steps'][-1]['run'],'bash tools/ci/apple_ci.sh ios')
+        self.assertTrue(any(s.get('run')=='bash tools/ci/apple_ci.sh ios' for s in jobs['swift-ios']['steps']))
         self.assertTrue(any(s.get('run')=='python -m unittest discover -s tests -p test_ci_swift_reports.py -v' for s in jobs['swift-macos']['steps']))
         self.assertTrue(any(s.get('with',{}).get('python-version')=='3.12' for s in jobs['swift-macos']['steps']))
         for name in ('command-safety','credential-safety'):
