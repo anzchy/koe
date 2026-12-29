@@ -67,11 +67,22 @@ def bound_action(payload,store):
     from preflight import IDENT
     if not isinstance(payload,dict) or any(not isinstance(payload.get(k),str) or not IDENT.fullmatch(payload[k]) for k in ("action_id","task_id")):
         raise DispatchError("invalid_action_identity")
-    action=store.load()["actions"].get(payload["action_id"])
+    state=store.load()
+    action=state["actions"].get(payload["action_id"])
     if not action or action["kind"] not in {"dispatch","audit"} or action["task_id"]!=payload["task_id"]:raise DispatchError("action_not_registered")
     expected=dict(payload);expected.pop("action_id",None)
     actual=dict(action["payload"]);actual.pop("action_id",None)
     if actual!=expected:raise DispatchError("action_payload_changed")
+    from preflight import delivery
+    task=state.get("tasks",{}).get(payload["task_id"],{})
+    scoped=state.get("scope",{}).get("delivery_policy") is not None
+    audit=action["kind"]=="audit" and payload.get("read_only") is True
+    if audit and (scoped or "subject_delivery" in payload or "subject_task_id" in payload):
+        try:delivery.bind_task(state,payload["task_id"],payload,subject=True)
+        except ValueError as error:raise DispatchError("subject_delivery_changed") from error
+    elif scoped or task.get("delivery") is not None or "delivery" in payload:
+        try:delivery.bind_task(state,payload["task_id"],payload)
+        except ValueError as error:raise DispatchError("task_delivery_changed") from error
     return action
 
 
@@ -93,25 +104,42 @@ def presend_failure(payload,store,owner,reason):
 
 
 def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.monotonic,sleep=time.sleep,dry_run=False):
-    if not dry_run:
+    if not dry_run or store is not None:
         if store is None:raise DispatchError("durable_store_required")
         action=bound_action(payload,store)
         if action["status"]=="completed":return completed_delivery(action,payload)
         if action["status"] in {"blocked","uncertain"}:return dict(state=action["status"],reason="reconciliation_required")
     try:
         brief=validate_payload(payload)
-        if not dry_run and action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
+        if store is not None and action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
             raise DispatchError("invalid_audit_mode")
     except DispatchError as error:
         if dry_run:raise
         return presend_failure(payload,store,owner,"brief_unavailable" if str(error)=="brief_unavailable" else "invalid_payload")
     plan=dict(payload,session=payload.get("session","koe"))
+    task_context=None
+    if store is not None:
+        state=store.load()
+        if "tasks" in state and payload["task_id"] in state["tasks"]:
+            # Never take intent from a caller's new snapshot. Already compared in
+            # bound_action; historical exact exceptions are projected by collector.
+            if plan.get("read_only") is True and plan.get("subject_task_id"):
+                task=state["tasks"].get(plan["subject_task_id"],{})
+                if task.get("delivery") is not None:plan["subject_delivery"]=task["delivery"]
+                else:plan.pop("subject_delivery",None)
+            else:
+                task=state["tasks"][payload["task_id"]]
+                if task.get("delivery") is not None:plan["delivery"]=task["delivery"]
+            selected=plan.get("subject_task_id") if plan.get("read_only") is True else payload["task_id"]
+            if selected:task_context=(state,selected)
+            plan["repository"]=state.get("scope",{}).get("repo", "anzchy/koe")
     if plan.get("read_only") is True:
         subject=plan["subject"]
         brief=("[read_only git_objects audit boundary] No writes, builds, device operations or permission answers. "
                "Read the fixed subject Git objects, not dirty working-tree contents. "
                "subject="+subject["cwd"]+" base="+subject["base"]+" head="+subject["head"]+"\n"+brief)
     kwargs={"run":run}
+    if task_context is not None:kwargs["task_context"]=task_context
     if which is not None:kwargs["which"]=which
     try:snapshot=collect(plan,**kwargs);preflight=validate_snapshot(plan,snapshot)
     except (OSError,ValueError,TypeError,AttributeError,KeyError,subprocess.SubprocessError) as error:
@@ -236,11 +264,11 @@ def main():
     args=parser.parse_args()
     try:
         payload=json.loads(args.payload.read_text())
-        if args.dry_run:store=None
-        else:
+        if args.store is not None:
             from runtime import RunStore
-            if args.store is None:raise DispatchError("store_required")
             store=RunStore(args.store)
+        elif args.dry_run:store=None
+        else:raise DispatchError("store_required")
         result=execute_dispatch(payload,store,args.owner,dry_run=args.dry_run)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
         result=dict(state="blocked",reason="dispatch_validation_failed")

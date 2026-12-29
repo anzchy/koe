@@ -7,6 +7,14 @@ description: "接管已批准的 Koe Spec 和 GitHub Tasks，按依赖并行派�
 
 Delegator 管调度、集成、真实验证和 GitHub。Implementor 写实现及回归，Opus 与 Agy 独立审查。用户决定产品契约、设备操作范围和最终主干合并。
 
+新票默认遵守[唯一交付策略](../../../docs/agents/delivery-policy.md)：独立短分支、
+PR 回实时默认分支、reviewed PR 交付即止。先用 preflight --register 保存 snapshot，
+新 run 的 scope.delivery_policy 固定 schema/version；不得改 runtime/advance 授权。
+历史精确 #45/#49 只读投影，不回填旧登记。register/dispatch 的 root_work 只允许工作，
+真实续轮可带 pending_sync 接手同步/冲突修复；最终必须 phase=pr、assurance=root_policy、
+status=pass 且已发布 head/base 与新证据匹配，再过既有双审/验收/独立授权。CI routing
+PASS 不能替代最终结论，不得从工作许可推导默认分支合入权限。
+
 ## 读取与初始化
 
 1. 读取 AGENTS.md、docs/agents、术语与相关 ADR，以及选中 Spec、票面和最新决定。只处理本次范围。读取[运行契约](references/autonomy.md)，首次生成JSON时读[输入形状](references/inputs.md)，创建或恢复结构化 run；先核对现有 PR、工作树、任务与事件，接管在途工作。

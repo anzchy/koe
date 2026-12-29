@@ -27,7 +27,7 @@ class ShellHostTimingTests(unittest.TestCase):
             ci = root / 'tools/ci'; ci.mkdir(parents=True)
             for name in ('apple_ci.sh', 'ci_timing.py', 'verify_package_locks.py',
                          'verify_swift_execution.py', 'replay_summary.py', 'prepare_pr46_host.py',
-                         'native_package_graph.py'):
+                         'native_package_graph.py', 'delivery_policy.py'):
                 (ci / name).write_bytes((ROOT / 'tools/ci' / name).read_bytes())
             scripts = root / '.agents/skills/koe-delegator/scripts'; scripts.mkdir(parents=True)
             for name in ('check.py', 'preflight.py'):

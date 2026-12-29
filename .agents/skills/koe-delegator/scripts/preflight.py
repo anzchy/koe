@@ -8,6 +8,9 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools/ci"))
+import delivery_policy as delivery
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -32,6 +35,7 @@ def validate_plan_schema(plan):
             or any(t in value for t in ("..","@{","//","~","^",":","?","*","[","\\"))
             or value.endswith(("/",".",".lock")) or any(p.startswith(".") for p in value.split("/"))):fail(key)
     if not isinstance(plan,dict):fail("plan")
+    if "_delivery_context" in plan:fail("delivery_context")
     for key in ("task_id","pane","terminal","cwd","branch","head","write_set"):
         if key not in plan:fail(key)
     ident(plan["task_id"],"task_id")
@@ -74,6 +78,9 @@ def validate_plan_schema(plan):
             text(subject.get(key),"subject_"+key)
             if not SHA.fullmatch(subject[key]):fail("subject_"+key)
         if "branch" in subject:branch(subject["branch"],"subject_branch")
+    for key in ("delivery", "subject_delivery"):
+        if key in plan and not delivery.valid_registration(plan[key]):fail(key)
+    if "subject_task_id" in plan:ident(plan["subject_task_id"],"subject_task_id")
     if plan.get("read_only") is True:
         if plan["write_set"] or plan.get("read_strategy")!="git_objects" or "subject" not in plan:fail("read_only")
     elif not plan["write_set"]:fail("write_set")
@@ -126,7 +133,7 @@ def ownership_issues(plan):
 
 def validate_snapshot(plan, snapshot):
     try:validate_plan_schema(plan)
-    except PlanSchemaError as error:return dict(schema=1,status="blocked",issues=[str(error)])
+    except PlanSchemaError as error:return dict(schema=1,status="blocked",phase="dispatch",assurance="root_work",issues=[str(error)])
     issues=ownership_issues(plan)
     required=("task_id","pane","terminal","cwd","branch","head","write_set")
     if any(k not in plan for k in required) or not IDENT.fullmatch(str(plan.get("task_id",""))):
@@ -177,8 +184,34 @@ def validate_snapshot(plan, snapshot):
             issues.append("app_build_capability_unverified")
         if plan.get("build_executor")=="delegator" and not all(snapshot.get("tools",{}).get(t) for t in ("xcodegen","xcodebuild","swift")):
             issues.append("delegated_build_tools_missing")
+    pending_sync=False;published_source_head=None
+    registration = (plan.get("subject_delivery") if read_only else plan.get("delivery"))
+    registration = registration or snapshot.get("resolved_delivery")
+    if registration is not None:
+        facts = snapshot.get("subject_delivery_facts" if read_only else "delivery_facts", {})
+        # Standalone pure validation can preview short rules without granting any
+        # accepted exceptions. The real collector must load the accepted Git blob.
+        accepted = snapshot.get("accepted_delivery_policy", dict(
+            schema=1,version=1,repository=delivery.REPOSITORY,legacy=[]))
+        decision = delivery.evaluate(registration, facts, accepted, phase="dispatch",
+            continuation_verified=snapshot.get("delivery_continuation_verified") is True,
+            use_local_head=not read_only)
+        pending_sync=decision.get("pending_sync",False)
+        published_source_head=(facts.get("pr") or {}).get("head_sha")
+        if not read_only and snapshot.get("delivery_continuation_verified") is True:
+            if isinstance(dirty,list) and any(not in_scope(path,plan["write_set"]) for path in dirty):
+                issues.append("repair_dirty_outside_write_set")
+        issues.extend(decision["issues"])
+        source = plan["subject"]["head"] if read_only else plan["head"]
+        actual = ((facts.get("source_head") or (facts.get("pr") or {}).get("head_sha")) if read_only
+                  else facts.get("local_head",facts.get("source_head") or (facts.get("pr") or {}).get("head_sha")))
+        if actual != source:issues.append("delivery_source_mismatch")
+    elif plan.get("delivery") is not None or plan.get("subject_delivery") is not None:
+        issues.append("delivery_registration_required")
     issues.extend(snapshot.get("collection_issues",[]))
     return dict(schema=1,task_id=plan.get("task_id"),status="blocked" if issues else "ready",
+                phase="dispatch",assurance="root_work",pending_sync=pending_sync,
+                local_head=git.get("head"),published_source_head=published_source_head,
                 issues=sorted(set(issues)),build_executor=plan.get("build_executor"),
                 source_head=git.get("head"),read_only=read_only,
                 preserved_dirty_count=len(dirty) if read_only and isinstance(dirty,list) else 0)
@@ -214,7 +247,7 @@ def package_requirements(repo):
     return reports
 
 
-def collect(plan, run=invoke, which=shutil.which):
+def collect(plan, run=invoke, which=shutil.which, *, task_context=None):
     validate_plan_schema(plan)
     repo=Path(plan["cwd"]).resolve()
     snap=dict(agent={},git={},tools={},packages=[],capabilities={},collection_issues=[])
@@ -235,6 +268,8 @@ def collect(plan, run=invoke, which=shutil.which):
     needed=set(plan.get("required_tools",[]))
     if needs_app_build(plan):needed.update(("swift","xcodegen","xcodebuild"))
     snap["tools"]={tool:which(tool) is not None for tool in needed}
+    if "delivery" in plan or "subject_delivery" in plan or task_context is not None:
+        collect_delivery(plan, snap, run, task_context)
     if plan.get("read_only") is True:
         subject=plan.get("subject",{})
         try:
@@ -266,17 +301,82 @@ def collect(plan, run=invoke, which=shutil.which):
     return snap
 
 
+def collect_delivery(plan, snapshot, run, task_context=None):
+    read_only=plan.get("read_only") is True
+    registration=plan.get("subject_delivery") if read_only else plan.get("delivery")
+    context=task_context
+    cwd=plan["subject"]["cwd"] if read_only else plan["cwd"]
+    head=plan["subject"]["head"] if read_only else plan["head"]
+    branch=(registration or {}).get("ticket_branch", plan.get("branch"))
+    try:
+        adapter=delivery.GitHubQuery(cwd,plan.get("repository",delivery.REPOSITORY),
+            branch=branch,head=head,pr=plan.get("pr"),registration=registration,run=run)
+        live=adapter("default_ref",adapter.repository)
+        trusted=delivery.accepted_from_git(cwd,live["sha"],run=run)
+        if trusted["status"]!="pass":raise ValueError()
+        verified=False
+        if context is not None:
+            state,task_id=context
+            resolved=delivery.resolve_registration(state,task_id,trusted["policy"],live)
+            if resolved is None or (registration is not None and registration!=resolved):raise ValueError()
+            registration=resolved
+            verified=delivery.text(resolved.get("continuation_of"))
+            adapter.registration=registration
+            adapter.branch=registration["ticket_branch"]
+            adapter.head=head
+        if registration is None:raise ValueError()
+        adapter.accepted=trusted["policy"]
+        gathered=delivery.collect(adapter.repository,query=adapter)
+        if gathered["status"]!="pass":raise ValueError()
+        snapshot["subject_delivery_facts" if read_only else "delivery_facts"]=gathered["facts"]
+        snapshot["accepted_delivery_policy"]=trusted["policy"]
+        snapshot["resolved_delivery"]=registration
+        snapshot["delivery_continuation_verified"]=verified
+        snapshot["accepted_delivery_commit"]=trusted["accepted_commit"]
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
+        snapshot["collection_issues"].append("delivery_collection_unavailable")
+
+
+def register_plan(payload, store, *, run=invoke):
+    state=store.load();metadata=payload["metadata"];source=metadata["source"]
+    adapter=delivery.GitHubQuery(source["cwd"],state["scope"]["repo"],branch=source["branch"],
+        head=metadata["head"],pr=metadata.get("pr"),run=run)
+    live=adapter("default_ref",adapter.repository)
+    trusted=delivery.accepted_from_git(source["cwd"],live["sha"],run=run)
+    if trusted["status"]!="pass":return delivery.at_phase(trusted,"register")
+    adapter.accepted=trusted["policy"]
+    result=delivery.plan_task(store,payload["task_id"],metadata,query=adapter,
+        accepted=trusted["policy"],predecessor=payload.get("predecessor"))
+    result["accepted_commit"]=trusted["accepted_commit"]
+    result["policy_sha256"]=trusted["policy_sha256"]
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--plan",type=Path,required=True)
+    group=p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--plan",type=Path)
+    group.add_argument("--register",type=Path)
+    p.add_argument("--store",type=Path)
     args=p.parse_args()
     try:
-        plan=json.loads(args.plan.read_text())
-        result=validate_snapshot(plan,collect(plan))
-    except (OSError,ValueError,TypeError,KeyError,AttributeError):
-        result=dict(schema=1,status="blocked",issues=["invalid_or_unreadable_plan"])
+        if args.register:
+            from runtime import RunStore
+            if args.store is None:raise ValueError()
+            result=register_plan(json.loads(args.register.read_text()),RunStore(args.store))
+        else:
+            plan=json.loads(args.plan.read_text())
+            context=None
+            if args.store is not None:
+                from runtime import RunStore
+                state=RunStore(args.store).load()
+                selected=plan.get("subject_task_id") if plan.get("read_only") is True else plan.get("task_id")
+                context=(state,selected)
+            result=validate_snapshot(plan,collect(plan,task_context=context))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,subprocess.SubprocessError):
+        result=delivery.receipt("blocked",["invalid_or_unreadable_plan"],"root_work",phase="register" if args.register else "dispatch")
     print(json.dumps(result,ensure_ascii=False,sort_keys=True))
-    return 0 if result["status"]=="ready" else 1
+    return 0 if result["status"] in {"ready","pass"} else 1
 
 
 if __name__=="__main__":raise SystemExit(main())
