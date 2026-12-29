@@ -111,7 +111,7 @@ def execute_dispatch(payload,store,owner,*,run=invoke,which=None,clock=time.mono
         if action["status"] in {"blocked","uncertain"}:return dict(state=action["status"],reason="reconciliation_required")
     try:
         brief=validate_payload(payload)
-        if not dry_run and action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
+        if store is not None and action["kind"]=="audit" and (payload.get("read_only") is not True or payload.get("write_set")!=[]):
             raise DispatchError("invalid_audit_mode")
     except DispatchError as error:
         if dry_run:raise
@@ -264,11 +264,11 @@ def main():
     args=parser.parse_args()
     try:
         payload=json.loads(args.payload.read_text())
-        if args.dry_run:store=None
-        else:
+        if args.store is not None:
             from runtime import RunStore
-            if args.store is None:raise DispatchError("store_required")
             store=RunStore(args.store)
+        elif args.dry_run:store=None
+        else:raise DispatchError("store_required")
         result=execute_dispatch(payload,store,args.owner,dry_run=args.dry_run)
     except (OSError,ValueError,KeyError,TypeError,AttributeError,subprocess.SubprocessError):
         result=dict(state="blocked",reason="dispatch_validation_failed")

@@ -193,9 +193,16 @@ class DispatchCLIRed(unittest.TestCase):
         good = self.cli(s, legal)
         self.assertEqual(good['result']['state'], 'ready')
         bad_head = copy.deepcopy(legal); bad_head['subject']['head'] = s.m0
-        guarded = self.cli(s, bad_head)
+        guarded = self.cli(s, bad_head, with_store=False)
         self.assertEqual(guarded['result']['state'], 'blocked')
         self.assertIn('delivery_source_mismatch', guarded['result']['preflight']['issues'])
+        bound_head = self.cli(s, bad_head)
+        self.assertEqual(bound_head['result']['state'], 'blocked')
+        self.assertEqual(bound_head['exit_code'], 1)
+        self.assertEqual(bound_head['inner_rejections'], ['action_payload_changed'])
+        self.assertNotIn('preflight', bound_head['result'])
+        self.assertTrue(bound_head['ledger_identical'])
+        self.assertEqual((bound_head['listener_delta'], bound_head['prompt_delta']), (0, 0))
         # Action/caller agree on a bad pointer; only the durable subject binding differs.
         bad_pointer = self.audit_payload(s, 'AUDIT-BAD-POINTER', subject_task='MISSING')
         preview = self.cli(s, bad_pointer)
