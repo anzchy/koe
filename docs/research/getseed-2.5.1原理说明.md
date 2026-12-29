@@ -233,9 +233,9 @@ body   (len 字节)
 
 - `getseed-cli/wifi_hotspot_probe.py`：认证 → 开热点 → 等待 → 关热点（只验证开/关，不下载）。
 - `getseed-cli/wifi_connect_probe.py`：开热点 → Mac 连 `GetSeed` → 验证取得 `192.168.0.2`（密码即此实测得出）。
-- 两者发送层白名单只放行开/关热点与状态查询；对时、下载、删除在**发出前**即被拒。
-- **待办**：把 §7.2 的 TCP 下载落地成 Mac 侧 `downloadWifi`，与 BLE 副本比对 SHA-256，
-  再测含开热点/切网开销的真实切换阈值（Issue #8 验收项）。
+- `getseed-cli/wifi_download_probe.py`：一次会话内 BLE 与 Wi-Fi **各下载同一录音并比对 SHA-256** —— §7.2 的 TCP 下载已落地（`download_over_wifi`），两副本逐字节一致且均解码为合法 Ogg 才算通过。
+- 前两者发送层白名单只放行开/关热点与状态查询；下载探针用基类（放行列表/下载/开热点，拦 `0x0041`/`0x0044`）。对时、删除、清空一律不发。
+- **待办**：在真卡上跑一次 `wifi_download_probe.py` 取得 SHA-256 一致的地面证据；再测含开热点(~8s)与切网/恢复开销的真实切换阈值（Issue #8 验收项）。
 
 ---
 
