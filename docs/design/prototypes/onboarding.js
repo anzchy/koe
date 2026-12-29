@@ -1,5 +1,7 @@
 // 自包含的场景链接使每张预览和新标签页都有相同起点。只使用固定演示数据。
 (() => {
+  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
+  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
   const query = new URLSearchParams(location.search);
   const scene = query.get('scene') || 'daily';
   const carried = window.koeDemoState;

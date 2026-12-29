@@ -1,5 +1,7 @@
 // koe · 原型共享控件。旅程和各页场景可直接从 file:// 打开。
 (function () {
+  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
+  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
   var root = document.documentElement;
   var RATES = ['0.75×', '1.0×', '1.25×', '1.5×', '2.0×'];
 

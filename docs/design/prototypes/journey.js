@@ -1,5 +1,7 @@
 // 地图与原型使用同一组场景地址。缩略图取固定状态，不沿用上次的窗口尺寸。
 (() => {
+  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
+  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
   const main = document.querySelector('main');
   const nav = document.querySelector('nav');
   const links = [...nav.querySelectorAll('a')];
