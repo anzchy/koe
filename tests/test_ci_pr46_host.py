@@ -159,7 +159,7 @@ class PR46ShellApplicabilityTests(unittest.TestCase):
             # inside this TemporaryDirectory, including its import closure.
             ci=root/'tools/ci';ci.mkdir(parents=True)
             for name in ('apple_ci.sh','verify_package_locks.py','replay_summary.py','verify_swift_execution.py',
-                         'native_package_graph.py','prepare_pr46_host.py'):
+                         'native_package_graph.py','prepare_pr46_host.py','ci_timing.py'):
                 (ci/name).write_bytes((root_repo/'tools/ci'/name).read_bytes())
             scripts=root/'.agents/skills/koe-delegator/scripts';scripts.mkdir(parents=True)
             for name in ('check.py','preflight.py'):

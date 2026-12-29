@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "rules": [
+    {"glob": "docs/adr/0001-no-automatic-clock-sync.md", "lanes": ["python"]},
+    {"glob": "docs/adr/0002-download-and-retention.md", "lanes": ["python"]},
+    {"glob": "docs/adr/0003-recording-identity.md", "lanes": ["python"]},
+    {"glob": "docs/adr/0004-serial-card-downloads.md", "lanes": ["python"]},
+    {"glob": "docs/adr/0005-swift-core-boundaries.md", "lanes": ["python"]},
+    {"glob": "docs/adr/0006-library-registration-and-recovery.md", "lanes": ["python"]}
+  ]
+}

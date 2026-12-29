@@ -26,7 +26,7 @@ MAX_LINES = 12000
 MAX_LINE_CHARS = 4096
 CHECKS = frozenset(('koekit-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
                    'native-app-build', 'contracts', 'command-safety', 'credentials',
-                   'swift-credentials', 'python-regressions', 'delegator-tests'))
+                   'swift-credentials', 'python-regressions', 'python-native-regressions', 'delegator-tests'))
 EXCEPTIONS = frozenset(('AssertionError', 'ImportError', 'ModuleNotFoundError', 'TypeError',
     'NameError', 'AttributeError', 'ValueError', 'KeyError', 'IndexError', 'OSError',
     'FileNotFoundError', 'PermissionError', 'RuntimeError', 'TimeoutError', 'SyntaxError',
@@ -422,7 +422,7 @@ def diagnose(repo, summary=DEFAULT_SUMMARY):
             else:
                 try:
                     log = managed.evidence_path(row['evidence'], 'LOG')
-                    records, clipped = parse_log(managed.read(log, MAX_LOG_BYTES, 'LOG'), index, name in ('python-regressions', 'delegator-tests'))
+                    records, clipped = parse_log(managed.read(log, MAX_LOG_BYTES, 'LOG'), index, name in ('python-regressions', 'python-native-regressions', 'delegator-tests'))
                 except DiagnosticFailure as error:
                     records, clipped = [dict(reason=error.code)], False
             result['failures'].append(dict(check=name, records=records))
@@ -714,9 +714,11 @@ def _create_bundle(repo, summary, *, failure, runner_environment, runner_os, run
         if not isinstance(source_head,str) or not re.fullmatch(r'[0-9a-f]{40}',source_head): raise DiagnosticFailure('BUNDLE_CONTEXT_UNSAFE')
         rows = []
         for name in BUNDLE_CHECKS:
-            selected = [row for row in value['checks'] if isinstance(row,dict) and row.get('name') == name and row.get('status') == 'failed']
+            aliases = (name, 'python-native-regressions') if name == 'python-regressions' else (name,)
+            selected = [row for row in value['checks'] if isinstance(row,dict) and row.get('name') in aliases and row.get('status') == 'failed']
             if len(selected) > 1: raise DiagnosticFailure('SUMMARY_INVALID')
-            rows.extend(selected)
+            # Keep the fixed upload allowlist and legacy local row support.
+            rows.extend(dict(row, name=name) for row in selected)
         if not rows: raise DiagnosticFailure('NO_ELIGIBLE_FAILED_LOGS')
         paths = selected_runner_paths(runner_paths)
         for path_value in paths.values():
