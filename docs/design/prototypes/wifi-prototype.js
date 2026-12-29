@@ -16,7 +16,7 @@
   ];
   const stages = { select:'选择录音，Wi-Fi 快传', controlWait:'先连接蓝牙', confirm:'确认本批切网', joining:'正在加入卡热点',
     transferring:'正在取回录音', verifying:'接收完成，正在校验', writing:'校验通过，正在写入录音库',
-    interrupted:'本条中断，已入库项保留', controlLost:'蓝牙连接中断，本批已暂停', refused:'已取消首次切网',
+    interrupted:'本条中断，已入库项保留', controlLost:'蓝牙连接中断，本批已暂停', refused:'已取消本批切网',
     joinFailed:'加入卡热点失败', validationFailed:'本条完整性校验未通过', writeFailed:'本机写入失败',
     registrationPending:'完整文件待核对登记', restoring:'本批已结束，自动尝试恢复网络', restoreFailed:'录音结果保留，网络尚未恢复',
     done:'本批已结束', fallbackConfirm:'确认仅本批使用蓝牙备用' };
@@ -36,16 +36,18 @@
   const batchSaved = () => state.batch.filter(id => state.batchSaved.has(id));
   const total = ids => recordings.filter(r => ids.includes(r.id)).reduce((n,r) => n+r.mb,0).toFixed(1);
   const canSelect = () => !state.locked;
+  const needsNetworkRestore = () => ['unconfirmed','changed'].includes(state.batchNetworkChange);
   const activePhases = ['joining','transferring','verifying','writing','interrupted','controlLost','joinFailed','validationFailed','writeFailed','registrationPending'];
   const button = (action,text,primary=false,disabled=false) => `<button id="wifi-action-${action}" type="button" class="btn${primary?' pri':''}" data-wifi-action="${action}"${disabled?' disabled':''}>${text}</button>`;
   function freezeBatch() {
     if (state.locked) return;
     state.batch = [...state.selected].filter(id => !state.completed.has(id) && !state.pendingReview.has(id));
     state.batchSaved = new Set(); state.locked = true; state.outcome = null;
+    state.batchStartNetwork = state.network; state.batchNetworkChange = 'unchanged'; state.localReview = false;
   }
   function applyScenario(scene) {
     state = { scenario:scene, view:'card', recordId:null, daily:scene==='daily', refreshed:false, phase:'select', control:true,
-      channel:'none', network:'original', internet:'unknown', hotspot:'closed', restore:'notNeeded', selected:new Set(['leaf','idea','draft']),
+      channel:'none', network:'original', batchStartNetwork:'original', batchNetworkChange:'unchanged', localReview:false, internet:'unknown', hotspot:'closed', restore:'notNeeded', selected:new Set(['leaf','idea','draft']),
       completed:new Set(), completedVia:{}, batch:[], batchSaved:new Set(), locked:false, current:null, attempted:new Set(),
       received:new Set(), receivedVia:{}, validated:new Set(), pendingReview:new Set(), itemResults:{}, fallbackConfirmed:false, fallbackFrom:null, fallbackContext:null,
       nextTransport:null, outcome:null, pauseFrom:null, manualGuide:false, playing:false,
@@ -58,10 +60,10 @@
     if (scene==='confirm') { state.phase='confirm'; return; }
     if (scene==='refused') { state.phase='refused'; state.locked=false; return; }
     if (scene==='joinFailed') { state.phase='joinFailed'; state.hotspot='unknown'; return; }
-    state.network='card'; state.hotspot='on'; state.restore='pending'; state.internet='unavailable'; state.channel='wifi';
+    state.batchNetworkChange='changed'; state.network='card'; state.hotspot='on'; state.restore='pending'; state.internet='unavailable'; state.channel='wifi';
     state.phase=scene;
-    if (scene==='joining') { state.network='switching'; state.hotspot='opening'; return; }
-    if (scene==='controlLostJoining') { state.pauseFrom='joining'; state.phase='controlLost'; state.control=false; state.network='switching'; state.hotspot='unknown'; return; }
+    if (scene==='joining') { state.batchNetworkChange='unconfirmed'; state.network='switching'; state.hotspot='opening'; return; }
+    if (scene==='controlLostJoining') { state.batchNetworkChange='unconfirmed'; state.pauseFrom='joining'; state.phase='controlLost'; state.control=false; state.network='switching'; state.hotspot='unknown'; return; }
     if (['transferring','verifying','writing'].includes(scene)) {
       state.attempted.add('leaf'); if (scene!=='transferring') {state.received.add('leaf');state.receivedVia.leaf='wifi';} if (scene==='writing') state.validated.add('leaf'); return;
     }
@@ -77,13 +79,13 @@
       state.completed.add('idea'); state.completedVia.idea='wifi'; state.batchSaved.add('idea'); state.current=null; state.outcome='completed';
       state.hotspot='closed'; state.phase='restoreFailed'; state.restore='failed'; state.network='unknown'; state.internet='unknown';
       if (scene==='saved') state.view='library';
-      if (scene==='library') { state.view='library'; state.phase='done'; state.network='original'; state.restore='restored'; }
+      if (scene==='library') { state.batchNetworkChange='resolved'; state.view='library'; state.phase='done'; state.network='original'; state.restore='restored'; }
       if (scene==='restoring') { state.phase='restoring'; state.network='card'; state.hotspot='closing'; state.restore='attempting'; }
-      if (scene==='hotspotCloseFailed') { state.hotspot='closeFailed'; state.phase='done'; state.network='original'; state.restore='restored'; }
-      if (scene==='manualNetwork') { state.network='other'; state.phase='done'; state.restore='restored'; }
+      if (scene==='hotspotCloseFailed') { state.batchNetworkChange='resolved'; state.hotspot='closeFailed'; state.phase='done'; state.network='original'; state.restore='restored'; }
+      if (scene==='manualNetwork') { state.batchNetworkChange='resolved'; state.network='other'; state.phase='done'; state.restore='restored'; }
     }
   }
-  function channelLabel() { return state.channel==='none' ? '录音文件：优先 Wi-Fi' : `录音文件：${state.channel==='wifi'?'Wi-Fi 主传输':'蓝牙备用（仅本批）'}`; }
+  function channelLabel() { if (state.localReview) return '本机核对/补登记（不传输文件）'; return state.channel==='none' ? '录音文件：优先 Wi-Fi' : `录音文件：${state.channel==='wifi'?'Wi-Fi 主传输':'蓝牙备用（仅本批）'}`; }
   function statusMessage() {
     const saved=`本批已入库 ${batchSaved().length}/${state.batch.length} 条；历史已入库 ${state.completed.size-batchSaved().length} 条。`;
     switch(state.phase) {
@@ -92,15 +94,15 @@
       case 'confirm': return [stages.confirm,`本批 ${remaining().length} 条、合成 ${total(remaining().map(r=>r.id))} MB。${state.network==='card'?'当前仍在卡热点；取消重试并不等于回到原网络。':'将临时加入录音卡网络（示例）。'}`];
       case 'joining': return [stages.joining,'尚未开始接收录音；可以随时停止并尝试恢复 Mac 网络。'];
       case 'transferring': return [`第 ${state.batch.indexOf(state.current)+1}/${state.batch.length} 条 · ${titleFor(state.current)}`,'正在接收，不是已保存。此处为模拟进度，没有实测速率或预计耗时。'];
-      case 'verifying': return [stages.verifying,`「${titleFor(state.current)}」已接收，但完整性尚未确认。中止校验不会把它计入库，接收件保留待核对。`];
+      case 'verifying': return [stages.verifying,`「${titleFor(state.current)}」已接收，但完整性尚未确认。中止校验不计入库；可在当前任务重新核验，停止后下次从零取回。`];
       case 'writing': return [stages.writing,'录音完整性已通过，但库登记尚未提交；只有模拟提交成功后才增加入库数。'];
       case 'interrupted': return [stages.interrupted,`${saved} 未完成项下次从零，不是断点续传。可以重试、明确改用蓝牙，或停止恢复网络。`];
-      case 'controlLost': return [stages.controlLost,`${saved} ${state.pauseFrom==='joining'?'加入热点尚未确认，未开始接收。':'当前未完成项保守暂停，不假设 Wi-Fi 可脱离蓝牙继续。'} 卡热点未确认关闭；Mac 恢复网络不需等待蓝牙。`];
+      case 'controlLost': return [stages.controlLost,`${saved} ${state.pauseFrom==='confirm'?'本批切网尚未同意，未开始接收；重连后返回确认。':state.pauseFrom==='joining'?'加入热点尚未确认，未开始接收。':'当前未完成项保守暂停，不假设 Wi-Fi 可脱离蓝牙继续。'} 卡热点：${hotspotNames[state.hotspot]}；Mac 恢复网络不需等待蓝牙。`];
       case 'joinFailed': return [stages.joinFailed,'热点未开启、系统拒绝或加入超时需分别核验；当前示例未确认热点关闭，不自动转蓝牙。'];
       case 'validationFailed': return [stages.validationFailed,`${saved} 本条已接收但校验失败，不能入库。这不是 Wi-Fi 中断；可重新核验保留文件，或停止后另行从零取回。`];
       case 'writeFailed': return [stages.writeFailed,`${saved} 完整文件已保留，问题在本机写入；不要求重新连 Wi-Fi。修复本机条件后可重试登记。`];
       case 'registrationPending': return [stages.registrationPending,`${saved} 提交结果尚未确认，不当成功或无文件。保留完整文件，先核对再决定是否补登记，避免重复下载。`];
-      case 'restoring': return [stages.restoring,`${saved} ${state.outcome==='stopped'?'已停止；未完成项不计入库，下次从零。':''} 现在独立尝试关闭卡热点和恢复 Mac 网络，结果分别确认。`];
+      case 'restoring': return [stages.restoring,`${saved} ${state.outcome==='stopped'?(state.pendingReview.size?'已停止；已校验的保留文件待本机核对/补登记，不默认重新下载。':'已停止；未完成项不计入库，下次从零。'):''} 现在独立尝试关闭卡热点和恢复 Mac 网络，结果分别确认。`];
       case 'restoreFailed': return [stages.restoreFailed,`${saved} Mac 网络恢复失败不改变录音结果。可手动换网、重新检查，或先查看录音；离开热点不代表互联网可达。`];
       case 'fallbackConfirm': return [stages.fallbackConfirm,`将取回 ${remaining().length} 条：${remaining().map(r=>r.title).join('、')}。${batchSaved().length} 条本批已保存不重传；只对这次剩余项生效，下批仍默认 Wi-Fi。`];
       case 'refused': return [stages.refused,'没有改变当前网络，也没有开始传输。可以重新选择 Wi-Fi，或明确用蓝牙取回本批。'];
@@ -110,25 +112,25 @@
   function networkStrip() {
     return `<div class="wifi-network-strip"><span>蓝牙连接：<b>${state.control?'已连接':'未连接'}</b></span><span>Mac：<b>${networkNames[state.network]}</b></span><span>卡热点：<b>${hotspotNames[state.hotspot]}</b></span><span>互联网：<b>${{unknown:'未确认',unavailable:'当前不可用（模拟）',available:'可达（模拟）'}[state.internet]}</b></span></div>`;
   }
-  const stopLabel=()=>state.phase==='verifying'?'中止校验并恢复网络（本条不入库）':'停止并恢复网络';
+  const stopLabel=()=>state.phase==='verifying'?(needsNetworkRestore()?'中止校验并恢复网络（本条不入库）':'中止校验并结束（本条不入库）'):(needsNetworkRestore()?'停止并恢复网络':'停止本批，保留当前连接');
   function actionMarkup() {
     const disabled=!state.control || !remaining().length;
     switch(state.phase) {
       case 'controlWait': return button('controlOn','连接并认证蓝牙（模拟）',true);
-      case 'confirm': return button('join','同意本批切网（模拟）',true,!state.control)+button('refuse',state.network==='original'?'不切网，保留原连接':'取消重试并恢复 Mac 网络');
+      case 'confirm': return button('join','同意本批切网（模拟）',true,!state.control)+button('refuse',!needsNetworkRestore()?'不切网，保留当前连接':'取消重试并恢复 Mac 网络');
       case 'joining': return button('joined','模拟已加入热点',true)+button('stop',stopLabel());
       case 'transferring': return button('transferDone','模拟接收完成',true)+button('stop',stopLabel());
       case 'verifying': return button('validated','模拟校验通过',true)+button('stop',stopLabel());
-      case 'writing': return button('committed','模拟提交入库成功',true)+button('stop','停止并恢复网络（登记待核对）');
-      case 'controlLost': return button('controlOn','重连蓝牙（模拟）',true)+button('stop','不等蓝牙，先恢复 Mac 网络');
-      case 'validationFailed': return button('revalidate','重新核验保留文件（模拟）',true)+button('stop','保留材料，停止并恢复网络');
-      case 'writeFailed': return button('retryWrite','本机条件已修复，重试登记（模拟）',true)+button('stop','保留文件，停止并恢复网络');
-      case 'registrationPending': return button('reviewCommitted','模拟核对：已提交入库',true)+button('retryWrite','模拟核对：未提交，补登记')+button('stop','保留文件，停止并恢复网络');
-      case 'restoring': return button('restored','模拟 Mac 回到原网络',true)+button('restoreFailed','模拟 Mac 恢复失败');
-      case 'restoreFailed': return button('restore','再次尝试恢复 Mac 网络',true)+button('manualGuide','手动网络设置指引')+button('manualOther','模拟已手动连接另一网络')+button('checkNetwork','重新检查（模拟）')+(state.nextTransport==='bluetooth'?button('fallbackUnrestored','网络未恢复，重新确认蓝牙备用'):button('abandon','稍后再传，保留恢复提醒'));
+      case 'writing': return button('committed','模拟提交入库成功',true)+button('stop',needsNetworkRestore()?'停止并恢复网络（登记待核对）':'停止本批（登记待核对）');
+      case 'controlLost': return button('controlOn','重连蓝牙（模拟）',true)+button('stop',needsNetworkRestore()?'不等蓝牙，先恢复 Mac 网络':'结束本批，保留当前连接');
+      case 'validationFailed': return button('revalidate','重新核验保留文件（模拟）',true)+button('stop',stopLabel());
+      case 'writeFailed': return button('retryWrite','本机条件已修复，重试登记（模拟）',true)+button('stop',stopLabel());
+      case 'registrationPending': return button('reviewCommitted','模拟核对：已提交入库',true)+button('retryWrite','模拟核对：未提交，补登记')+button('stop',stopLabel());
+      case 'restoring': return button('restored',`模拟 Mac 回到${networkNames[state.batchStartNetwork]}`,true)+button('restoreFailed','模拟 Mac 恢复失败');
+      case 'restoreFailed': return button('restore','再次尝试恢复 Mac 网络',true)+button('manualGuide','手动网络设置指引')+button('manualOther','模拟已手动连接另一网络')+button('checkNetwork','重新检查（模拟）')+(state.nextTransport==='bluetooth'?button('fallbackUnrestored','网络未恢复，重新确认蓝牙备用'):button('abandon',remaining().length?'稍后处理，结束本批':'稍后处理网络'));
       case 'fallbackConfirm': return button('cancelFallback','取消备用，返回任务')+button('confirmBluetooth',remaining().some(r=>state.attempted.has(r.id))?'确认：未完成项从零开始':'确认：开始蓝牙取回',false,!state.control);
-      case 'done': return (state.hotspot!=='closed'?(state.control?button('closeHotspot','再次尝试关闭卡热点'):button('controlOn','重连蓝牙以关闭卡热点（模拟）')):'')+button('newBatch','继续选择下一批',true)+button('library','查看已保存录音')+(state.internet!=='available'?button('checkInternet','模拟检查互联网可达'): '');
-      default: return button('wifi',state.phase==='select'?'Wi-Fi 快传':'重新尝试 Wi-Fi',true,disabled)+button('fallback','改用蓝牙备用…',false,disabled)+(state.locked || state.network!=='original'?button('stop',stopLabel()):'');
+      case 'done': return (needsNetworkRestore()?button('restore','主动再次恢复 Mac 网络')+button('manualOther','模拟已手动连接另一网络'):state.restore==='failed'?button('restore','主动再次恢复 Mac 网络'):'')+(state.hotspot!=='closed'?(state.control?button('closeHotspot','再次尝试关闭卡热点'):button('controlOn','重连蓝牙以关闭卡热点（模拟）')):'')+button('newBatch',needsNetworkRestore()?'先离开卡热点，再选下一批':'继续选择下一批',true,needsNetworkRestore())+button('library','查看已保存录音')+(['original','other'].includes(state.network)&&state.internet!=='available'?button('checkInternet','模拟检查互联网可达'): '');
+      default: return button('wifi',state.phase==='select'?'Wi-Fi 快传':'重新尝试 Wi-Fi',true,disabled)+button('fallback','改用蓝牙备用…',false,disabled)+(state.locked || needsNetworkRestore()?button('stop',stopLabel()):'');
     }
   }
   function recoveryNote() { return state.restore==='failed'?'<p class="wifi-warning">原网络尚未恢复；已入库录音仍可查看。</p>':''; }
@@ -153,14 +155,14 @@
     return `<div class="wifi-summary"><span>本批 <b>${batchIds().length}</b> 条 · 合成 ${total(batchIds())} MB</span><span>本批入库 <b>${batchSaved().length}</b> 条</span><span>历史入库 <b>${state.completed.size-batchSaved().length}</b> 条</span></div>`;
   }
   function phaseExtras() {
-    if (state.phase==='confirm') return `<div class="wifi-consent"><strong>${networkNames[state.network]} → 录音卡网络（示例）</strong><p>可能暂时无法上网，通话、远程连接与云同步可能中断。每批确认，不记住同意；结束后自动尝试恢复，不保证恢复时间或成功。</p></div>`;
-    if (state.phase==='fallbackConfirm') return `<div class="wifi-consent"><ul>${remaining().map(r=>`<li>${r.title} · ${state.attempted.has(r.id)?'中断项，从零重试':'首次取回，不称重试'}</li>`).join('')}</ul><p>仅本次生效，可能较慢，不改下批 Wi-Fi 优先。${state.fallbackContext==='afterRestoreFailure'?'此前恢复已失败。再次确认后仅用蓝牙取回以上未完成项；网络仍未恢复、热点不保证已关闭，互联网仍未确认。完成后仍会尝试恢复。':state.network==='card'||state.restore==='failed'?'网络尚未恢复；先尝试恢复，再开始已确认的蓝牙任务。恢复失败仍需再确认。':'无需切换 Mac 网络。'}</p></div>`;
+    if (state.phase==='confirm') return `<div class="wifi-consent"><strong>${networkNames[state.network]} → 录音卡网络（示例）</strong><p>可能暂时无法上网，通话、远程连接与云同步可能中断。每批确认，不记住同意；本批实际切网后才尝试恢复开始前的连接，不保证恢复时间或成功。</p></div>`;
+    if (state.phase==='fallbackConfirm') return `<div class="wifi-consent"><ul>${remaining().map(r=>`<li>${r.title} · ${state.attempted.has(r.id)?'中断项，从零重试':'首次取回，不称重试'}</li>`).join('')}</ul><p>仅本次生效，可能较慢，不改下批 Wi-Fi 优先。${state.fallbackContext==='afterRestoreFailure'?'此前恢复已失败。再次确认后仅用蓝牙取回以上未完成项；网络仍未恢复、热点不保证已关闭，互联网仍未确认。完成后仍会尝试恢复。':needsNetworkRestore()?'网络尚未恢复；先尝试恢复，再开始已确认的蓝牙任务。恢复失败仍需再确认。':'无需切换 Mac 网络。'}</p></div>`;
     if (state.manualGuide) return '<div class="wifi-consent"><strong>手动设置指引（仅页面示意）</strong><p>在 Mac 菜单栏 Wi-Fi 中选择可用网络，再回此页重新检查；也可以连接其他网络。这里不会打开系统设置或作答权限。</p></div>';
     return '';
   }
   function renderVariantA() {
     const [heading,note]=statusMessage();
-    return `<div class="wifi-layout-a"><section class="wifi-a-list"><div class="wifi-list-head"><b>卡上共 ${inventory().length} 条 · 待取回 ${inventory().filter(r=>!state.completed.has(r.id)&&!state.pendingReview.has(r.id)).length} 条</b><div>${button('selectAll','全选未入库',false,state.locked)}${button('clear','清空选择',false,state.locked)}</div><small>${state.locked?'本批已锁定，结束后再选':'开始前可调整本批范围'} · ${state.refreshNote}</small></div>${selectionList('a')}</section><section class="wifi-a-detail"><div class="wifi-phase-content"><div class="wifi-eyebrow">Wi-Fi 文件主传输 · 蓝牙发现/认证/热点控制</div><h2 id="wifi-phase-title" tabindex="-1">${heading}</h2>${summaryMarkup()}<p class="wifi-phase-copy">${note}</p>${progressMarkup()}${phaseExtras()}${recoveryNote()}${state.current?`<p class="wifi-muted">当前：${titleFor(state.current)} · 卡上原件不删、不上传。</p>`:''}</div><div class="wifi-action-shelf">${networkStrip()}<p class="wifi-muted">${state.lastNetworkCheck}</p><div class="wifi-actions ${state.phase==='select'?'wifi-initial-actions':''}">${actionMarkup()}</div><p class="wifi-muted">${state.locked?'已入库项保留；未完成项下次从零。':'快传需每批确认临时切网。'}</p></div></section></div>`;
+    return `<div class="wifi-layout-a"><section class="wifi-a-list"><div class="wifi-list-head"><b>卡上共 ${inventory().length} 条 · 待取回 ${inventory().filter(r=>!state.completed.has(r.id)&&!state.pendingReview.has(r.id)).length} 条</b><div>${button('selectAll','全选未入库',false,state.locked)}${button('clear','清空选择',false,state.locked)}</div><small>${state.locked?(state.phase==='done'?(needsNetworkRestore()?'本批已结束；保留网络提醒，可先查看录音':'本批已结束，可继续选择下一批'):'本批已锁定，结束后再选'):'开始前可调整本批范围'} · ${state.refreshNote}</small></div>${selectionList('a')}</section><section class="wifi-a-detail"><div class="wifi-phase-content"><div class="wifi-eyebrow">${channelLabel()} · 蓝牙发现/认证/热点控制</div><h2 id="wifi-phase-title" tabindex="-1">${heading}</h2>${summaryMarkup()}<p class="wifi-phase-copy">${note}</p>${progressMarkup()}${phaseExtras()}${recoveryNote()}${state.current?`<p class="wifi-muted">当前：${titleFor(state.current)} · 卡上原件不删、不上传。</p>`:''}</div><div class="wifi-action-shelf">${networkStrip()}<p class="wifi-muted">${state.lastNetworkCheck}</p><div class="wifi-actions ${state.phase==='select'?'wifi-initial-actions':''}">${actionMarkup()}</div><p class="wifi-muted">${state.locked?(!remaining().length?'本批全部已入库；网络提醒独立处理。':state.pendingReview.size?'已入库项保留；待登记文件只做本机核对，不默认重传。':'已入库项保留；未完成项下次从零。'):'快传需每批确认临时切网。'}</p></div></section></div>`;
   }
   function renderLibrary() {
     const ids=[...state.completed];
@@ -186,16 +188,25 @@
     state.attempted.add(state.current); state.receivedVia[state.current]=channel; state.itemResults[state.current]='本次从零接收中'; state.phase='transferring';
   }
   function beginRecovery(outcome) {
-    state.outcome=outcome; state.phase='restoring'; state.restore='attempting';
+    state.outcome=outcome;
+    state.nextTransport=outcome==='fallback' && state.fallbackConfirmed?'bluetooth':null;
+    // Local registration never starts another Mac network restoration.
+    if (state.localReview) { state.localReview=false; state.phase='done'; return; }
     if (state.hotspot!=='closed') state.hotspot=state.control?'closing':state.hotspot==='closeFailed'?'closeFailed':'unknown';
-    // Network identity stays as last observed until a separate simulated result.
-    // Mac restoration is deliberately NOT gated on Bluetooth.
-    state.nextTransport=outcome==='fallback'?'bluetooth':null;
+    if (!needsNetworkRestore()) {
+      state.phase='done'; // keep the actual connection and internet facts unchanged
+      if (state.nextTransport==='bluetooth' && remaining().length) beginTransfer('bluetooth');
+      return;
+    }
+    state.phase='restoring'; state.restore='attempting';
+    // Mac restoration is independent of BLE; no successful result is assumed.
   }
   function stopBatch() {
     if (state.current && !state.completed.has(state.current)) {
-      if (state.phase==='writing'||state.phase==='registrationPending') state.pendingReview.add(state.current);
-      state.itemResults[state.current]=state.received.has(state.current)?'已中止；接收文件保留待核对，未入库':'已停止；下次从零取回';
+      if (state.validated.has(state.current)) {
+        state.pendingReview.add(state.current);
+        state.itemResults[state.current]='完整且已校验；保留在本机补登记队列，未入库';
+      } else state.itemResults[state.current]=state.received.has(state.current)?'校验未完成或未通过，未入库；下次从零取回':'已停止；下次从零取回';
     }
     beginRecovery('stopped');
   }
@@ -203,20 +214,20 @@
     if (!state.current || !state.validated.has(state.current)) return;
     state.completed.add(state.current); state.completedVia[state.current]=state.receivedVia[state.current]||state.channel; state.batchSaved.add(state.current);
     state.pendingReview.delete(state.current); state.itemResults[state.current]='已校验且提交入库';
-    beginTransfer(state.channel); // last item enters recovery automatically
+    beginTransfer(state.channel); // last item ends the batch; restore only an outstanding network change
   }
   function networkResult(network) {
-    state.network=network; state.restore='restored'; state.internet='unknown'; state.lastNetworkCheck='只确认离开卡热点，未确认互联网'; state.manualGuide=false;
-    if (state.nextTransport==='bluetooth' && remaining().length) {
+    state.network=network; state.batchNetworkChange='resolved'; state.restore='restored'; state.internet='unknown'; state.lastNetworkCheck='只确认离开卡热点，未确认互联网'; state.manualGuide=false;
+    if (state.nextTransport==='bluetooth' && state.fallbackConfirmed && state.outcome==='fallback' && remaining().length) {
       if (state.control) beginTransfer('bluetooth'); else state.phase='controlLost';
     } else state.phase='done';
   }
   function act(action) {
     lastAction=action;
     if (action==='wifi') { if (!state.control || !remaining().length) return; freezeBatch(); state.fallbackConfirmed=false; state.fallbackContext=null; state.nextTransport=null; state.phase='confirm'; }
-    if (action==='join') { state.phase='joining'; state.pauseFrom=null; state.hotspot='opening'; state.network='switching'; state.internet='unknown'; state.restore='pending'; }
-    if (action==='refuse') { if (state.network==='original') { state.phase='refused'; state.locked=false; } else stopBatch(); }
-    if (action==='joined') { state.hotspot='on'; state.network='card'; state.internet='unavailable'; beginTransfer('wifi'); }
+    if (action==='join') { state.batchNetworkChange='unconfirmed'; state.phase='joining'; state.pauseFrom=null; state.hotspot='opening'; state.network='switching'; state.internet='unknown'; state.restore='pending'; }
+    if (action==='refuse') { if (!needsNetworkRestore()) { state.phase='refused'; state.locked=false; } else stopBatch(); }
+    if (action==='joined') { state.batchNetworkChange='changed'; state.hotspot='on'; state.network='card'; state.internet='unavailable'; beginTransfer('wifi'); }
     if (action==='joinFailed') { state.phase='joinFailed'; state.hotspot='unknown'; }
     if (action==='transferDone') { state.received.add(state.current); state.phase='verifying'; }
     if (action==='validated') { state.validated.add(state.current); state.phase='writing'; }
@@ -232,18 +243,24 @@
         && state.nextTransport==='bluetooth' && state.fallbackConfirmed ? 'afterRestoreFailure' : 'firstConfirmation';
       freezeBatch(); state.fallbackFrom=state.phase; state.fallbackReturnLocked=state.locked; state.phase='fallbackConfirm';
     }
-    if (action==='cancelFallback') { state.fallbackContext=null; state.phase=state.fallbackFrom||'select'; if (['select','refused'].includes(state.phase)) state.locked=false; }
+    if (action==='cancelFallback') {
+      const returnPhase=state.fallbackFrom||'select';
+      state.nextTransport=null; state.fallbackConfirmed=false; state.fallbackContext=null; state.fallbackFrom=null;
+      if (state.outcome==='fallback') state.outcome='stopped';
+      state.phase=returnPhase;
+      if (['select','refused'].includes(returnPhase)) { state.locked=false; if (!state.control) state.phase='controlWait'; }
+    }
     if (action==='confirmBluetooth') {
       const afterFailedRestore=state.fallbackContext==='afterRestoreFailure' && state.restore==='failed' && state.nextTransport==='bluetooth';
       state.fallbackConfirmed=true;
       state.fallbackContext=afterFailedRestore?'usedAfterRestoreFailure':'confirmed';
       if (afterFailedRestore) beginTransfer('bluetooth'); // explicit second consent; do not change network/hotspot/internet facts
-      else if (state.network==='card'||state.network==='switching') beginRecovery('fallback');
+      else if (needsNetworkRestore()) beginRecovery('fallback');
       else beginTransfer('bluetooth'); // explicitly confirmed; unknown network remains visibly unknown
     }
     if (action==='stop') stopBatch();
     if (action==='restore') beginRecovery(state.outcome==='fallback'?'fallback':state.outcome||'stopped');
-    if (action==='restored') networkResult('original');
+    if (action==='restored') networkResult(state.batchStartNetwork);
     if (action==='restoreFailed') { state.phase='restoreFailed'; state.restore='failed'; state.internet='unknown'; }
     if (action==='hotspotClosed'&&state.control) state.hotspot='closed';
     if (action==='hotspotCloseFailed') state.hotspot='closeFailed';
@@ -252,7 +269,11 @@
     if (action==='manualOther') networkResult('other');
     if (action==='checkNetwork') { state.lastNetworkCheck=state.network==='card'?'仍在卡热点，尚未恢复':state.network==='other'||state.network==='original'?'已离开卡热点；互联网未确认':'当前网络未知；请先手动选择网络'; }
     if (action==='checkInternet') { if (['original','other'].includes(state.network)) { state.internet='available'; state.lastNetworkCheck='互联网可达（纯模拟，无探测请求）'; } }
-    if (action==='abandon') { beginRecovery('stopped'); state.manualGuide=true; }
+    if (action==='abandon') {
+      state.nextTransport=null; state.fallbackConfirmed=false; state.fallbackContext=null;
+      if (state.outcome==='fallback') state.outcome='stopped';
+      state.phase='done'; state.manualGuide=true; // defer recovery without changing its failed result or completed outcome
+    }
     if (action==='controlOff') {
       state.control=false;
       if (['joining','transferring','verifying','writing','interrupted','confirm'].includes(state.phase)) { state.pauseFrom=state.phase; if(state.phase==='writing')state.pendingReview.add(state.current); state.phase='controlLost'; if (state.hotspot!=='closed') state.hotspot='unknown'; }
@@ -261,10 +282,12 @@
     }
     if (action==='controlOn') {
       state.control=true;
-      if (state.phase==='controlLost') state.phase=state.pauseFrom==='joining'?'joinFailed':state.pauseFrom==='writing'?'registrationPending':'interrupted';
+      if (state.phase==='controlLost') state.phase=state.pauseFrom==='confirm'?'confirm':state.pauseFrom==='joining'?'joinFailed':state.pauseFrom==='writing'?'registrationPending':'interrupted';
       else if (state.phase==='controlWait') state.phase='select';
     }
     if (action==='newBatch') {
+      if (needsNetworkRestore()) return;
+      state.batchStartNetwork=state.network; state.batchNetworkChange='unchanged'; state.localReview=false;
       state.locked=false; state.batch=[]; state.batchSaved=new Set(); state.current=null; state.channel='none'; state.phase=state.control?'select':'controlWait'; state.fallbackConfirmed=false; state.fallbackContext=null; state.nextTransport=null; state.outcome=null;
       state.selected=new Set(inventory().filter(r=>!state.completed.has(r.id)&&!state.pendingReview.has(r.id)).map(r=>r.id));
     }
@@ -315,7 +338,7 @@
     view.dataset.variant=variant;
     view.innerHTML=state.view==='library'?renderLibrary():state.view==='record'?renderRecord():state.view==='settings'?renderSettings():renderVariantA();
     const [heading,note]=statusMessage();
-    const message=`${heading} · 本批入库 ${batchSaved().length}/${batchIds().length} · Mac：${networkNames[state.network]} · 卡热点：${hotspotNames[state.hotspot]} · 互联网：${state.internet==='available'?'可达（模拟）':'未确认可达'}`;
+    const message=`${heading} · ${channelLabel()} · 本批入库 ${batchSaved().length}/${batchIds().length} · Mac：${networkNames[state.network]} · 卡热点：${hotspotNames[state.hotspot]} · 互联网：${state.internet==='available'?'可达（模拟）':'未确认可达'}`;
     document.querySelector('#wifi-global-message').textContent=message;
     document.querySelector('#wifi-global-stop').hidden=!activePhases.includes(state.phase);
     document.querySelector('#wifi-refresh').disabled=state.locked;
@@ -346,7 +369,7 @@
   }
   document.addEventListener('click',e=>{
     const record=e.target.closest('[data-open-record],[data-review-record]');
-    if(record) { if(record.disabled)return; const before=state.view; if(record.dataset.openRecord){state.recordId=record.dataset.openRecord;state.view='record';} else {state.current=record.dataset.reviewRecord;state.batch=[state.current];state.batchSaved=new Set();state.locked=true;state.phase='registrationPending';state.view='card';} render({user:true,viewChanged:before!==state.view}); return; }
+    if(record) { if(record.disabled)return; const before=state.view; if(record.dataset.openRecord){state.recordId=record.dataset.openRecord;state.view='record';} else {state.current=record.dataset.reviewRecord;if(!needsNetworkRestore()){state.batchStartNetwork=state.network;state.batchNetworkChange='unchanged';}state.localReview=true;state.nextTransport=null;state.fallbackConfirmed=false;state.fallbackContext=null;state.batch=[state.current];state.batchSaved=new Set();state.locked=true;state.phase='registrationPending';state.view='card';} render({user:true,viewChanged:before!==state.view}); return; }
     const target=e.target.closest('[data-wifi-action]'); if(!target||target.disabled)return;
     e.preventDefault();
     dispatchAction(target.dataset.wifiAction,!target.closest('.wifi-design'));
