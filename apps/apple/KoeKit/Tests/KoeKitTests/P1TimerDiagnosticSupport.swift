@@ -54,6 +54,60 @@ struct TimerDiagnosticRound: Codable, Sendable {
     let milliseconds: [String: Int]
     let droppedEvents: Int
 }
+
+/// One machine-readable line on standard output. It starts on a new line so
+/// unfinished output from another test cannot hide its fixed prefix.
+func timerDiagnosticPrint(_ prefix: String, _ value: some Encodable) {
+    let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+    guard let data = try? encoder.encode(value) else { return }
+    print("\n" + prefix + " " + String(decoding: data, as: UTF8.self))
+}
+var timerDiagnosticSeconds: Int {
+    min(max(ProcessInfo.processInfo.environment["KOE_TIMER_DIAGNOSTIC_SECONDS"].flatMap { Int($0) } ?? 0, 0), 180)
+}
+
+/// Steps the existing retry/skip control had already completed.
+enum TimerDiagnosticControlStep: String, Codable { case firstReportSeen, verifierHeld, operationThrew, operationFinished }
+/// Fixed names only; an unlisted error is `otherError`, never its description.
+enum TimerDiagnosticControlError: String, Codable {
+    case none, invalidSize, invalidTransfer, invalidOgg, missingCompletion, stalled, completionTimeout
+    case storageFailure, cancelled, staleAttempt, sendUnconfirmed, reselectRequired, stateUnknown, busy, invalidOrder
+    case watchdog, cancellation, otherError
+    init(_ error: (any Error)?) {
+        switch error {
+        case nil: self = .none
+        case is DownloadTestTimeout: self = .watchdog
+        case is CancellationError: self = .cancellation
+        case let issue as DownloadIssue:
+            switch issue {
+            case .invalidSize: self = .invalidSize
+            case .invalidTransfer: self = .invalidTransfer
+            case .invalidOgg: self = .invalidOgg
+            case .missingCompletion: self = .missingCompletion
+            case .stalled: self = .stalled
+            case .completionTimeout: self = .completionTimeout
+            case .storageFailure: self = .storageFailure
+            case .cancelled: self = .cancelled
+            case .staleAttempt: self = .staleAttempt
+            case .sendUnconfirmed: self = .sendUnconfirmed
+            case .reselectRequired: self = .reselectRequired
+            case .stateUnknown: self = .stateUnknown
+            case .busy: self = .busy
+            case .invalidOrder: self = .invalidOrder
+            }
+        default: self = .otherError
+        }
+    }
+}
+private struct TimerDiagnosticControlLine: Codable {
+    let schema: Int, firstRetries: Bool, step: TimerDiagnosticControlStep, error: TimerDiagnosticControlError
+}
+/// Off unless diagnostics were requested. Synchronous, and reads only values the
+/// caller already has, so it adds no suspension point to the test.
+func timerDiagnosticControlTap(_ firstRetries: Bool, _ step: TimerDiagnosticControlStep, _ error: (any Error)? = nil) {
+    guard timerDiagnosticSeconds > 0 else { return }
+    timerDiagnosticPrint("KOE_TIMER_CONTROL", TimerDiagnosticControlLine(schema: 1, firstRetries: firstRetries, step: step, error: .init(error)))
+}
 func timerDiagnosticMilliseconds(_ value: Duration) -> Int { Int(value / .milliseconds(1)) }
 
 /// Same calls, same order and same watchdog as
@@ -72,7 +126,9 @@ func timerDiagnosticRound(_ round: Int) async throws -> TimerDiagnosticRound {
     let history = await queue.failureHistory(for: id)
     var times: [String: Int] = [:]
     for stage in TimerDiagnosticStage.allCases {
-        let logical: Duration? = [.sleepEntered, .sleepReturned, .sleepCancelled].contains(stage) ? .seconds(10) : nil
+        // A clock read of ten seconds is the queue's own deadline check, not
+        // the earlier read made while the transfer was starting.
+        let logical: Duration? = [.sleepEntered, .sleepReturned, .sleepCancelled, .clockRead].contains(stage) ? .seconds(10) : nil
         if let time = recorder.firstTime(stage, logical: logical) { times[stage.rawValue] = timerDiagnosticMilliseconds(time) }
     }
     let result = TimerDiagnosticRound(round: round, timedOut: timedOut,

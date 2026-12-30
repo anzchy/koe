@@ -57,14 +57,23 @@ private actor DownloadR1GateSource: DownloadSource {
         _ = try await queue.enqueue(downloadRequest(name: "second"))
         try await queue.start(); await wire.fail(on: wire.attempts()[0])
         try await downloadEventually { await queue.report(for: id) != nil }
+        // CI60-TAP-BEGIN
+        timerDiagnosticControlTap(firstRetries, .firstReportSeen)
+        // CI60-TAP-END
         await source.holdVerification()
         let operation = Task { if firstRetries { try await queue.retry(id) } else { try await queue.skip(id) } }
         try await downloadEventually { await source.isWaiting() }
+        // CI60-TAP-BEGIN
+        timerDiagnosticControlTap(firstRetries, .verifierHeld)
+        // CI60-TAP-END
         if firstRetries { await #expect(throws: DownloadIssue.busy) { try await queue.skip(id) } }
         else { await #expect(throws: DownloadIssue.busy) { try await queue.retry(id) } }
         #expect(await wire.attempts().count == 1)
         await source.release()
-        do { try await operation.value } catch { Issue.record("first recovery operation lost ownership") }
+        do { try await operation.value } catch { /*CI60-TAP-BEGIN*/timerDiagnosticControlTap(firstRetries, .operationThrew, error); /*CI60-TAP-END*/Issue.record("first recovery operation lost ownership") }
+        // CI60-TAP-BEGIN
+        timerDiagnosticControlTap(firstRetries, .operationFinished)
+        // CI60-TAP-END
         #expect(await wire.begunRequests().map(\.entry.originalName) == (firstRetries ? ["first", "first"] : ["first", "second"]))
         await queue.shutdown()
     }

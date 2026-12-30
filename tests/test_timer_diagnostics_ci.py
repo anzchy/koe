@@ -1,0 +1,394 @@
+"""Safety and honesty checks for the issue #60 evidence runner. No Swift is run here."""
+import contextlib
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools/ci'))
+import run_timer_diagnostics as runner
+
+HEAD = 'a' * 40
+CANARY = 'synthetic-private-canary'
+METHOD = 'retryAndSkipAreMutuallyExclusiveBeforeSuspending'
+CONTROL_FILE = ROOT / 'apps/apple/KoeKit/Tests/KoeKitTests/DownloadR1ControlTests.swift'
+METHODS, FILES = runner.source_index(ROOT)
+INVENTORY = {('KoeKitTests.' + suite, 'example%d()' % n) for n, suite in enumerate(runner.REQUIRED_SUITES)} | {('KoeStoreTests.StoreSuite', 'store()')}
+
+
+def probe(**changes):
+    value = dict(schema=2, settings=dict(seconds=60, held=0, width=3), occupied=0, rounds=9, timeouts=0, unreported=0, slowestMs=12,
+        executor=dict(submitted=9, started=9, over1s=0, over5s=0, maxDelayMs=4, maxChildren=2),
+        retained=[dict(round=1, timedOut=False, reportedLater=False, failureCount=1, onlyStalled=True, attempts=1, droppedEvents=0,
+                       milliseconds=dict(sleepEntered=1, clockRead=2, reportObserved=3))])
+    value.update(changes)
+    return value
+
+
+def controls():
+    return [dict(schema=1, firstRetries=flag, step=step, error='none')
+            for flag in (True, False) for step in ('firstReportSeen', 'verifierHeld', 'operationFinished')]
+
+
+def lines(prefix, values):
+    return ''.join('\n' + prefix + ' ' + (v if isinstance(v, str) else json.dumps(v)) + '\n' for v in values)
+
+
+def output(probes=None, taps=None, issues=(), products=1, failed=False):
+    count = len(INVENTORY)
+    text = lines('KOE_TIMER_DIAGNOSTIC', [probe()] if probes is None else probes)
+    text += lines('KOE_TIMER_CONTROL', controls() if taps is None else taps)
+    body = '◇ Test run started.\n' + text + ''.join(line + '\n' for line in issues)
+    end = ('✘ Test run with %d tests in 5 suites failed after 1.0 seconds with %d issues.\n' % (count, len(issues)) if failed
+           else '✔ Test run with %d tests in 5 suites passed after 1.0 seconds.\n' % count)
+    return body + end + ('◇ Test run started.\n✔ Test run with 1 test in 1 suite passed after 1.0 seconds.\n' if products == 2 else '')
+
+
+def xml(names=None, failing=()):
+    names = sorted(INVENTORY) if names is None else names
+    cases = ''.join('<testcase classname="%s" name="%s">%s</testcase>' % (c, n, '<failure/>' if n in failing else '') for c, n in names)
+    return '<testsuites><testsuite tests="%d" failures="%d">%s</testsuite></testsuites>' % (len(names), len(failing), cases)
+
+
+class RoundCase(unittest.TestCase):
+    def read(self, stdout=None, *, exit_code=0, report=None, stderr=b'', reason='NONE', summary=None):
+        stdout = output() if stdout is None else stdout
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp).resolve()
+            (directory / 'stdout').write_bytes(stdout if isinstance(stdout, bytes) else stdout.encode())
+            (directory / 'stderr').write_bytes(stderr)
+            (directory / 'xunit').mkdir()
+            (directory / 'xunit/execution.xml').write_text(xml() if report is None else report)
+            row = runner.blank_round(1)
+            row.update(started=True, exitCode=exit_code, reason=reason)
+            empty = dict(available=False, truncated=False, records=[])
+            runner.read_round(row, ROOT, directory, directory / 'xunit', HEAD, INVENTORY, METHODS, FILES,
+                              summarise=lambda *_: summary or empty)
+        self.document(row)  # everything a round can produce must satisfy the closed schema
+        self.assertNotIn(CANARY, json.dumps(row))
+        return row
+
+    def document(self, *rows, status='RUNNING'):
+        report = dict(schema=1, issue=60, environment='local', rootCause='UNKNOWN', status=status, setupReason='NONE',
+            checkoutHead=HEAD, sourceHead=None, macOS='26.7.3', xcode='26.6', swift='6.3.3', buildSystem='default',
+            plannedRounds=3, probeSeconds=60, inventory=len(INVENTORY),
+            rounds=[*rows, *(runner.blank_round(n + 1) for n in range(len(rows), 3))])
+        runner.check_report(report, METHODS, FILES)
+        return report
+
+
+class RoundTests(RoundCase):
+    def test_complete_round_passes(self):
+        row = self.read()
+        self.assertTrue(row['passed'], row)
+        self.assertEqual((row['products'], row['executed'], row['reason']), (1, len(INVENTORY), 'NONE'))
+
+    def test_two_products_never_pass(self):
+        row = self.read(output(products=2))
+        self.assertEqual(row['products'], 2)
+        self.assertFalse(row['passed'])
+        self.assertEqual(row['reason'], 'NOT_VERIFIED')
+
+    def test_missing_or_unexpected_method_never_passes(self):
+        names = sorted(INVENTORY)
+        for changed in (names[1:], names[1:] + [('KoeKitTests.Other', 'other()')], names + [names[0]], []):
+            with self.subTest(count=len(changed)):
+                self.assertFalse(self.read(report=xml(changed))['passed'])
+
+    def test_missing_duplicate_or_damaged_evidence_never_passes(self):
+        cut = json.dumps(probe())[:-9]
+        for probes, state in (([], 'MISSING'), ([probe(), probe()], 'DUPLICATE'), ([cut], 'INVALID'), ([cut + 'warning: x'], 'INVALID')):
+            with self.subTest(state=state):
+                row = self.read(output(probes=probes))
+                self.assertEqual(row['probeState'], state)
+                self.assertIsNone(row['probe'])
+                self.assertFalse(row['passed'])
+        self.assertFalse(self.read(output(taps=controls()[1:]))['passed'])
+        self.assertFalse(self.read(output(taps=[]))['passed'])
+
+    def test_exit_status_alone_cannot_pass_or_hide_a_failure(self):
+        self.assertFalse(self.read(exit_code=1)['passed'])
+        self.assertFalse(self.read(output(failed=True), exit_code=0)['passed'])
+        self.assertFalse(self.read(output(probes=[probe(timeouts=1)]))['passed'])
+        self.assertFalse(self.read(reason='DEADLINE', exit_code=None)['passed'])
+
+    def test_oversized_output_never_passes(self):
+        row = self.read(stderr=b'x\n' * (600 * 1024))
+        self.assertTrue(row['outputTruncated'])
+        self.assertFalse(row['passed'])
+
+    def test_invalid_utf8_never_passes_or_escapes(self):
+        row = self.read(output().encode() + b'\xff' + CANARY.encode())
+        self.assertFalse(row['passed'])
+        self.assertFalse(self.read(output().encode().replace(b'"slowestMs": 12', b'"slowestMs": "\xff"'))['passed'])
+
+
+class IssueTests(RoundCase):
+    def issue(self, detail, *, arguments=' with 1 argument firstRetries → true', line=50, file='DownloadR1ControlTests.swift', method=METHOD):
+        return '✘ Test %s(firstRetries:) recorded an issue%s at %s:%d:6: %s' % (method, arguments, file, line, detail)
+
+    def test_parameterised_timeout_is_told_apart_from_an_assertion(self):
+        rows = [self.issue('Caught error: DownloadTestTimeout()'), self.issue('Expectation failed: ' + CANARY, line=74),
+                self.issue('Caught error: ' + CANARY), self.issue('Issue recorded', line=72),
+                self.issue('Caught error: DownloadTestTimeout()', arguments='')]
+        row = self.read(output(issues=rows, failed=True), exit_code=1)
+        self.assertEqual([(i['kind'], i['caught'], i['parameterised']) for i in row['issues']],
+            [('caughtError', 'DownloadTestTimeout', True), ('expectation', 'NONE', True), ('caughtError', 'OTHER', True),
+             ('recorded', 'NONE', True), ('caughtError', 'DownloadTestTimeout', False)])
+        self.assertTrue(row['issuesComplete'])
+        self.assertEqual(row['reason'], 'TESTS_FAILED')
+
+    def test_unknown_names_and_locations_are_counted_not_copied(self):
+        rows = [self.issue('Issue recorded', method='x' + CANARY.replace('-', '')), self.issue('Issue recorded', file='Unknown.swift'),
+                self.issue('Issue recorded', line=99999), '✘ Test "' + CANARY + '" recorded an issue at /private/' + CANARY + '.swift:1:1: x']
+        row = self.read(output(issues=rows, failed=True), exit_code=1)
+        self.assertEqual((row['issues'], row['issuesUnparsed'], row['issuesComplete']), ([], 4, False))
+
+    def test_a_lost_issue_line_is_reported_as_incomplete(self):
+        text = output(issues=[self.issue('Issue recorded')], failed=True).replace('with 1 issues', 'with 7 issues')
+        row = self.read(text, exit_code=1)
+        self.assertEqual(row['issuesReported'], 7)
+        self.assertFalse(row['issuesComplete'])
+
+    def test_shared_summary_keeps_only_closed_names(self):
+        value = dict(schema=1, checkout_head=HEAD, status='available', reason='OK', truncated=True, failures=[dict(check='koekit-tests', records=[
+            dict(reason='SWIFT_ISSUE', test_id=METHOD, issue_kind='unknown', source=dict(basename=CANARY, line=1)),
+            dict(reason='SWIFT_ISSUE', test_id=CANARY, issue_kind=CANARY, exception=CANARY), dict(reason=CANARY)])])
+        done = subprocess.CompletedProcess([], 0, stdout=json.dumps(value).encode())
+        out = runner.read_summary(ROOT, Path('unused'), HEAD, 1, METHODS, run=lambda *a, **k: done)
+        self.assertTrue(out['truncated'])
+        self.assertEqual(out['records'], [dict(reason='SWIFT_ISSUE', method=METHOD, kind='unknown'), dict(reason='SWIFT_ISSUE')])
+        self.assertFalse(runner.read_summary(ROOT, Path('unused'), HEAD, 1, METHODS,
+            run=lambda *a, **k: subprocess.CompletedProcess([], 1, stdout=CANARY.encode()))['available'])
+
+
+class SchemaTests(RoundCase):
+    def test_probe_rejects_everything_outside_the_schema(self):
+        def nested(path, value):
+            out = copy.deepcopy(probe())
+            target = out
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            return out
+        bad = [nested(['path'], '/private/' + CANARY), nested(['settings', 'argv'], CANARY), nested(['executor', 'id'], CANARY),
+               nested(['retained', 0, 'title'], CANARY), nested(['retained', 0, 'stageAtWatchdog'], CANARY),
+               nested(['retained', 0, 'milliseconds', CANARY], 1), nested(['rounds'], '9'), nested(['rounds'], True), nested(['rounds'], 1.5),
+               nested(['timeouts'], -1), nested(['timeouts'], 10 ** 12), nested(['schema'], 1), nested(['settings', 'held'], 1),
+               nested(['settings', 'seconds'], 30), nested(['occupied'], 1), nested(['retained'], probe()['retained'] * 33)]
+        missing = probe()
+        del missing['timeouts']
+        for value in [*bad, missing, '[]', 'null', '{"schema":2,"schema":2}', 'NaN', '[' * 5000]:
+            with self.subTest(kind=str(value)[:30]):
+                row = self.read(output(probes=[value]))
+                self.assertEqual((row['probeState'], row['probe']), ('INVALID', None))
+
+    def test_control_line_rejects_unknown_content(self):
+        for change in (dict(step=CANARY), dict(error=CANARY), dict(extra=CANARY), dict(firstRetries=1), dict(schema=2)):
+            row = self.read(output(taps=[dict(controls()[0], **change), *controls()[1:]]))
+            self.assertEqual((row['controlState'], row['control']), ('INVALID', []))
+        self.assertFalse(self.read(output(taps=[*controls(), dict(controls()[0], step='operationThrew', error='busy')]))['passed'])
+
+    def test_marker_inside_other_output_invalidates_the_evidence(self):
+        for extra in ('x KOE_TIMER_DIAGNOSTIC {}\n', 'KOE_TIMER_DIAGNOSTIC{}\n', 'KOE_TIMER_DIAGNOSTIC {} KOE_TIMER_DIAGNOSTIC {}\n'):
+            self.assertEqual(self.read(extra + output())['probeState'], 'INVALID')
+
+    def test_report_rejects_injected_content_and_false_passes(self):
+        good = self.document(self.read())
+        for path, value in ((['note'], CANARY), (['rootCause'], 'FIXED'), (['macOS'], CANARY), (['checkoutHead'], CANARY),
+                            (['rounds', 0, 'failedMethods'], [CANARY]), (['rounds', 0, 'failedMethods'], ['notAMethodHere']),
+                            (['rounds', 0, 'reason'], CANARY), (['rounds', 0, 'probe', 'path'], CANARY), (['rounds', 1, 'passed'], True),
+                            (['status'], 'ALL_ROUNDS_PASSED'), (['plannedRounds'], 1), (['rounds'], good['rounds'][:2]),
+                            (['rounds'], [good['rounds'][0]] * 3)):
+            changed = copy.deepcopy(good)
+            target = changed
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(runner.Unsafe):
+                runner.check_report(changed, METHODS, FILES)
+
+    def test_upload_gate_accepts_only_the_canonical_report(self):
+        data = runner.check_report(self.document(self.read()), METHODS, FILES)
+        for name, content, extra, accepted in ((runner.REPORT_NAME, data, None, True), (runner.REPORT_NAME, data, 'raw.log', False),
+                (runner.REPORT_NAME, data + CANARY.encode(), None, False), (runner.REPORT_NAME, data.replace(b'\n', b' \n', 1), None, False),
+                (runner.REPORT_NAME, data.replace(b'UNKNOWN', b'\xff\xffKNOWN'), None, False), ('other.json', data, None, False)):
+            with tempfile.TemporaryDirectory() as temp:
+                (Path(temp) / name).write_bytes(content)
+                if extra:
+                    (Path(temp) / extra).write_text(CANARY)
+                if accepted:
+                    runner.validate(ROOT, Path(temp))
+                else:
+                    with self.assertRaises(runner.Unsafe):
+                        runner.validate(ROOT, Path(temp))
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / runner.REPORT_NAME).symlink_to(CONTROL_FILE)
+            with self.assertRaises(runner.Unsafe):
+                runner.validate(ROOT, Path(temp))
+
+
+class SessionTests(RoundCase):
+    def session(self, results, *, setup=None):
+        """Drives the real run loop; only preparation and Swift are replaced."""
+        calls = []
+
+        def prepare(session):
+            if setup:
+                raise runner.SetupFailure(setup)
+            session.report['checkoutHead'] = HEAD
+
+        def one(session, row):
+            calls.append(row['round'])
+            row.update(dict(copy.deepcopy(results[len(calls) - 1]), round=row['round']))
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(runner.Session, 'prepare', prepare), \
+                mock.patch.object(runner.Session, 'round', one), contextlib.redirect_stdout(io.StringIO()):
+            output_folder = Path(temp) / 'safe'
+            output_folder.mkdir()
+            code = runner.Session(ROOT, output_folder, target=False, expected_head=None, source_head=None).run()
+            value = runner.validate(ROOT, output_folder)
+        return code, calls, value
+
+    def test_every_round_runs_and_one_failure_fails_the_command(self):
+        good, bad = self.read(), self.read(output(failed=True), exit_code=1)
+        for results in ([bad, good, good], [good, bad, good], [good, good, bad]):
+            code, calls, value = self.session(results)
+            self.assertEqual((code, calls, value['status']), (1, [1, 2, 3], 'ROUND_FAILED'))
+
+    def test_missing_evidence_fails_without_being_called_a_test_failure(self):
+        code, _, value = self.session([self.read(), self.read(output(probes=[])), self.read()])
+        self.assertEqual((code, value['status']), (1, 'EVIDENCE_INCOMPLETE'))
+
+    def test_all_passing_is_still_not_a_diagnosis(self):
+        code, _, value = self.session([self.read()] * 3)
+        self.assertEqual((code, value['status'], value['rootCause']), (0, 'ALL_ROUNDS_PASSED', 'UNKNOWN'))
+
+    def test_setup_failure_stops_and_keeps_the_unrun_reason(self):
+        code, calls, value = self.session([], setup='KOEKIT_BUILD')
+        self.assertEqual((code, calls, value['status'], value['setupReason']), (78, [], 'SETUP_FAILED', 'KOEKIT_BUILD'))
+        self.assertEqual([row['reason'] for row in value['rounds']], ['NOT_RUN'] * 3)
+
+    def test_interrupted_run_keeps_earlier_rounds(self):
+        stopped = dict(runner.blank_round(2), started=True, reason='INTERRUPTED')
+        code, calls, value = self.session([self.read(), stopped])
+        self.assertEqual((code, calls, value['status']), (1, [1, 2], 'EVIDENCE_INCOMPLETE'))
+        self.assertTrue(value['rounds'][0]['passed'])
+
+    def test_output_folder_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(['run', '--output', temp]), 1)
+            self.assertEqual(os.listdir(temp), [])
+
+
+class ProcessTests(unittest.TestCase):
+    def execute(self, source, **options):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        result = runner.execute([sys.executable, '-c', source], cwd=directory, env=dict(PATH=os.environ['PATH']), directory=directory,
+                                **dict(dict(deadline=20), **options))
+        return result, directory
+
+    def test_exit_status_and_streams_are_kept_apart(self):
+        (code, reason, _, leftover), directory = self.execute('import sys;print("a");print("b",file=sys.stderr);sys.exit(3)')
+        self.assertEqual((code, reason, leftover), (3, 'NONE', 0))
+        self.assertEqual(((directory / 'stdout').read_text(), (directory / 'stderr').read_text()), ('a\n', 'b\n'))
+
+    def test_deadline_ends_grandchildren_in_other_process_groups_only(self):
+        bystander = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'], start_new_session=True)
+        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        child = ('import subprocess,sys,time,os;p=subprocess.Popen([sys.executable,"-c","import signal,time;'
+                 'signal.signal(signal.SIGTERM,signal.SIG_IGN);print(1,flush=True);time.sleep(60)"],stdout=subprocess.PIPE,preexec_fn=lambda:os.setpgid(0,0));'
+                 'p.stdout.readline();print(p.pid,flush=True);time.sleep(60)')
+        (code, reason, _, leftover), directory = self.execute(child, deadline=2)
+        self.assertEqual((code, reason, leftover), (None, 'DEADLINE', 1))
+        grandchild = int((directory / 'stdout').read_text())
+        for _ in range(50):
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(grandchild)], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith('Z'):
+                break
+            time.sleep(0.1)
+        self.assertTrue(not state or state.startswith('Z'), 'grandchild survived')
+        self.assertIsNone(bystander.poll())
+
+    def test_output_is_bounded(self):
+        (_, reason, _, _), _ = self.execute('import time\nwhile True: print("x"*4096,flush=True)', limit=64 * 1024)
+        self.assertEqual(reason, 'OUTPUT_LIMIT')
+
+    def test_interrupt_is_recorded_after_cleanup(self):
+        with mock.patch.object(runner.time, 'sleep', side_effect=[KeyboardInterrupt] + [None] * 100):
+            (code, reason, _, _), _ = self.execute('import time;time.sleep(60)')
+        self.assertEqual((code, reason), (None, 'INTERRUPTED'))
+
+
+class EnvironmentTests(unittest.TestCase):
+    def test_only_the_probe_length_is_added(self):
+        dirty = dict(PATH='/usr/bin:/bin', HOME='/' + CANARY, GITHUB_TOKEN=CANARY, KOE_TIMER_DIAGNOSTIC_HOLD='2',
+                     KOE_TIMER_DIAGNOSTIC_SECONDS='1', TMPDIR='/' + CANARY, LANG=CANARY)
+        with mock.patch.dict(os.environ, dirty, clear=True):
+            base = runner.base_environment(Path('/scratch'))
+        self.assertEqual(set(base), {'PATH', 'TMPDIR', 'MACOSX_DEPLOYMENT_TARGET', 'CLANG_MODULE_CACHE_PATH', 'SWIFTPM_MODULECACHE_OVERRIDE'})
+        self.assertNotIn(CANARY, json.dumps(base))
+        added = runner.round_environment(base, Path('/round'))
+        self.assertEqual(set(added) - set(base), {'KOE_TIMER_DIAGNOSTIC_SECONDS'})
+        self.assertEqual(added['KOE_TIMER_DIAGNOSTIC_SECONDS'], '60')
+
+    def test_build_system_choice(self):
+        for swift, expected in (('6.3.3', []), ('6.4.4', ['--build-system', 'native']), ('6.10', ['--build-system', 'native'])):
+            self.assertEqual(runner.swift_options(swift), expected)
+
+    def test_inventory_is_strict(self):
+        good = b'Build complete!\nKoeKitTests.A/one(x:)\nKoeStoreTests.B/two()\n'
+        self.assertEqual(len(runner.read_inventory(good)), 2)
+        for bad in (b'KoeKitTests.A/one()\n', good + b'KoeStoreTests.B/two()\n', good + b'KoeKitTests.A/' + CANARY.encode() + b'\n', b''):
+            with self.assertRaises(runner.SetupFailure):
+                runner.read_inventory(bad)
+
+
+class SourceTests(unittest.TestCase):
+    def test_removing_the_marked_tap_restores_the_original_control(self):
+        text = CONTROL_FILE.read_text()
+        start, end = text.index('func ' + METHOD), text.index('func switchCannotReorderQueueWhileRetryOwnsVerification')
+        self.assertEqual(text.count('CI60-TAP-BEGIN'), text[start:end].count('CI60-TAP-BEGIN'))
+        blocks = re.findall(r'(?ms)^        // CI60-TAP-BEGIN\n(.*?)^        // CI60-TAP-END\n|/\*CI60-TAP-BEGIN\*/(.*?)/\*CI60-TAP-END\*/', text)
+        self.assertEqual(len(blocks), 4)
+        for block in blocks:
+            self.assertRegex(''.join(block), r'^ *timerDiagnosticControlTap\(firstRetries, \.[a-zA-Z]+(?:, error)?\)(?:; |\n)$')
+        bare = re.sub(r'(?ms)^        // CI60-TAP-BEGIN\n.*?^        // CI60-TAP-END\n|/\*CI60-TAP-BEGIN\*/.*?/\*CI60-TAP-END\*/', '', text)
+        self.assertNotIn('CI60', bare)
+        import hashlib
+        self.assertEqual(hashlib.sha256(bare.encode()).hexdigest(), '28c3dcaa4f5cf219de2113290f15acaba0b43f957b9086cddddc4ebb2338c71f')
+
+    def test_workflow_cannot_hide_a_failure_or_publish_raw_output(self):
+        workflow = json.loads((ROOT / '.github/workflows/koe-timer-diagnostics.yml').read_text())
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        self.assertEqual(set(workflow['on']), {'pull_request', 'workflow_dispatch'})
+        self.assertNotIn('secrets', json.dumps(workflow))
+        job, = workflow['jobs'].values()
+        self.assertEqual(job['runs-on'], 'macos-26')
+        self.assertNotIn('permissions', job)
+        steps = job['steps']
+        for step in [job, *steps]:
+            self.assertNotIn('continue-on-error', step)
+            self.assertNotIn('||', step.get('run', ''))
+        self.assertIs(steps[0]['with']['persist-credentials'], False)
+        uploads = [s for s in steps if 'upload-artifact' in s.get('uses', '')]
+        self.assertEqual([s['with']['path'] for s in uploads], ['.koe-evidence/ci60-safe/' + runner.REPORT_NAME])
+        self.assertIn("steps.safe.outcome == 'success'", uploads[0]['if'])
+        self.assertEqual([s.get('id') for s in steps if 'if' in s], ['safe', None])
+        collect = next(s for s in steps if ' run --output' in s.get('run', ''))
+        self.assertNotIn('--local', collect['run'])
+        self.assertNotIn('HOLD', json.dumps(workflow))
+
+
+if __name__ == '__main__':
+    unittest.main()

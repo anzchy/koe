@@ -13,12 +13,9 @@ import Darwin
 private struct TimerDiagnosticSettings: Codable {
     let seconds: Int, held: Int, width: Int
     static func current() -> Self {
-        func value(_ name: String, _ range: ClosedRange<Int>) -> Int {
-            let requested = ProcessInfo.processInfo.environment["KOE_TIMER_DIAGNOSTIC_" + name].flatMap { Int($0) } ?? 0
-            return min(max(requested, range.lowerBound), range.upperBound)
-        }
         let width = ProcessInfo.processInfo.activeProcessorCount
-        return Self(seconds: value("SECONDS", 0...180), held: value("HOLD", 0...max(0, width - 1)), width: width)
+        let hold = ProcessInfo.processInfo.environment["KOE_TIMER_DIAGNOSTIC_HOLD"].flatMap { Int($0) } ?? 0
+        return Self(seconds: timerDiagnosticSeconds, held: min(max(hold, 0), max(0, width - 1)), width: width)
     }
 }
 
@@ -69,7 +66,7 @@ private final class TimerDiagnosticHold: Sendable {
 }
 
 private struct TimerDiagnosticReport: Codable {
-    let schema: Int, settings: TimerDiagnosticSettings, occupied: Int, rounds: Int, timeouts: Int, slowestMs: Int
+    let schema: Int, settings: TimerDiagnosticSettings, occupied: Int, rounds: Int, timeouts: Int, unreported: Int, slowestMs: Int
     let executor: TimerDiagnosticExecutorProbe.Summary
     let retained: [TimerDiagnosticRound]
 }
@@ -81,23 +78,23 @@ private struct TimerDiagnosticReport: Codable {
         defer { hold.end() }
         probe.start()
         let end = ContinuousClock.now.advanced(by: .seconds(settings.seconds))
-        var rounds = 0, timeouts = 0, slowest = 0, wrong = 0, retained: [TimerDiagnosticRound] = []
+        var rounds = 0, timeouts = 0, unreported = 0, slowest = 0, wrong = 0, retained: [TimerDiagnosticRound] = []
         repeat {
             rounds += 1
             let result = try await timerDiagnosticRound(rounds)
             if result.timedOut { timeouts += 1 }
             if !result.onlyStalled || result.attempts != 1 { wrong += 1 }
-            let time = result.milliseconds[TimerDiagnosticStage.reportObserved.rawValue] ?? .max
+            let time = result.milliseconds[TimerDiagnosticStage.reportObserved.rawValue] ?? 0
+            if result.milliseconds[TimerDiagnosticStage.reportObserved.rawValue] == nil { unreported += 1 }
             // Every timeout is kept, plus each new slowest round, up to a bound.
             if (result.timedOut || time > slowest), retained.count < 32 { retained.append(result) }
             slowest = max(slowest, time)
             if settings.seconds > 0 { try await ContinuousClock().sleep(for: .milliseconds(20)) }
         } while ContinuousClock.now < end
-        let report = TimerDiagnosticReport(schema: 1, settings: settings, occupied: hold.occupied, rounds: rounds,
-            timeouts: timeouts, slowestMs: slowest, executor: probe.stop(), retained: retained)
+        let report = TimerDiagnosticReport(schema: 2, settings: settings, occupied: hold.occupied, rounds: rounds,
+            timeouts: timeouts, unreported: unreported, slowestMs: slowest, executor: probe.stop(), retained: retained)
         if settings.seconds > 0 || timeouts > 0 {
-            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
-            print("KOE_TIMER_DIAGNOSTIC " + String(decoding: try encoder.encode(report), as: UTF8.self))
+            timerDiagnosticPrint("KOE_TIMER_DIAGNOSTIC", report)
         }
         #expect(timeouts == 0, "original five second watchdog expired")
         #expect(wrong == 0)
