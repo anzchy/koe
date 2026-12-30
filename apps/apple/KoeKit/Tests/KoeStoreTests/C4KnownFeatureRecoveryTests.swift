@@ -28,14 +28,14 @@ import Testing
         if stage == 3 { try await prepareC5(fixture) }
         return fixture
     }
-    private func ledger(_ fixture: C5RetentionFixture) throws -> String {
-        try fixture.sql("""
+    private func ledger(_ fixture: C5RetentionFixture) async throws -> String {
+        try await fixture.sql("""
             SELECT group_concat(identifier) FROM
                 (SELECT identifier FROM business_migrations ORDER BY sequence)
             """)
     }
-    private func c4Tables(_ database: URL) throws -> String {
-        try c7SQLite(database, """
+    private func c4Tables(_ database: URL) async throws -> String {
+        try await c7SQLite(database, """
             SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'c4_task_%'
             """)
     }
@@ -49,13 +49,13 @@ import Testing
         try await activateC4(fixture)
         // The newest backup is the state just before C4, read by another SQLite.
         let number = stage == 3 ? 2 : 1, saved = fixture.backup(number)
-        #expect(try c7SQLite(saved, "PRAGMA integrity_check") == "ok")
-        #expect(try c4Tables(saved) == "0")
-        #expect(try fixture.facts(at: saved) == fixture.expectedFacts)
+        #expect(try await c7SQLite(saved, "PRAGMA integrity_check") == "ok")
+        #expect(try await c4Tables(saved) == "0")
+        #expect(try await fixture.facts(at: saved) == fixture.expectedFacts)
         // An independent reopen and the shorter C5 entry point both accept C4.
         try await prepareC5(fixture)
-        #expect(try ledger(fixture) == c4Ledger)
-        #expect(try c4Tables(fixture.layout.databaseLocation) == "4")
+        #expect(try await ledger(fixture) == c4Ledger)
+        #expect(try await c4Tables(fixture.layout.databaseLocation) == "4")
         let before = try C7Untouched(fixture)
         let report = await LibraryRecovery.inspect(fixture.root)
         #expect(report.condition == .ready)
@@ -66,7 +66,7 @@ import Testing
         #expect(report.verifiedBackups == expected)
         let after = try C7Untouched(fixture)
         #expect(after == before)
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
     }
 
     // Backup 3 already contains C4; backup 2 is the C5 state just before it.
@@ -83,16 +83,16 @@ import Testing
         #expect(damaged.verifiedBackups.map(\.number) == [3, 2, 1])
         let receipt = try await LibraryRecovery.restore(fixture.root, backup: number)
         #expect(receipt.restored.number == number)
-        #expect(try ledger(fixture) == (number == 3 ? c4Ledger : c5Ledger))
+        #expect(try await ledger(fixture) == (number == 3 ? c4Ledger : c5Ledger))
         let restored = await LibraryRecovery.inspect(fixture.root)
         #expect(restored.condition == .ready)
         let opened = await c7OpenIssue(fixture)
         #expect(opened == nil)
         // Opening does not install C4 into the older backup; prepare() does.
-        #expect(try c4Tables(fixture.layout.databaseLocation) == (number == 3 ? "4" : "0"))
+        #expect(try await c4Tables(fixture.layout.databaseLocation) == (number == 3 ? "4" : "0"))
         try await activateC4(fixture)
-        #expect(try ledger(fixture) == c4Ledger)
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await ledger(fixture) == c4Ledger)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
 
@@ -110,8 +110,8 @@ import Testing
         try await prepareC5(fixture)
         let upgraded = await LibraryRecovery.inspect(fixture.root)
         #expect(upgraded.condition == .ready)
-        #expect(try ledger(fixture) == c5Ledger)
-        #expect(try c4Tables(fixture.layout.databaseLocation) == "0")
+        #expect(try await ledger(fixture) == c5Ledger)
+        #expect(try await c4Tables(fixture.layout.databaseLocation) == "0")
     }
 
     // Control: an installed C4 row never excuses a schema that fails its check.
@@ -123,23 +123,23 @@ import Testing
         var openIssue = StoreIssue.storageUnavailable
         switch fault {
         case "future":
-            try c7EditIntact(fixture, futureRows)
+            try await c7EditIntact(fixture, futureRows)
             condition = .futureVersion; openIssue = .unsupportedVersion
         case "column":
-            try c7EditIntact(fixture, "ALTER TABLE c4_task_batches ADD COLUMN unexpected TEXT")
+            try await c7EditIntact(fixture, "ALTER TABLE c4_task_batches ADD COLUMN unexpected TEXT")
         case "table":
-            try c7EditIntact(fixture, "DROP TABLE c4_task_checkpoints")
+            try await c7EditIntact(fixture, "DROP TABLE c4_task_checkpoints")
         case "checksum":
-            try c7EditIntact(fixture, wrongChecksum)
+            try await c7EditIntact(fixture, wrongChecksum)
             openIssue = .operationConflict
         case "ledger":
-            try c7EditIntact(fixture, "DELETE FROM business_migrations WHERE sequence=4")
+            try await c7EditIntact(fixture, "DELETE FROM business_migrations WHERE sequence=4")
         case "page":
-            try fixture.damagePage(of: "c4_task_batches")
+            try await fixture.damagePage(of: "c4_task_batches")
             condition = .damaged
         default:
             let other = UUID().uuidString.lowercased()
-            try c7EditIntact(fixture, "UPDATE library_header SET library_id='\(other)'")
+            try await c7EditIntact(fixture, "UPDATE library_header SET library_id='\(other)'")
             condition = .identityMismatch; openIssue = .rootIdentityMismatch
         }
         let before = try C7Untouched(fixture)
@@ -163,7 +163,7 @@ import Testing
     func alteredC4BackupIsNeitherOfferedNorRestored(future: Bool) async throws {
         let fixture = try await library(stage: 3)
         try await activateC4(fixture)
-        try c7EditIntact(fixture, future ? futureRows : wrongChecksum)
+        try await c7EditIntact(fixture, future ? futureRows : wrongChecksum)
         let captured = try c7CaptureCurrentState(fixture)
         try #require(captured.number == 3)
         try damage(fixture)
