@@ -61,12 +61,12 @@ private enum RetentionC2Abort: Error { case inspection }
         #expect(history?.assessment.outcome == .downloadSucceededCardAnomalous)
         #expect(try await reopened.recording(fixture.registration.recordingID)?.registration == fixture.registration)
         await reopened.close()
-        let reader = try fixture.run("queryExisting", attemptID: fixture.registration.attemptID)
+        let reader = try await fixture.run("queryExisting", attemptID: fixture.registration.attemptID)
         #expect(reader.code == 0 && reader.reply?.status == "found")
         #expect(reader.reply?.history?.record == fixture.linkedRecord())
         #expect(reader.reply?.history?.observations == rows + [later])
         #expect(reader.reply?.history?.assessment.outcome == .downloadSucceededCardAnomalous)
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_observations);") == "1|1|3")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_observations);") == "1|1|3")
         #expect(try Data(contentsOf: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value)) == fixture.bytes)
     }
 
@@ -107,7 +107,7 @@ private enum RetentionC2Abort: Error { case inspection }
         #expect(try await store.history(for: fixture.registration.attemptID) == nil)
         #expect(try await library.registration(for: fixture.registration.operationID) == nil)
         await library.close()
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "0|0|0")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "0|0|0")
         #expect(try Data(contentsOf: path) == fixture.bytes)
     }
 }

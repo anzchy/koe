@@ -1,0 +1,81 @@
+{
+  "name": "Koe timer diagnostics (issue 60)",
+  "on": {
+    "pull_request": {
+      "paths": [
+        ".github/workflows/koe-timer-diagnostics.yml",
+        "tools/ci/run_timer_diagnostics.py",
+        "tests/test_timer_diagnostics_ci.py",
+        "apps/apple/KoeKit/Sources/KoeTestSupport/TimerDiagnosticSupport.swift",
+        "apps/apple/KoeKit/Tests/KoeKitTests/P1TimerDiagnostic*.swift",
+        "apps/apple/KoeKit/Tests/KoeKitTests/DownloadR1ControlTests.swift"
+      ]
+    },
+    "workflow_dispatch": {}
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "koe-timer-diagnostics-${{ github.ref }}",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "timer-diagnostics": {
+      "name": "Three fixed timer evidence rounds",
+      "runs-on": "macos-26",
+      "timeout-minutes": 75,
+      "env": {
+        "PYTHONDONTWRITEBYTECODE": "1"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "actions/setup-python@v5",
+          "with": {
+            "python-version": "3.12"
+          }
+        },
+        {
+          "run": "bash tools/ci/apple_ci.sh check-macos"
+        },
+        {
+          "run": "python -m unittest discover -s tests -p test_timer_diagnostics_ci.py -v"
+        },
+        {
+          "name": "Collect three rounds",
+          "env": {
+            "SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
+          },
+          "run": "python -B tools/ci/run_timer_diagnostics.py run --output .koe-evidence/ci60-safe --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
+        },
+        {
+          "id": "safe",
+          "name": "Check the report is safe to publish",
+          "if": "${{ always() }}",
+          "env": {
+            "SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
+          },
+          "run": "python -B tools/ci/run_timer_diagnostics.py validate --output .koe-evidence/ci60-safe --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
+        },
+        {
+          "name": "Upload only the checked report",
+          "if": "${{ always() && steps.safe.outcome == 'success' }}",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "ci60-timer-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": ".koe-evidence/ci60-safe/ci60-timer-diagnostics.json",
+            "include-hidden-files": true,
+            "if-no-files-found": "error",
+            "retention-days": 14
+          }
+        }
+      ]
+    }
+  }
+}

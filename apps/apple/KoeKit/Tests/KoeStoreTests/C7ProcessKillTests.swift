@@ -91,8 +91,8 @@ private enum C7Child {
         try await c7Upgrade(fixture)
         #expect(await LibraryRecovery.inspect(fixture.root).condition == .ready)
         #expect(await LibraryRecovery.inspect(fixture.root).verifiedBackups.count == 1)
-        #expect(try fixture.facts() == fixture.expectedFacts)
-        #expect(try fixture.sql("PRAGMA integrity_check") == "ok")
+        #expect(try await fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.sql("PRAGMA integrity_check") == "ok")
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
 
@@ -115,9 +115,9 @@ private enum C7Child {
         let report = await LibraryRecovery.inspect(fixture.root)
         #expect(report.condition == (scenario == "replaced" ? .upgradeAvailable : .damaged))
         if scenario != "replaced" { _ = try await LibraryRecovery.restore(fixture.root, backup: 1) }
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.state.appendingPathComponent("damaged/damaged-000001.sqlite")) == damaged)
-        #expect(try fixture.facts(at: fixture.backup(1)) == fixture.expectedFacts)
+        #expect(try await fixture.facts(at: fixture.backup(1)) == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
 }

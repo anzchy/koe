@@ -13,11 +13,11 @@ private struct C7Injected: Error {}
         try await c7Upgrade(fixture)
         return fixture
     }
-    private func damage(_ fixture: C5RetentionFixture, _ kind: String) throws {
+    private func damage(_ fixture: C5RetentionFixture, _ kind: String) async throws {
         switch kind {
         case "header": try fixture.overwrite(0, Data(repeating: 0xA5, count: 4096))
-        case "page": try fixture.damagePage(of: "source_candidate_metadata")
-        case "table": try fixture.damagePage(of: "logical_recordings")
+        case "page": try await fixture.damagePage(of: "source_candidate_metadata")
+        case "table": try await fixture.damagePage(of: "logical_recordings")
         case "truncated":
             let file = try FileHandle(forWritingTo: fixture.layout.databaseLocation)
             try file.truncate(atOffset: 6000); try file.close()
@@ -31,9 +31,9 @@ private struct C7Injected: Error {}
     func futureVersionsAreReportedAndNothingIsWritten(kind: String) async throws {
         let fixture = try await upgraded()
         switch kind {
-        case "format": try fixture.edit("PRAGMA user_version=2")
-        case "header": try fixture.edit("UPDATE library_header SET schema_version=2")
-        default: try fixture.edit("INSERT INTO business_migrations VALUES('synthetic.unknown','Synthetic',4,'\(String(repeating: "b", count: 64))')")
+        case "format": try await fixture.edit("PRAGMA user_version=2")
+        case "header": try await fixture.edit("UPDATE library_header SET schema_version=2")
+        default: try await fixture.edit("INSERT INTO business_migrations VALUES('synthetic.unknown','Synthetic',4,'\(String(repeating: "b", count: 64))')")
         }
         let before = try Data(contentsOf: fixture.layout.databaseLocation), names = fixture.names(fixture.state)
         #expect(await c7Issue { _ = try await KoeLibrary.open(.openExisting(fixture.root)) } == .unsupportedVersion)
@@ -50,7 +50,7 @@ private struct C7Injected: Error {}
     @Test(arguments: ["header", "page", "table", "truncated", "emptied"])
     func damagedLibraryIsPreservedThenRestoredFromItsVerifiedBackup(kind: String) async throws {
         let fixture = try await upgraded()
-        try damage(fixture, kind)
+        try await damage(fixture, kind)
         let damaged = try Data(contentsOf: fixture.layout.databaseLocation), names = fixture.names(fixture.state)
         for _ in 0..<2 {
             let report = await LibraryRecovery.inspect(fixture.root)
@@ -62,29 +62,29 @@ private struct C7Injected: Error {}
         let receipt = try await LibraryRecovery.restore(fixture.root, backup: 1)
         #expect(receipt == LibraryRestoreReceipt(restored: .init(number: 1, appliedSequence: 1, recordingCount: 1), preservedDamagedNumber: 1))
         #expect(try Data(contentsOf: fixture.state.appendingPathComponent("damaged/damaged-000001.sqlite")) == damaged)
-        #expect(try fixture.sql("PRAGMA integrity_check") == "ok")
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.sql("PRAGMA integrity_check") == "ok")
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
         // Restored to the old schema, so it upgrades again and other processes
         // can use it. A second restore of a healthy library is refused.
         try await c7Upgrade(fixture)
         let attempt = fixture.registration.attemptID
-        #expect(try fixture.run("writeExisting", record: fixture.linkedRecord(), attemptID: attempt).code == 0)
-        #expect(try fixture.run("queryExisting", attemptID: attempt).reply?.history?.record == fixture.linkedRecord())
+        #expect(try await fixture.run("writeExisting", record: fixture.linkedRecord(), attemptID: attempt).code == 0)
+        #expect(try await fixture.run("queryExisting", attemptID: attempt).reply?.history?.record == fixture.linkedRecord())
         #expect(await c7Issue { _ = try await LibraryRecovery.restore(fixture.root, backup: 1) } == .operationConflict)
     }
 
     @Test(arguments: [LibraryRestoreStep.damagedCopyPreserved, .destinationEmptied, .databaseReplaced])
     func interruptedRestoreCanBeRepeatedWithoutLosingAnything(at failing: LibraryRestoreStep) async throws {
         let fixture = try await upgraded()
-        try damage(fixture, "header")
+        try await damage(fixture, "header")
         let damaged = try Data(contentsOf: fixture.layout.databaseLocation)
         #expect(await c7Issue { _ = try LibraryRecovery.restore(fixture.root, backup: 1) { if $0 == failing { throw C7Injected() } } } == .storageUnavailable)
         if failing != .databaseReplaced {
             #expect(await LibraryRecovery.inspect(fixture.root).condition == .damaged)
             _ = try await LibraryRecovery.restore(fixture.root, backup: 1)
         }
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.state.appendingPathComponent("damaged/damaged-000001.sqlite")) == damaged)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
@@ -92,7 +92,7 @@ private struct C7Injected: Error {}
     @Test(arguments: ["backup", "manifest", "missing"])
     func unverifiableBackupIsNeitherOfferedNorRestored(fault: String) async throws {
         let fixture = try await upgraded()
-        try damage(fixture, "header")
+        try await damage(fixture, "header")
         switch fault {
         case "backup":
             let file = try FileHandle(forWritingTo: fixture.backup(1)); try file.seek(toOffset: 5000); try file.write(contentsOf: Data([1, 2, 3])); try file.close()
@@ -128,7 +128,7 @@ private struct C7Injected: Error {}
 
     @Test func reportsCarryOnlyWhitelistedValues() async throws {
         let fixture = try await upgraded()
-        try damage(fixture, "page")
+        try await damage(fixture, "page")
         let data = try JSONEncoder().encode(await LibraryRecovery.inspect(fixture.root))
         let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(object.keys) == ["version", "condition", "verifiedBackups", "steps"])
