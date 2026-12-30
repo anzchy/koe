@@ -68,7 +68,7 @@ private func c4LifecyclePolicy(_ f: PR46Fixture, _ batch: BatchID) -> DownloadRe
         let f = try await PR46Fixture.make(), batch = BatchID(), stable = [ItemID(), ItemID()]
         let store = TaskJournalStore(library: f.library), journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library), batchID: batch)
         let source = C4DurableSource(root: f.reference, stableItem: stable[0], bytes: f.bytes)
-        let settled = AsyncStream<Bool>.makeStream(), gate = PR46Gate()
+        let settled = AsyncStream<Bool?>.makeStream(), gate = PR46Gate()
         defer { settled.continuation.finish() }
         let probe = DownloadPublicationProbe(asynchronous: { phase, context in
             if phase == .queueSettled { settled.continuation.yield(context.automaticContinuationPlanned); await gate.hold() }
@@ -84,9 +84,10 @@ private func c4LifecyclePolicy(_ f: PR46Fixture, _ batch: BatchID) -> DownloadRe
         let report = try await c4DurableFinished(stream)
         guard case .saved(let copy) = report.download else { throw PR46SetupFailure.incompleteControl }
         var iterator = settled.stream.makeAsyncIterator()
-        let planned = await iterator.next()
+        let witnessed: Bool? = try #require(await iterator.next())
+        let planned: Bool = try #require(witnessed)
         #expect(planned == false)
-        #expect(report.registration?.state == .registered)
+        #expect(report.registration?.state == ManagedRegistrationState.registered)
         #expect(try Data(contentsOf: copy.location) == f.bytes)
         #expect(await queue.failureHistory(for: first).contains(.storageFailure))
         let history = try #require(try await store.history(for: batch))

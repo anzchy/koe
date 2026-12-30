@@ -169,3 +169,11 @@ Root 已在真实工程编译 Store、含 C4 reader 的既有 RetentionProcessHa
 上述候选和 7 个安全方法均 **NOT_RUN**，原 7 durable 与旧 63 亦未在本轮复跑；不声称 GREEN。Root 先实际编译，按固定断言运行原 7、旧 63，再跑新 7 安全方法；新行为若出现真实失败先保存 RED，不在回执前修改受测源码。原 70 方法和全部旧 P1／C1／C2／C5 测试逐字保留。
 
 公开 history 独立进程／七阶段进程退出重开、严格新授权及 terminal-owner/localReview 重新尝试、完整回归、target26 CI／双审仍待后续真实验证。此候选不恢复历史 mode/session/keys/流、不自动批准 retry，也没有扩大共享 main／Package／FS／C6/C7 的写集。
+
+## R7 编译回执与 R8 新测试类型适配
+
+Root 在 R7 实际树编译 Store 与既有 helper 成功，但测试目标编译失败：安全测试将 `automaticContinuationPlanned: Bool?` 送入 `AsyncStream<Bool>`，另有登记枚举上下文无法推断。实际执行方法数为零，不是行为 RED，也不是 77 个测试失败；R7 的旧 70／新 7 均没有本轮运行结论。本地 WIP 检查点不等于验收 GREEN。
+
+R8 仅修该安全测试的类型适配：stream 保留原 `Bool?`；消费端先要求事件存在，再要求 optional 字段有值，最后原样断言必须为 false。缺事件／缺字段均失败，不用默认 false 代替见证。登记断言只显式写出实际 `ManagedRegistrationState.registered` 类型，不改变所需状态。其余安全场景、旧测试／fixture、Queue／Store／adapter／reader、Package 与锁保持冻结。
+
+R8 原生编译及测试均为 **NOT_RUN**。Root 必须先 build-tests 成功，再按原 77 方法执行；若编译仍失败，实际方法数仍为零，不将多组 frontend 重复诊断记作行为执行。没有扩大本轮实现范围或放松超时／断言／skip。
