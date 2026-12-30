@@ -4,7 +4,7 @@ import ast
 from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
@@ -58,8 +58,104 @@ def constant(node,constants):
     return UNKNOWN
 
 
+# One reviewed owner decision. This matcher is not a public/default claim or a
+# secrecy mechanism. Its value fingerprint belongs only in this checker.
+_OWNER_PARAMETER_PATH = 'getseed-cli/wifi_download_probe.py'
+_OWNER_APPROVED_PARAMETERS = ({
+    'schema': 1,
+    'rule_id': 'KCG-OADP-001',
+    'category': 'OWNER_APPROVED_DEVICE_CONNECTION_PARAMETER',
+    'path': _OWNER_PARAMETER_PATH,
+    'symbol': 'PASSWORD',
+    'value_type': 'str',
+    'value_digest': '427988decf1309a64ac1050df4b44be6eae85a95c1b9658d109ac184c7f373ba',
+    'policy_ref': 'docs/agents/credential-policy.md#kcg-oadp-001',
+},)
+_PATTERN_BINDINGS = tuple(getattr(ast, name) for name in ('MatchAs', 'MatchStar') if hasattr(ast, name))
+_PATTERN_MAPPING = getattr(ast, 'MatchMapping', ())
+
+
+def _parameter_digest(rule, value):
+    domain = '\0'.join(('koe.owner-approved-parameter.v1', rule['rule_id'],
+                        rule['path'], rule['symbol'], rule['value_type'])) + '\0'
+    return hashlib.sha256(domain.encode('utf-8') + value.encode('utf-8')).hexdigest()
+
+
+def _owner_parameter_rule():
+    rules = _OWNER_APPROVED_PARAMETERS
+    if type(rules) is not tuple or len(rules) != 1:
+        raise ValueError()
+    fields = {'schema', 'rule_id', 'category', 'path', 'symbol',
+              'value_type', 'value_digest', 'policy_ref'}
+    ids, selectors = set(), set()
+    for rule in rules:
+        if type(rule) is not dict or set(rule) != fields:
+            raise ValueError()
+        if any(type(rule[key]) is not str for key in fields - {'schema'}):
+            raise ValueError()
+        if (type(rule['schema']) is not int or rule['schema'] != 1
+                or rule['rule_id'] != 'KCG-OADP-001'
+                or rule['category'] != 'OWNER_APPROVED_DEVICE_CONNECTION_PARAMETER'
+                or rule['path'] != _OWNER_PARAMETER_PATH
+                or rule['symbol'] != 'PASSWORD' or rule['value_type'] != 'str'
+                or rule['policy_ref'] != 'docs/agents/credential-policy.md#kcg-oadp-001'
+                or type(rule['value_digest']) is not str
+                or re.fullmatch(r'[0-9a-f]{64}', rule['value_digest']) is None):
+            raise ValueError()
+        identity = (rule['path'], rule['symbol'])
+        if rule['rule_id'] in ids or identity in selectors:
+            raise ValueError()
+        ids.add(rule['rule_id']); selectors.add(identity)
+    return rules[0]
+
+
+def _symbol_writes(tree, symbol):
+    count = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == symbol and isinstance(node.ctx, (ast.Store, ast.Del)):
+            count += 1
+        elif isinstance(node, ast.Attribute) and node.attr == symbol and isinstance(node.ctx, (ast.Store, ast.Del)):
+            count += 1
+        elif isinstance(node, ast.arg) and node.arg == symbol:
+            count += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+            count += 1
+        elif isinstance(node, ast.ExceptHandler) and node.name == symbol:
+            count += 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)) and symbol in node.names:
+            count += 1
+        elif isinstance(node, ast.Import):
+            count += sum((alias.asname or alias.name.split('.')[0]) == symbol for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            count += sum((alias.asname or alias.name) == symbol or alias.name == '*' for alias in node.names)
+        elif isinstance(node, _PATTERN_BINDINGS) and node.name == symbol:
+            count += 1
+        elif isinstance(node, _PATTERN_MAPPING) and node.rest == symbol:
+            count += 1
+    return count
+
+
+def _owner_parameter_node(tree, relative_path):
+    rule = _owner_parameter_rule()
+    if (type(relative_path) is not str or relative_path != rule['path']
+            or str(PurePosixPath(relative_path)) != relative_path):
+        return None
+    matches = [node for node in tree.body if isinstance(node, ast.Assign)
+               and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+               and isinstance(node.targets[0].ctx, ast.Store)
+               and node.targets[0].id == rule['symbol']]
+    if len(matches) != 1 or _symbol_writes(tree, rule['symbol']) != 1:
+        return None
+    value = matches[0].value
+    if (not isinstance(value, ast.Constant) or type(value.value) is not str
+            or _parameter_digest(rule, value.value) != rule['value_digest']):
+        return None
+    return value
+
+
 class PythonPolicy(ast.NodeVisitor):
-    def __init__(self,fixture):self.fixture=fixture;self.findings=[];self.scopes=[({},set())]
+    def __init__(self,fixture,owner_parameter=None):
+        self.fixture=fixture;self.owner_parameter=owner_parameter;self.findings=[];self.scopes=[({},set())]
     @property
     def constants(self):return self.scopes[-1][0]
     @property
@@ -67,7 +163,8 @@ class PythonPolicy(ast.NodeVisitor):
     def emit(self,node,code):self.findings.append(Finding(getattr(node,'lineno',0),code))
     def material(self,node,name):
         value=constant(node,self.constants)
-        if sensitive(name) and isinstance(value,(str,bytes)) and not allowed(value,self.fixture):self.emit(node,'CREDENTIAL_LITERAL')
+        if (sensitive(name) and isinstance(value,(str,bytes)) and not allowed(value,self.fixture)
+                and node is not self.owner_parameter):self.emit(node,'CREDENTIAL_LITERAL')
     def tainted(self,node):
         if node is None:return False
         if isinstance(node,ast.Name):return sensitive(node.id) or node.id in self.taints
@@ -126,11 +223,18 @@ class PythonPolicy(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def scan_python(source,*,fixture=False):
+def scan_python(source,*,fixture=False,relative_path=None):
     try:tree=ast.parse(source)
     except (SyntaxError,UnicodeError):return [Finding(0,'SOURCE_PARSE_FAILED')]
-    visitor=PythonPolicy(fixture);visitor.visit(tree)
-    return sorted(set(visitor.findings),key=lambda f:(f.line,f.code))
+    policy_findings=[]
+    try:
+        owner_parameter=_owner_parameter_node(tree,relative_path)
+        if fixture:owner_parameter=None
+    except Exception:
+        owner_parameter=None
+        policy_findings=[Finding(0,'OWNER_APPROVED_RULE_INVALID')]
+    visitor=PythonPolicy(fixture,owner_parameter);visitor.visit(tree)
+    return sorted(set(policy_findings+visitor.findings),key=lambda f:(f.line,f.code))
 
 
 def scan_json(payload,*,fixture=False):
@@ -162,7 +266,7 @@ def scan_repository(root):
             findings.append(dict(source_id=identity,line=0,code='UNSAFE_SOURCE_PATH'));continue
         try:
             source=path.read_text(encoding='utf-8')
-            rows=scan_python(source,fixture=fixture_path(relative)) if relative.suffix=='.py' else scan_json(json.loads(source),fixture=fixture_path(relative))
+            rows=scan_python(source,fixture=fixture_path(relative),relative_path=relative.as_posix()) if relative.suffix=='.py' else scan_json(json.loads(source),fixture=fixture_path(relative))
         except Exception:rows=[Finding(0,'SOURCE_PARSE_FAILED')]
         findings.extend(dict(source_id=identity,line=f.line,code=f.code) for f in rows)
     return findings
