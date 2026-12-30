@@ -29,6 +29,8 @@ public final class TimerDiagnosticRecorder: Sendable {
     private let state = Mutex(State())
     private let start = ContinuousClock.now
     public init() {}
+    /// The same time base as the events.
+    public func now() -> Duration { start.duration(to: .now) }
     public func record(_ stage: TimerDiagnosticStage, logical: Duration? = nil) {
         state.withLock {
             // Stamped inside the lock, so order and time always agree.

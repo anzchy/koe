@@ -5,8 +5,11 @@ import KoeTransport
 public actor DownloadManualClock: DownloadClock {
     private var value: Duration = .zero
     private var sleepers: [UUID: (Duration, CheckedContinuation<Void, any Error>)] = [:]
-    public init() {}
-    public func elapsed() -> Duration { value }
+    // Issue 60: nil unless a test asks. Recording is synchronous inside this
+    // actor, so it adds no suspension point and no executor hop.
+    private let recorder: TimerDiagnosticRecorder?
+    public init(recorder: TimerDiagnosticRecorder? = nil) { self.recorder = recorder }
+    public func elapsed() -> Duration { recorder?.record(.clockRead, logical: value); return value }
     public func advance(to time: Duration) throws {
         guard time >= value else { throw DownloadIssue.invalidTransfer }
         value = time
@@ -15,14 +18,18 @@ public actor DownloadManualClock: DownloadClock {
         }
     }
     public func sleep(until deadline: Duration) async throws {
+        recorder?.record(.sleepEntered, logical: deadline)
         let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
-                else if deadline <= value { continuation.resume() }
-                else { sleepers[id] = (deadline, continuation) }
-            }
-        } onCancel: { Task { await self.cancelSleeper(id) } }
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                    else if deadline <= value { continuation.resume() }
+                    else { sleepers[id] = (deadline, continuation) }
+                }
+            } onCancel: { Task { await self.cancelSleeper(id) } }
+        } catch { recorder?.record(.sleepCancelled, logical: deadline); throw error }
+        recorder?.record(.sleepReturned, logical: deadline)
     }
     // Read-only view of registered, not yet resumed sleepers. It never resumes,
     // removes or reorders one, so existing callers keep their exact behaviour.
@@ -40,7 +47,8 @@ public actor DownloadScriptedSource: DownloadSource {
     private var holdClosing = false
     private var closing: [CheckedContinuation<Void, Never>] = []
     private var closeArrivals: [CheckedContinuation<Void, Never>] = []
-    public init() {}
+    private let recorder: TimerDiagnosticRecorder?
+    public init(recorder: TimerDiagnosticRecorder? = nil) { self.recorder = recorder }
     public func setVerification(_ value: DownloadVerification) { check = value }
     public func setOutcome(_ value: SendOutcome) { outcome = value }
     public func verify(_ request: DownloadRequest) -> DownloadVerification { check }
@@ -50,6 +58,7 @@ public actor DownloadScriptedSource: DownloadSource {
         return DownloadTransferStart(outcome: outcome, input: pair.stream)
     }
     public func end(attempt: UUID) async {
+        recorder?.record(.endEntered)
         channels.removeValue(forKey: attempt)?.finish()
         if holdClosing {
             await withCheckedContinuation { continuation in
@@ -59,6 +68,7 @@ public actor DownloadScriptedSource: DownloadSource {
             }
         }
         ends.append(attempt)
+        recorder?.record(.endReturned)
     }
     public func attempts() -> [UUID] { starts }
     public func begunRequests() -> [DownloadRequest] { requests }

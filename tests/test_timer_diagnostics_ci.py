@@ -40,14 +40,23 @@ def controls():
             for flag in (True, False) for step in ('firstReportSeen', 'verifierHeld', 'operationFinished')]
 
 
+def original(**changes):
+    """One healthy wait of the original method."""
+    value = dict(schema=1, outcome='passed', stage='reportPublished', priority=25, polls=3, droppedEvents=0, maxChildren=2,
+        milliseconds=dict(waitStarted=1, waitEnded=9, lastPoll=8, sleeping=1, awakened=2, deadlineRead=3, failureRecorded=4,
+                          cleanupEntered=5, cleanupReturned=6, reportPublished=7), canaries=[dict(submitted=0, started=1)])
+    return dict(value, **changes)
+
+
 def lines(prefix, values):
     return ''.join('\n' + prefix + ' ' + (v if isinstance(v, str) else json.dumps(v)) + '\n' for v in values)
 
 
-def output(probes=None, taps=None, issues=(), products=1, failed=False):
+def output(probes=None, taps=None, issues=(), products=1, failed=False, originals=None):
     count = len(INVENTORY)
     text = lines('KOE_TIMER_DIAGNOSTIC', [probe()] if probes is None else probes)
     text += lines('KOE_TIMER_CONTROL', controls() if taps is None else taps)
+    text += lines('KOE_TIMER_ORIGINAL', [original()] if originals is None else originals)
     body = '◇ Test run started.\n' + text + ''.join(line + '\n' for line in issues)
     end = ('✘ Test run with %d tests in 5 suites failed after 1.0 seconds with %d issues.\n' % (count, len(issues)) if failed
            else '✔ Test run with %d tests in 5 suites passed after 1.0 seconds.\n' % count)
@@ -80,7 +89,7 @@ class RoundCase(unittest.TestCase):
         return row
 
     def document(self, *rows, status='RUNNING'):
-        report = dict(schema=2, issue=60, environment='local', rootCause='UNKNOWN', status=status, setupReason='NONE',
+        report = dict(schema=3, issue=60, environment='local', rootCause='UNKNOWN', status=status, setupReason='NONE',
             checkoutHead=HEAD, sourceHead=None, macOS='26.7.3', xcode='26.6', swift='6.3.3', buildSystem='default',
             plannedRounds=3, probeSeconds=60, prepareSteps=7, prepareStepsCleaned=7, prepareProcessesToClean=2, inventory=len(INVENTORY),
             rounds=[*rows, *(runner.blank_round(n + 1) for n in range(len(rows), 3))])
@@ -382,6 +391,44 @@ class SchemaTests(RoundCase):
                 runner.validate(ROOT, Path(temp))
 
 
+class OriginalWaitTests(RoundCase):
+    def failed(self, canaries, **changes):
+        times = dict(waitStarted=1000, waitEnded=6000, lastPoll=5999)
+        return original(**dict(dict(outcome='watchdog', stage='timerNotAtClock', reportedLater=True, milliseconds=times, canaries=canaries), **changes))
+
+    def every(self, step, delay, start=900, end=6000):
+        return [dict(submitted=at, started=at + delay) for at in range(start, end, step)]
+
+    def test_original_evidence_is_required_once_and_must_have_passed(self):
+        for values, state in (([], 'MISSING'), ([original()] * 2, 'DUPLICATE'), ([original(path=CANARY)], 'INVALID'),
+                              ([original(stage=CANARY)], 'INVALID'), ([original(canaries=[dict(submitted=1, id=CANARY)])], 'INVALID'),
+                              ([original(canaries=[dict(submitted=1)] * 257)], 'INVALID'), ([self.failed(self.every(100, 1))], 'OK')):
+            with self.subTest(state=state, count=len(values)):
+                row = self.read(output(originals=values))
+                self.assertEqual((row['originalState'], row['passed']), (state, False))
+
+    def test_executor_view_has_fixed_limits(self):
+        stalled = [dict(submitted=at) for at in range(900, 6000, 180)]
+        released = [dict(submitted=at, started=5990) for at in range(900, 6000, 180)]
+        for name, canaries, changes, view in (
+                ('never started', stalled, {}, 'POOL_WIDE_DELAY'), ('released at the end', released, {}, 'POOL_WIDE_DELAY'),
+                ('many medium delays', self.every(180, 1200), {}, 'POOL_WIDE_DELAY'),
+                ('fast', self.every(180, 20), {}, 'POOL_RESPONSIVE'), ('587 ms', self.every(180, 587), {}, 'UNRESOLVED'),
+                ('one short stall', self.every(180, 20) + [dict(submitted=2000, started=4000)], {}, 'UNRESOLVED'),
+                ('starts after the wait', self.every(180, 20, start=6001, end=7000), {}, 'UNRESOLVED'),
+                ('covers only the end', self.every(180, 20, start=4000), {}, 'UNRESOLVED'),
+                ('none', [], {}, 'UNRESOLVED'), ('events lost', stalled, dict(droppedEvents=1), 'UNRESOLVED'),
+                ('passed', stalled, dict(outcome='passed'), 'NOT_APPLICABLE'), ('other error', stalled, dict(outcome='otherError'), 'NOT_APPLICABLE')):
+            with self.subTest(name=name):
+                self.assertEqual(self.read(output(originals=[self.failed(canaries, **changes)], failed=True), exit_code=1)['executorView'], view)
+
+    def test_stored_view_is_recomputed(self):
+        value = self.document(self.read(output(originals=[self.failed(self.every(180, 20))], failed=True), exit_code=1))
+        value['rounds'][0]['executorView'] = 'POOL_WIDE_DELAY'
+        with self.assertRaises(runner.Unsafe):
+            runner.check_report(value, METHODS, FILES)
+
+
 class SessionTests(RoundCase):
     def session(self, results, *, setup=None):
         """Drives the real run loop; only preparation and Swift are replaced."""
@@ -635,6 +682,14 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn('CI60', bare)
         import hashlib
         self.assertEqual(hashlib.sha256(bare.encode()).hexdigest(), '28c3dcaa4f5cf219de2113290f15acaba0b43f957b9086cddddc4ebb2338c71f')
+
+    def test_removing_the_marked_taps_restores_the_original_failing_method(self):
+        text = (ROOT / 'apps/apple/KoeKit/Tests/KoeKitTests/DownloadProgressTests.swift').read_text()
+        start, end = text.index('func inactivityTimerRuns'), text.index('func byteCompletePhase')
+        self.assertEqual((text.count('CI60-TAP-BEGIN'), text[start:end].count('CI60-TAP-BEGIN')), (4, 4))
+        bare = re.sub(r'(?ms)^        // CI60-TAP-BEGIN\n.*?^        // CI60-TAP-END\n|/\*CI60-TAP-BEGIN\*/.*?/\*CI60-TAP-END\*/', '', text)
+        import hashlib
+        self.assertEqual(hashlib.sha256(bare.encode()).hexdigest(), '751548bc2c0201b9e1d5042f983e33ddd8c7a1cb385780932b479644ea821357')
 
     def test_workflow_cannot_hide_a_failure_or_publish_raw_output(self):
         workflow = json.loads((ROOT / '.github/workflows/koe-timer-diagnostics.yml').read_text())

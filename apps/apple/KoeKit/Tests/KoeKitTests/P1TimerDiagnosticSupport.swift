@@ -1,18 +1,25 @@
 import Foundation
+import Synchronization
 import KoeDownload
 import KoeTestSupport
+#if os(macOS)
+import Darwin
+#endif
 
 // The real queue, scripted source and manual clock, seen through recording
 // forwarders. Nothing here models or replaces queue behaviour.
 struct TimerDiagnosticFixture: Sendable {
     let root = downloadPrivateRoot()
-    let source = DownloadScriptedSource()
-    let clock = DownloadManualClock()
+    /// What the taps inside the source and clock see, as in the original method.
+    let observed = TimerDiagnosticRecorder()
+    let source: DownloadScriptedSource
+    let clock: DownloadManualClock
     let recorder = TimerDiagnosticRecorder()
     let queue: DownloadQueue
     let id: UUID
 
     init(gate: TimerDiagnosticGate? = nil, ignoresCancellation: Bool = false) async throws {
+        source = DownloadScriptedSource(recorder: observed); clock = DownloadManualClock(recorder: observed)
         queue = DownloadQueue(source: TimerDiagnosticSource(source, recorder: recorder),
                               directory: try DownloadDirectory(root: root),
                               clock: TimerDiagnosticClock(clock, recorder: recorder, gate: gate, ignoresCancellation: ignoresCancellation))
@@ -137,4 +144,114 @@ func timerDiagnosticRound(_ round: Int) async throws -> TimerDiagnosticRound {
         attempts: await fixture.source.attempts().count, milliseconds: times, droppedEvents: recorder.dropped)
     await fixture.finish()
     return result
+}
+
+func timerDiagnosticChildProcesses() -> Int {
+    #if os(macOS)
+    var pids = [pid_t](repeating: 0, count: 256)
+    return Int(max(0, proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size))))
+    #else
+    return 0
+    #endif
+}
+
+// The original method's own wait ---------------------------------------------
+/// Furthest point the original method's timer had provably reached.
+enum TimerOriginalStage: String, Codable, CaseIterable {
+    case timerNotAtClock, sleeping, awakened, deadlineRead, failureRecorded, cleanupEntered, cleanupReturned, reportPublished
+}
+extension TimerDiagnosticRecorder {
+    /// Valid only for the original sequence: one item, no bytes, nil policy and
+    /// probe, clock advanced once after `start`. The queue then reads the clock
+    /// at the deadline exactly three times: in `checkDeadline`, in `fail` after
+    /// the failure is stored, and in `close` after the report is stored.
+    func originalTimes(deadline: Duration) -> [TimerOriginalStage: Duration] {
+        let seen = events
+        var times: [TimerOriginalStage: Duration] = [:]
+        times[.sleeping] = seen.first { $0.stage == .sleepEntered && $0.logical == deadline }?.real
+        guard let woke = seen.firstIndex(where: { $0.stage == .sleepReturned && $0.logical == deadline }) else { return times }
+        times[.awakened] = seen[woke].real
+        let after = seen[woke...], reads = after.filter { $0.stage == .clockRead && ($0.logical ?? .zero) >= deadline }
+        if reads.count > 0 { times[.deadlineRead] = reads[0].real }
+        if reads.count > 1 { times[.failureRecorded] = reads[1].real }
+        times[.cleanupEntered] = after.first { $0.stage == .endEntered }?.real
+        times[.cleanupReturned] = after.first { $0.stage == .endReturned }?.real
+        if reads.count > 2 { times[.reportPublished] = reads[2].real }
+        return times
+    }
+    func originalStage(deadline: Duration, by limit: Duration? = nil) -> TimerOriginalStage {
+        let times = originalTimes(deadline: deadline), end = limit ?? now()
+        return TimerOriginalStage.allCases.last { stage in times[stage].map { $0 <= end } ?? false } ?? .timerNotAtClock
+    }
+}
+
+/// Exists only when diagnostics are requested. A plain thread submits trivial
+/// jobs at the test's own priority, so its samples cover this very wait.
+final class TimerOriginalObserver: Sendable {
+    static let interval = 0.1, capacity = 256
+    private struct Canary { let submitted: Duration; var started: Duration? }
+    private struct State { var canaries: [Canary] = [], children = 0, polls = 0, lastPoll = Duration.zero, stopped = false }
+    let recorder = TimerDiagnosticRecorder()
+    private let state = Mutex(State())
+    private let priority = Task.currentPriority
+
+    static func ifRequested() -> TimerOriginalObserver? {
+        guard timerDiagnosticSeconds > 0 else { return nil }
+        let observer = TimerOriginalObserver()
+        Thread { observer.sample() }.start()
+        return observer
+    }
+    private func sample() {
+        for index in 0..<Self.capacity {
+            let children = timerDiagnosticChildProcesses(), now = recorder.now()
+            let stopped = state.withLock {
+                if !$0.stopped { $0.canaries.append(Canary(submitted: now)); $0.children = max($0.children, children) }
+                return $0.stopped
+            }
+            if stopped { return }
+            Task.detached(priority: priority) { [self] in
+                let started = recorder.now()
+                state.withLock { $0.canaries[index].started = started }
+            }
+            Thread.sleep(forTimeInterval: Self.interval)
+        }
+    }
+    func polled() { let now = recorder.now(); state.withLock { $0.polls += 1; $0.lastPoll = now } }
+    func endWait() -> Duration { state.withLock { $0.stopped = true }; return recorder.now() }
+
+    func publish(_ outcome: TimerOriginalFacts.Outcome, from begun: Duration, to ended: Duration, reportedLater: Bool? = nil) {
+        let last = state.withLock { $0 }, deadline = Duration.seconds(10)
+        var times = ["waitStarted": begun, "waitEnded": ended, "lastPoll": last.lastPoll]
+        for (stage, time) in recorder.originalTimes(deadline: deadline) { times[stage.rawValue] = time }
+        timerDiagnosticPrint("KOE_TIMER_ORIGINAL", TimerOriginalFacts(schema: 1, outcome: outcome,
+            stage: recorder.originalStage(deadline: deadline, by: ended), reportedLater: reportedLater, priority: Int(priority.rawValue),
+            polls: last.polls, droppedEvents: recorder.dropped, maxChildren: last.children,
+            milliseconds: times.mapValues(timerDiagnosticMilliseconds),
+            canaries: last.canaries.map { .init(submitted: timerDiagnosticMilliseconds($0.submitted), started: $0.started.map(timerDiagnosticMilliseconds)) }))
+    }
+}
+/// Fixed names and integers only.
+struct TimerOriginalFacts: Codable {
+    enum Outcome: String, Codable { case passed, watchdog, otherError }
+    struct Canary: Codable { let submitted: Int, started: Int? }
+    let schema: Int, outcome: Outcome, stage: TimerOriginalStage, reportedLater: Bool?, priority: Int
+    let polls: Int, droppedEvents: Int, maxChildren: Int
+    let milliseconds: [String: Int], canaries: [Canary]
+}
+/// The existing helper itself when diagnostics are off. Otherwise the same
+/// helper with the same limit; its error is always rethrown.
+func timerOriginalWatch(_ observer: TimerOriginalObserver?) -> (@escaping @Sendable () async -> Bool) async throws -> Void {
+    return { condition in
+        guard let observer else { return try await downloadEventually(condition) }
+        let begun = observer.recorder.now()
+        do { try await downloadEventually { observer.polled(); return await condition() } }
+        catch {
+            let ended = observer.endWait()
+            // The method has already failed. This only tells late from never seen.
+            let later = (try? await downloadEventually(condition)) != nil
+            observer.publish(error is DownloadTestTimeout ? .watchdog : .otherError, from: begun, to: ended, reportedLater: later)
+            throw error
+        }
+        observer.publish(.passed, from: begun, to: observer.endWait())
+    }
 }

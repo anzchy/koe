@@ -1,6 +1,6 @@
 # #60 下载测试超时：诊断记录
 
-状态：**未复现，根因 UNKNOWN，未做修复**。目前只有诊断、对照测试和一个取证工作流。生产代码、原有断言和等待上限均未修改；`DownloadR1ControlTests` 中有一个方法加了默认关闭的只读记录点。
+状态：**目标环境已复现，根因 UNKNOWN，未做修复**。目前只有诊断、对照测试和一个取证工作流。生产代码、原有断言和等待上限均未修改；`DownloadR1ControlTests` 和 `DownloadProgressTests` 中各有一个方法加了默认关闭的只读记录点。
 
 基线 `2d433ab0783a1c1d13ffcfeb66cd8dbb6fd5babd`，GRDB 7.12.1 锁定不变。本机为 macOS 27.0.1 / Swift 6.4.4 / 10 核，不能代替目标 macOS 26.7.3 / Swift 6.3.3。
 
@@ -63,6 +63,8 @@
 - 三轮全过也只说明没有复现，报告中的根因固定为 `UNKNOWN`。
 
 读取结果时，先看 `rounds[].issues`：`kind` 区分抛出的错误与断言失败，`line` 是实际报告位置。`DownloadR1ControlTests` 加入记录点后，该方法之后的行号都增加 9；对照 PR #58、#59 的旧行号时需要换算。`control` 显示重试与跳过测试走到了哪一步，缺少 `firstReportSeen` 表示没有走过第一次等待。探针超时时，`probe.retained[].stageAtWatchdog` 给出当时的阶段。
+
+原失败方法 `inactivityTimerRunsWithoutReceivingMoreEvents` 的证据在 `rounds[].original`：`stage` 是等待失败时计时器走到的位置，`executorView` 说明同一段等待内线程池是否普遍变慢。负载探针来自另一个方法，不能代替它。该方法内的断言行号下移，抛出错误仍报告在第 49 行。
 
 本机曾用加入清理核对之前的脚本完整运行过一次，三轮均为一个产品、407 项全部通过，标记为 `local`。这不是目标环境证据；现在的版本尚未完整运行过。
 

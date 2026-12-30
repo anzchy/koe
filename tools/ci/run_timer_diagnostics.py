@@ -48,6 +48,9 @@ STEPS = ('firstReportSeen', 'verifierHeld', 'operationThrew', 'operationFinished
 ERRORS = ('none', 'invalidSize', 'invalidTransfer', 'invalidOgg', 'missingCompletion', 'stalled', 'completionTimeout',
           'storageFailure', 'cancelled', 'staleAttempt', 'sendUnconfirmed', 'reselectRequired', 'stateUnknown', 'busy',
           'invalidOrder', 'watchdog', 'cancellation', 'otherError')
+ORIGINAL_STAGES = ('timerNotAtClock', 'sleeping', 'awakened', 'deadlineRead', 'failureRecorded', 'cleanupEntered', 'cleanupReturned', 'reportPublished')
+ORIGINAL_TIMES = ('waitStarted', 'waitEnded', 'lastPoll', *ORIGINAL_STAGES[1:])
+EXECUTOR_VIEWS = ('NOT_APPLICABLE', 'POOL_WIDE_DELAY', 'POOL_RESPONSIVE', 'UNRESOLVED')
 ISSUE_KINDS = ('caughtError', 'expectation', 'recorded', 'timeLimit', 'other')
 CAUGHT = ('DownloadTestTimeout', 'CancellationError')
 SUMMARY_KINDS = ('unknown', 'caught-error', 'expectation')
@@ -125,6 +128,11 @@ PROBE = record(dict(schema=integer(2, 2), settings=record(dict(seconds=integer(S
     executor=record(dict(submitted=COUNT, started=COUNT, over1s=COUNT, over5s=COUNT, maxDelayMs=integer(0, 3_600_000), maxChildren=COUNT)),
     retained=rows(PROBE_ROUND, 32)))
 CONTROL = record(dict(schema=integer(1, 1), firstRetries=boolean, step=one_of(*STEPS), error=one_of(*ERRORS)))
+MILLISECONDS = integer(0, 3_600_000)
+ORIGINAL = record(dict(schema=integer(1, 1), outcome=one_of('passed', 'watchdog', 'otherError'), stage=one_of(*ORIGINAL_STAGES),
+    reportedLater=boolean, priority=integer(0, 255), polls=COUNT, droppedEvents=COUNT, maxChildren=integer(0, 256),
+    milliseconds=record({name: MILLISECONDS for name in ORIGINAL_TIMES}, missing=ORIGINAL_STAGES[1:]),
+    canaries=rows(record(dict(submitted=MILLISECONDS, started=MILLISECONDS), missing=('started',)), 256)), missing=('reportedLater',))
 VERSION = pattern(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}')
 SHA = pattern(r'[a-f0-9]{40}')
 
@@ -154,8 +162,9 @@ def reporter(methods=None, files=None):
         inventoryMatches=boolean, requiredSuitesPresent=boolean, canonicalVerified=boolean,
         issues=rows(issue, MAX_ISSUES), issuesReported=optional(COUNT), issuesUnparsed=COUNT, issuesComplete=boolean,
         summary=summary, probeState=one_of(*DIAGNOSTIC_STATES), probe=optional(PROBE),
-        controlState=one_of(*DIAGNOSTIC_STATES), control=rows(CONTROL, 16)))
-    return record(dict(schema=integer(2, 2), issue=integer(60, 60), environment=one_of('target', 'local'),
+        controlState=one_of(*DIAGNOSTIC_STATES), control=rows(CONTROL, 16),
+        originalState=one_of(*DIAGNOSTIC_STATES), original=optional(ORIGINAL), executorView=one_of(*EXECUTOR_VIEWS)))
+    return record(dict(schema=integer(3, 3), issue=integer(60, 60), environment=one_of('target', 'local'),
         rootCause=one_of('UNKNOWN'), status=one_of(*STATUSES), setupReason=one_of(*SETUP_REASONS),
         checkoutHead=optional(SHA), sourceHead=optional(SHA), macOS=optional(VERSION), xcode=optional(VERSION), swift=optional(VERSION),
         buildSystem=one_of('default', 'native'), plannedRounds=integer(ROUNDS, ROUNDS), probeSeconds=integer(SECONDS, SECONDS),
@@ -206,7 +215,7 @@ def check_report(report, methods, files):
         if row['cleanupVerified'] and (row['processesSurviving'] != 0 or row['processesToClean'] is None) or row['started'] and blocked:
             raise Unsafe()
         blocked = blocked or row['started'] and not row['cleanupVerified']
-    if any(row['passed'] != row_passed(row) for row in report['rounds']):
+    if any(row['passed'] != row_passed(row) or row['executorView'] != executor_view(row['original']) for row in report['rounds']):
         raise Unsafe()
     data = (json.dumps(report, sort_keys=True, indent=1) + '\n').encode()
     if len(data) > REPORT_LIMIT:
@@ -240,7 +249,36 @@ def row_passed(row):
             and row['cleanupVerified'] and row['processesSurviving'] == 0 and row['processesToClean'] == 0
             and not row['outputTruncated'] and row['probeState'] == 'OK' and row['probe'] is not None
             and not row['probe']['timeouts'] and not row['probe']['unreported']
-            and row['controlState'] == 'OK' and control_complete(row['control']))
+            and row['controlState'] == 'OK' and control_complete(row['control'])
+            and row['originalState'] == 'OK' and row['original'] is not None and row['original']['outcome'] == 'passed')
+
+
+def executor_view(value):
+    """Was the shared pool slow during the original method's own failed wait?
+
+    Fixed before any data was seen. It says nothing about who occupied the pool,
+    and anything between the two clear cases stays UNRESOLVED.
+    """
+    if value is None or value['outcome'] != 'watchdog':
+        return 'NOT_APPLICABLE'
+    begun, ended = value['milliseconds']['waitStarted'], value['milliseconds']['waitEnded']
+    window = ended - begun
+    waits = [(c['submitted'], min(c.get('started', ended), ended)) for c in value['canaries'] if c['submitted'] <= ended]
+    waits = sorted(wait for wait in waits if wait[1] >= begun)
+    if window < 5000 or value['droppedEvents'] or not waits:
+        return 'UNRESOLVED'
+    longest, covered, reach = max(end - start for start, end in waits), 0, begun
+    for start, end in waits:
+        if end - start >= 500 and end > max(start, reach):
+            covered += end - max(start, reach)
+            reach = end
+    if longest >= 1000 and covered >= 0.8 * window:
+        return 'POOL_WIDE_DELAY'
+    # The target sampled about every 180 ms, not 100; gaps would hide a delay.
+    points = [begun, *(start for start, _ in waits if start > begun), ended]
+    if longest <= 250 and max(b - a for a, b in zip(points, points[1:])) <= 500:
+        return 'POOL_RESPONSIVE'
+    return 'UNRESOLVED'
 
 
 def control_complete(lines):
@@ -351,7 +389,8 @@ def blank_round(number):
     return dict(round=number, started=False, passed=False, reason='NOT_RUN', exitCode=None, seconds=0, outputTruncated=False,
         processesToClean=None, processesSurviving=None, cleanupVerified=False, products=0, executed=0, failedMethods=[], failedMethodCount=0, inventoryMatches=False,
         requiredSuitesPresent=False, canonicalVerified=False, issues=[], issuesReported=None, issuesUnparsed=0, issuesComplete=False,
-        summary=dict(available=False, truncated=False, records=[]), probeState='NOT_RUN', probe=None, controlState='NOT_RUN', control=[])
+        summary=dict(available=False, truncated=False, records=[]), probeState='NOT_RUN', probe=None, controlState='NOT_RUN', control=[],
+        originalState='NOT_RUN', original=None, executorView='NOT_APPLICABLE')
 
 
 def read_round(row, repo, directory, xunit, head, inventory, methods, files, summarise=read_summary):
@@ -368,6 +407,10 @@ def read_round(row, repo, directory, xunit, head, inventory, methods, files, sum
     row['probeState'] = 'DUPLICATE' if len(probes) > 1 else state
     row['probe'] = probes[0] if len(probes) == 1 else None
     row['controlState'], row['control'] = marked_lines(stdout + b'\n' + stderr, 'KOE_TIMER_CONTROL', CONTROL, 16)
+    state, originals = marked_lines(stdout + b'\n' + stderr, 'KOE_TIMER_ORIGINAL', ORIGINAL, 2)
+    row['originalState'] = 'DUPLICATE' if len(originals) > 1 else state
+    row['original'] = originals[0] if len(originals) == 1 else None
+    row['executorView'] = executor_view(row['original'])
     if text is not None:
         found, row['issuesUnparsed'], row['issuesReported'] = read_issues(text, methods, files)
         row['issues'] = found[:MAX_ISSUES]
@@ -576,7 +619,7 @@ class Session:
     def __init__(self, repo, output, *, target, expected_head, source_head):
         self.repo, self.output, self.target, self.expected_head = repo, output, target, expected_head
         self.methods, self.files = source_index(repo)
-        self.report = dict(schema=2, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
+        self.report = dict(schema=3, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
             setupReason='NONE', checkoutHead=None, sourceHead=source_head, macOS=None, xcode=None, swift=None, buildSystem='default',
             plannedRounds=ROUNDS, probeSeconds=SECONDS,
             prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0, inventory=0, rounds=[blank_round(n + 1) for n in range(ROUNDS)])

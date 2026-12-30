@@ -47,13 +47,20 @@ private actor DownloadEventLog {
     }
 
     @Test func inactivityTimerRunsWithoutReceivingMoreEvents() async throws {
-        let source = DownloadScriptedSource(), clock = DownloadManualClock()
+        // CI60-TAP-BEGIN
+        let observer = TimerOriginalObserver.ifRequested()
+        // CI60-TAP-END
+        let source = DownloadScriptedSource(/*CI60-TAP-BEGIN*/recorder: observer?.recorder/*CI60-TAP-END*/), clock = DownloadManualClock(/*CI60-TAP-BEGIN*/recorder: observer?.recorder/*CI60-TAP-END*/)
         let root = downloadPrivateRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: root), clock: clock)
         let id = try await queue.enqueue(downloadRequest())
         try await queue.start()
         try await clock.advance(to: .seconds(10))
+        // CI60-TAP-BEGIN
+        // Same helper and same five seconds; the call below is unchanged.
+        let downloadEventually = timerOriginalWatch(observer)
+        // CI60-TAP-END
         try await downloadEventually { await queue.report(for: id) != nil }
         #expect(await queue.failureHistory(for: id) == [.stalled])
         #expect(await source.attempts().count == 1)
