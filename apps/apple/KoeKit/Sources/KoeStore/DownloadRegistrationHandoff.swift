@@ -11,9 +11,14 @@ public struct DownloadRegistrationRetainedUnpublishedPart: Sendable {
     public let part: ManagedRelativePath
     public let object: DownloadFileObjectIdentity
 }
+// Receipt presence for the exact decoded intent, not transport authorization.
+public enum DownloadRegistrationReceiptObservation: Equatable, Sendable {
+    case unknown, noReceiptForBoundIntent, receiptPresent
+}
 public struct DownloadRegistrationLocalReview: Sendable {
     public let resolution: DownloadRegistrationResolution?
     public let retainedUnpublished: DownloadRegistrationRetainedUnpublishedPart?
+    public let receiptObservation: DownloadRegistrationReceiptObservation
 }
 
 // Storage operations only: no publication, cleanup, card I/O, queue advancement,
@@ -299,14 +304,22 @@ extension LibraryDatabase {
         try validatedRead { db in
             guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1,
                   let current = try storedDownload(operation, db: db) else {
-                return DownloadRegistrationLocalReview(resolution: nil, retainedUnpublished: nil)
+                return DownloadRegistrationLocalReview(resolution: nil, retainedUnpublished: nil, receiptObservation: .unknown)
             }
             // The existing committed lookup/identity checks remain authoritative.
             let resolution = try resolutionValue(current, db: db)
+            let receiptObservation: DownloadRegistrationReceiptObservation
+            if current.receipt != nil {
+                receiptObservation = .receiptPresent
+            } else if current.state == .intended, resolution.state == .intended, resolution.registered == nil {
+                receiptObservation = .noReceiptForBoundIntent
+            } else {
+                receiptObservation = .unknown
+            }
             guard resolution.state != .registered,
                   current.state == .receiptDurable || current.state == .pendingReview,
                   let receipt = current.receipt else {
-                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil)
+                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil, receiptObservation: receiptObservation)
             }
             do {
                 // Reuse C2's exact receipt/object/length/digest/Ogg/root checks,
@@ -315,11 +328,11 @@ extension LibraryDatabase {
                 let inspected = try inspectDownloadPart(receipt, unpublished: true)
                 try inspected.validate()
                 return DownloadRegistrationLocalReview(resolution: resolution,
-                    retainedUnpublished: .init(part: receipt.part, object: receipt.partObject))
+                    retainedUnpublished: .init(part: receipt.part, object: receipt.partObject), receiptObservation: receiptObservation)
             } catch {
                 // Missing part, unexpected target/alias, drift or unavailable
                 // evidence cannot become a positive unpublished observation.
-                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil)
+                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil, receiptObservation: receiptObservation)
             }
         }
     }
