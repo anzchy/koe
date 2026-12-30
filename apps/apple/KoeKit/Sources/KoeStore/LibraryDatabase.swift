@@ -411,8 +411,12 @@ extension LibraryDatabase {
                 // already-installed known successor. Explicit internal catalogs
                 // may still exercise synthetic migrations, as before; they cannot
                 // override validation of a production identifier.
+                // Keep the original C2/C5 slot comparison: a renamed legacy
+                // entry is metadata conflict, not a future migration. Unknown
+                // successors beyond that installation prefix remain unsupported.
                 guard let entry = known.first(where: { $0.registration.identifier == identifier })
-                        ?? catalog.first(where: { $0.registration.identifier == identifier }) else {
+                        ?? catalog.first(where: { $0.registration.identifier == identifier })
+                        ?? businessMigrations.first(where: { Int64($0.registration.sequence) == sequence }) else {
                     throw StoreIssue.unsupportedVersion
                 }
                 try matchMigration(row, registration: entry.registration, checksum: entry.checksum)

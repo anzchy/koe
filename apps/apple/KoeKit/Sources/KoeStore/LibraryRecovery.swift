@@ -151,8 +151,12 @@ public enum LibraryRecovery {
         do { try LibraryDatabase.validateRecoveryHeader(db, libraryID: libraryID) }
         catch let issue as StoreIssue { return issue == .unsupportedVersion ? .futureVersion : .unrecognizedSchema }
         guard hasLedger else { return .upgradeAvailable }
-        let applied = try Int.fetchOne(db, sql: "SELECT count(*) FROM business_migrations") ?? 0
-        return applied == LibraryDatabase.businessMigrations.count + 1 ? .ready : .upgradeAvailable
+        // The check above matched every applied row to a feature known to this
+        // version and validated its schema. Optional features such as C4 may be
+        // installed, but only the shared prefix decides whether to upgrade.
+        let applied = Set(try String.fetchAll(db, sql: "SELECT identifier FROM business_migrations"))
+        let required = LibraryDatabase.businessMigrations.map(\.registration.identifier)
+        return applied.isSuperset(of: required) ? .ready : .upgradeAvailable
     }
     // The stored SQLite type, without the trapping typed Row subscript. Nil
     // means that the column does not exist.
