@@ -12,10 +12,10 @@ import KoeDownload
 private struct CompositionSetup: Error {}
 
 // Overwrites the root page of one table in place, as C7's own damage fixture does.
-private func damage(_ fixture: PR46Fixture, table: String) throws {
+private func damage(_ fixture: PR46Fixture, table: String) async throws {
     let database = LibraryLayout(root: fixture.reference).databaseLocation
-    guard let page = UInt64(try c7SQLite(database, "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='\(table)'")),
-          let size = UInt64(try c7SQLite(database, "PRAGMA page_size")), page > 1 else { throw CompositionSetup() }
+    guard let page = UInt64(try await c7SQLite(database, "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='\(table)'")),
+          let size = UInt64(try await c7SQLite(database, "PRAGMA page_size")), page > 1 else { throw CompositionSetup() }
     try overwrite(database, at: (page - 1) * size, Data(repeating: 0xFF, count: Int(size)))
     try overwrite(database, at: 24, Data([0x7F, 0, 0, 1])) // change counter: an open connection must read again
 }
@@ -34,7 +34,7 @@ private func issue(_ body: () async throws -> Void) async -> StoreIssue? {
         let database = LibraryLayout(root: fixture.reference).databaseLocation, healthy = try Data(contentsOf: database)
         let left = RepairFiles(partials: 1, formals: 1, inodes: 1)
 
-        try damage(fixture, table: "download_registration_handoffs")
+        try await damage(fixture, table: "download_registration_handoffs")
         #expect(await issue { _ = try await repair.cleanRedundantTemporary(residue.operation) } == .storageUnavailable)
         #expect(await issue { _ = try await repair.recheck() } == .storageUnavailable)
         #expect(await issue { _ = try await repair.inspect() } == .storageUnavailable)
@@ -65,7 +65,7 @@ private func issue(_ body: () async throws -> Void) async -> StoreIssue? {
         #expect(try await repairRows(fixture.library) == [2, 2, 2])
         await fixture.library.close()
 
-        try damage(fixture, table: "logical_recordings")
+        try await damage(fixture, table: "logical_recordings")
         let state = await LibraryRecovery.inspect(fixture.reference)
         #expect(state.condition == .damaged && state.verifiedBackups.map(\.recordingCount) == [1])
         _ = try await LibraryRecovery.restore(fixture.reference, backup: try #require(state.verifiedBackups.first).number)
@@ -109,7 +109,7 @@ private func issue(_ body: () async throws -> Void) async -> StoreIssue? {
         #expect(try repairFiles(fixture.audio) == left)
         await fixture.library.close()
 
-        try damage(fixture, table: "logical_recordings")
+        try await damage(fixture, table: "logical_recordings")
         _ = try await LibraryRecovery.restore(fixture.reference, backup: backup.number)
         for opening in 1...2 {
             let library = try await KoeLibrary.open(.openExisting(fixture.reference)), repair = LocalRepair(library: library)
