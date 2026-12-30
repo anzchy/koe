@@ -20,6 +20,16 @@ public struct DownloadRegistrationLocalReview: Sendable {
     public let retainedUnpublished: DownloadRegistrationRetainedUnpublishedPart?
     public let receiptObservation: DownloadRegistrationReceiptObservation
 }
+// What C2 and C1 durably hold for one attempt at this moment. It is history,
+// never permission: noBoundOperation means both tables were validated and
+// neither names the attempt, while unknown means that C2 is not installed.
+// A bound intent carries C2's runtime item ID, not C4's stable ItemID.
+public enum DownloadRegistrationAttemptReview: Sendable {
+    case unknown
+    case noBoundOperation(AttemptID)
+    case bound(intent: DownloadRegistrationIntent, review: DownloadRegistrationLocalReview)
+    case registered(RegisteredRecording)
+}
 
 // Storage operations only: no publication, cleanup, card I/O, queue advancement,
 // or choice of the later transport-side synchronous/asynchronous hook signature.
@@ -53,6 +63,12 @@ public struct DownloadRegistrationHandoff: Sendable {
     // publishes, deletes, emits completion, or restores an old authorization.
     public func localReview(for operation: OperationID) async throws -> DownloadRegistrationLocalReview {
         try await library.withValidatedDatabase { db in try db.downloadLocalReview(operation) }
+    }
+    // Same read-only rules, for a caller whose journal may not know whether an
+    // operation was bound. Do not cache the answer as a retry permit: consumers
+    // repeat downloadAttemptReview in the library turn that writes.
+    public func localReview(forAttempt attempt: AttemptID) async throws -> DownloadRegistrationAttemptReview {
+        try await library.withValidatedDatabase { db in try db.downloadAttemptReview(attempt) }
     }
     // Normal completion is scoped to exactly one bound operation. Only explicit
     // reopen recovery scans historical handoffs and records recovered=true.
@@ -132,6 +148,11 @@ private struct C2StoredHandoff: Sendable {
     let receipt: DownloadPublicationReceipt?
     let state: DownloadRegistrationState
     let recovered: Bool
+}
+private enum C2AttemptBinding: Sendable {
+    case notInstalled, absent
+    case handoff(DownloadRegistrationIntent)
+    case registered(RegisteredRecording)
 }
 
 extension LibraryDatabase {
@@ -335,6 +356,82 @@ extension LibraryDatabase {
                 return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil, receiptObservation: receiptObservation)
             }
         }
+    }
+    // Synchronous so that a consumer can ask again in the same library actor
+    // turn that then writes. It opens its own reads: call it before
+    // validatedWrite, never inside a validatedRead or validatedWrite closure.
+    func downloadAttemptReview(_ attempt: AttemptID) throws -> DownloadRegistrationAttemptReview {
+        let binding = try validatedRead { db in try attemptBinding(attempt, db: db) }
+        switch binding {
+        case .notInstalled: return .unknown
+        case .absent: return .noBoundOperation(attempt)
+        case .registered(let value): return .registered(value)
+        case .handoff(let intent):
+            // Receipt, part and committed-identity checks stay in localReview.
+            let review = try downloadLocalReview(intent.operationID)
+            guard let resolution = review.resolution, resolution.operationID == intent.operationID,
+                  resolution.attemptID == attempt else { throw StoreIssue.storageUnavailable }
+            if let registered = resolution.registered { return .registered(registered) }
+            return .bound(intent: intent, review: review)
+        }
+    }
+    private func attemptBinding(_ attempt: AttemptID, db: Database) throws -> C2AttemptBinding {
+        let key = Self.key(attempt)
+        let committed = try String.fetchAll(db, sql: "SELECT operation_id FROM registration_operations WHERE attempt_id=?",
+                                            arguments: [key]).map { try coherentRegistration($0, db: db) }
+        guard committed.count <= 1 else { throw StoreIssue.operationConflict }
+        guard try handoffInstalled(db) else {
+            if let value = committed.first { return .registered(value) }
+            return .notInstalled
+        }
+        let bound = try String.fetchAll(db, sql: "SELECT operation_id FROM download_registration_handoffs WHERE attempt_id=?",
+                                        arguments: [key]).map { try coherentHandoff($0, db: db) }
+        guard bound.count <= 1 else { throw StoreIssue.operationConflict }
+        if let intent = bound.first?.intent {
+            guard committed.allSatisfy({ $0.registration.operationID == intent.operationID }) else { throw StoreIssue.operationConflict }
+            return .handoff(intent)
+        }
+        if let value = committed.first {
+            // This operation must not also be a handoff of another attempt.
+            guard try storedDownload(value.registration.operationID, db: db) == nil else { throw StoreIssue.operationConflict }
+            return .registered(value)
+        }
+        // Absence is a claim about every row. One whose key disagrees with its
+        // own stored request could be hiding this attempt, so check them all.
+        for operation in try String.fetchAll(db, sql: "SELECT operation_id FROM download_registration_handoffs") {
+            guard try coherentHandoff(operation, db: db).intent.attemptID != attempt else { throw StoreIssue.storageUnavailable }
+        }
+        for operation in try String.fetchAll(db, sql: "SELECT operation_id FROM registration_operations") {
+            guard try coherentRegistration(operation, db: db).registration.attemptID != attempt else { throw StoreIssue.storageUnavailable }
+        }
+        return .absent
+    }
+    // The shared header check validates C2's table only when the ledger lists
+    // it. A table without its ledger row is a partial schema, not an empty one.
+    private func handoffInstalled(_ db: Database) throws -> Bool {
+        func exists(_ table: String) throws -> Bool {
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?", arguments: [table]) == 1
+        }
+        let identifier = LibraryBusinessMigration.downloadRegistration.registration.identifier
+        let applied = try exists("business_migrations")
+            && Int.fetchOne(db, sql: "SELECT count(*) FROM business_migrations WHERE identifier=?", arguments: [identifier]) == 1
+        guard try exists("download_registration_handoffs") == applied else { throw StoreIssue.storageUnavailable }
+        return applied
+    }
+    private func coherentHandoff(_ operation: String, db: Database) throws -> C2StoredHandoff {
+        guard let id = UUID(uuidString: operation),
+              let stored = try storedDownload(OperationID(id), db: db) else { throw StoreIssue.storageUnavailable }
+        return stored
+    }
+    // C1's own lookup, plus agreement with the request C1 stored beside it.
+    private func coherentRegistration(_ operation: String, db: Database) throws -> RegisteredRecording {
+        guard let id = UUID(uuidString: operation),
+              let value = try registeredWithinTransaction(OperationID(id), db: db),
+              let data = try Data.fetchOne(db, sql: "SELECT request_json FROM registration_operations WHERE operation_id=?", arguments: [operation]),
+              let request = try? JSONDecoder().decode(CompleteCopyRegistration.self, from: data),
+              request.operationID == value.registration.operationID,
+              request.attemptID == value.registration.attemptID else { throw StoreIssue.storageUnavailable }
+        return value
     }
     func downloadResolution(_ operation: OperationID) throws -> DownloadRegistrationResolution? {
         try validatedRead { db in

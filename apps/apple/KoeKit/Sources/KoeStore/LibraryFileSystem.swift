@@ -54,6 +54,8 @@ final class LibraryRootLease: @unchecked Sendable {
     private let identityTesting: LibraryIdentityTestHooks?
     private let releaseLock = NSLock()
     private var released = false
+    private var releaseRequested = false
+    private var runtimePins: Set<UUID> = []
 
     private init(reference: ManagedLibraryRoot, path: String, root: Int32, state: Int32, audio: Int32, lock: Int32,
                  identityTesting: LibraryIdentityTestHooks?) throws {
@@ -77,6 +79,23 @@ final class LibraryRootLease: @unchecked Sendable {
     deinit { release() }
     func release() {
         releaseLock.lock(); defer { releaseLock.unlock() }
+        releaseRequested = true
+        if runtimePins.isEmpty { finishReleaseLocked() }
+    }
+    // The custody owner, not a caller boolean, keeps this exact acquired OS
+    // lease pinned. Neither this UUID nor any descriptor leaves KoeStore.
+    func pinTaskRuntime(_ pin: UUID) throws {
+        releaseLock.lock(); defer { releaseLock.unlock() }
+        try validateLocked(requireIdentity: true)
+        guard runtimePins.insert(pin).inserted else { throw StoreIssue.operationConflict }
+    }
+    func returnTaskRuntimePin(_ pin: UUID) {
+        releaseLock.lock(); defer { releaseLock.unlock() }
+        guard runtimePins.remove(pin) != nil else { return }
+        if releaseRequested && runtimePins.isEmpty { finishReleaseLocked() }
+    }
+    // releaseLock is held; close/release may be repeated, never unlock twice.
+    private func finishReleaseLocked() {
         guard !released else { return }; released = true
         _ = libraryFileLock(lockFD, LOCK_UN)
         for fd in [lockFD, audioFD, stateFD, rootFD] { Darwin.close(fd) }
@@ -233,7 +252,7 @@ final class LibraryRootLease: @unchecked Sendable {
     // Caller already owns releaseLock. Never call the locking wrapper from
     // inside a descriptor scope: NSLock is intentionally nonrecursive.
     private func validateLocked(requireIdentity: Bool) throws {
-        guard !released else { throw StoreIssue.closed }
+        guard !released, !releaseRequested else { throw StoreIssue.closed }
         let reopened = try Self.walk(path.split(separator: "/").map(String.init)); defer { Darwin.close(reopened) }
         guard try LibraryObjectID(Self.directory(rootFD)) == identity.root,
               try LibraryObjectID(Self.directory(reopened)) == identity.root else { throw StoreIssue.rootIdentityMismatch }
