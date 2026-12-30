@@ -1,5 +1,7 @@
 // 自包含的场景链接使每张预览和新标签页都有相同起点。只使用固定演示数据。
 (() => {
+  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
+  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
   const query = new URLSearchParams(location.search);
   const scene = query.get('scene') || 'daily';
   const carried = window.koeDemoState;
@@ -46,7 +48,9 @@
   const badge = `<span class="badge badge-detail">${icon}</span>`;
   const kv = (name, value) => `<div class="kv"><span class="kv-k">${name}</span><span class="kv-v tnum">${value}</span></div>`;
   const unverified = scene === 'firmware' || query.get('unverified') === '1';
-  const card = name => 'card.html?scene=' + name + (unverified ? '&unverified=1' : '');
+  const card = name => name === 'list' && query.get('memory') === '1'
+    ? 'card.html?prototype=wifi&variant=A&demo=normal&memory=1'
+    : 'card.html?scene=' + name + (unverified ? '&unverified=1' : '');
   const warning = (text, action, type = 'warn') =>
     `<div class="banner ${type}"><span class="banner-text">${text}</span>${action}</div>`;
 

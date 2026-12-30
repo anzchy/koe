@@ -154,6 +154,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const context = '&daily=' + (params.get('daily') || '1') + '&done=' + (params.get('done') ?? 'client');
     document.querySelectorAll('#key-actions a').forEach(a => a.href = 'card.html?scene=list' + context);
   }
+  // Only the memory-only journey repairs reconnect to the selected Wi-Fi page.
+  // The historical route above and the HTML fallback keep their old destination.
+  if (params.get('memory') === '1') {
+    byId('key-reconnect').href = 'card.html?prototype=wifi&variant=A&demo=normal&memory=1';
+  }
   const replaceKey = byId('replace-key');
   const cardStatus = byId('card-status');
   if (scene === 'card' || scene === 'repair') document.querySelector('[data-tab="card"]').click();

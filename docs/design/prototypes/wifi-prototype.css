@@ -1,0 +1,102 @@
+/* THROWAWAY selected Wi-Fi fast-transfer UI. Every rule is opt-in scoped; proto.css stays intact. */
+html[data-wifi-prototype] .wifi-workspace { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+html[data-wifi-prototype] .wifi-workspace > .col-bar { background: var(--bg-canvas); }
+html[data-wifi-prototype] .wifi-bar-note { color: var(--text-secondary); font-size: 11px; }
+html[data-wifi-prototype] .wifi-view { flex: 1; min-height: 0; overflow: auto; }
+html[data-wifi-prototype] h2 { font-size: 20px; letter-spacing: -.025em; line-height: 1.35; }
+html[data-wifi-prototype] h3 { font-size: 15px; line-height: 1.45; }
+html[data-wifi-prototype] .wifi-muted { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
+html[data-wifi-prototype] .wifi-ok { color: var(--status-ok-t); }
+html[data-wifi-prototype] .wifi-warning { color: var(--status-warn-t); font-size: 12px; line-height: 1.65; }
+html[data-wifi-prototype] .wifi-eyebrow { color: var(--status-run-t); font-size: 11px; font-weight: 600; letter-spacing: .03em; }
+html[data-wifi-prototype] .wifi-intro { margin-top: 6px; color: var(--text-secondary); line-height: 1.65; }
+html[data-wifi-prototype] .wifi-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+html[data-wifi-prototype] .wifi-actions .btn { min-height: 30px; height: auto; padding-block: 6px; white-space: normal; text-align: left; }
+html[data-wifi-prototype] .wifi-summary { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 12px; color: var(--text-secondary); padding: 14px 0; }
+html[data-wifi-prototype] .wifi-summary b { font-variant-numeric: tabular-nums; }
+html[data-wifi-prototype] .wifi-progress { display: grid; gap: 7px; margin-top: 18px; font-size: 12px; }
+html[data-wifi-prototype] .wifi-progress progress { width: 100%; height: 7px; accent-color: var(--accent); }
+html[data-wifi-prototype] .wifi-progress > span { color: var(--text-secondary); font-size: 11px; }
+html[data-wifi-prototype] .wifi-selection { border: 0; min-width: 0; }
+html[data-wifi-prototype] .wifi-selection legend { font-size: 11px; color: var(--text-secondary); padding: 14px 0 6px; }
+html[data-wifi-prototype] .wifi-record { display: flex; align-items: center; gap: 10px; padding: 15px 4px; border-bottom: 1px solid var(--hairline); cursor: pointer; }
+html[data-wifi-prototype] input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; flex: none; }
+html[data-wifi-prototype] .wifi-record > span:first-of-type { flex: 1; min-width: 0; }
+html[data-wifi-prototype] .wifi-record strong { display: block; font-size: 13px; font-weight: 550; }
+html[data-wifi-prototype] .wifi-record small { display: block; color: var(--text-secondary); font-size: 11px; margin-top: 4px; }
+html[data-wifi-prototype] .wifi-record > .wifi-ok { font-size: 11px; }
+html[data-wifi-prototype] .wifi-live { flex: none; border-top: 1px solid var(--hairline); padding: 6px 16px; font-size: 11px; color: var(--text-secondary); background: var(--bg-surface); }
+/* A: recognizable narrow recording list and inline, primary detail pane. */
+html[data-wifi-prototype] .wifi-layout-a { display: grid; grid-template-columns: 270px minmax(0,1fr); height: 100%; }
+html[data-wifi-prototype] .wifi-a-list { padding: 16px; overflow: auto; border-right: 1px solid var(--hairline); }
+html[data-wifi-prototype] .wifi-section-label { font-size: 13px; font-weight: 600; }
+html[data-wifi-prototype] .wifi-a-list > .wifi-muted { margin-top: 16px; }
+html[data-wifi-prototype] .wifi-a-detail { padding: 28px 26px; overflow: auto; }
+html[data-wifi-prototype] .wifi-a-detail h2 { margin-top: 8px; }
+html[data-wifi-prototype] .wifi-inline-status { padding: 20px; background: var(--bg-surface); border: 1px solid var(--stroke); border-radius: 10px; }
+html[data-wifi-prototype] .wifi-inline-status.is-warning { border-color: var(--status-warn-g); }
+html[data-wifi-prototype] .wifi-inline-status p { margin-top: 7px; color: var(--text-secondary); font-size: 13px; line-height: 1.65; }
+html[data-wifi-prototype] .wifi-network-detail { border-top: 1px solid var(--hairline); margin-bottom: 16px; }
+html[data-wifi-prototype] .wifi-network-detail > div { display: flex; gap: 12px; justify-content: space-between; font-size: 12px; padding-top: 10px; }
+html[data-wifi-prototype] .wifi-network-detail dt { color: var(--text-secondary); flex: none; }
+html[data-wifi-prototype] .wifi-network-detail dd { text-align: right; }
+/* Tools below the app frame, never mistaken for shipping product controls. */
+html[data-wifi-prototype] .wifi-design { width: min(1120px,100%); background: var(--bg-surface); border: 1px dashed var(--stroke); padding: 18px 22px; border-radius: 10px; margin: 8px auto 0; }
+html[data-wifi-prototype] .wifi-design h2 { font-size: 15px; margin-bottom: 12px; }
+html[data-wifi-prototype] .wifi-design-controls { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center; }
+html[data-wifi-prototype] .wifi-design-controls label { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+html[data-wifi-prototype] .wifi-design select { border: 1px solid var(--stroke); border-radius: 6px; padding: 5px; background: var(--bg-canvas); font-size: 12px; }
+html[data-wifi-prototype] .wifi-design > p { font-size: 12px; line-height: 1.6; margin-top: 12px; color: var(--text-secondary); }
+html[data-wifi-prototype] .wifi-design details { margin-top: 12px; font-size: 12px; }
+html[data-wifi-prototype] .wifi-design pre { margin-top: 10px; background: var(--bg-canvas); border-radius: 6px; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 11px; }
+@media (max-width: 1080px) {
+  html[data-wifi-prototype] .wifi-layout-a { grid-template-columns: 250px minmax(0,1fr); }
+  html[data-wifi-prototype] .wifi-a-detail { padding: 22px 20px; }
+}
+
+/* R2: A selected direction. Fixed network/actions shelf keeps escape routes visible. */
+html[data-wifi-prototype] .wifi-global-task { flex: none; display: flex; align-items: center; gap: 8px; min-height: 52px; padding: 8px 12px; background: var(--warn-tint); border-bottom: 1px solid var(--stroke); font-size: 11px; }
+html[data-wifi-prototype] #wifi-global-message { flex: 1; min-width: 0; line-height: 1.5; }
+html[data-wifi-prototype] .wifi-global-task .btn { flex: none; }
+html[data-wifi-prototype] .wifi-view[data-variant="A"] { overflow: hidden; }
+html[data-wifi-prototype] .wifi-layout-a { grid-template-columns: 280px minmax(0,1fr); }
+html[data-wifi-prototype] .wifi-a-list { padding: 0 12px; }
+html[data-wifi-prototype] .wifi-list-head { padding: 12px 0 8px; border-bottom: 1px solid var(--hairline); }
+html[data-wifi-prototype] .wifi-list-head > b { display: block; font-size: 12px; }
+html[data-wifi-prototype] .wifi-list-head > div { display: flex; gap: 6px; padding-block: 8px; }
+html[data-wifi-prototype] .wifi-list-head .btn { height: 24px; font-size: 11px; padding-inline: 8px; }
+html[data-wifi-prototype] .wifi-list-head small { color: var(--text-secondary); font-size: 11px; line-height: 1.5; }
+html[data-wifi-prototype] .wifi-record { padding: 12px 0; }
+html[data-wifi-prototype] .wifi-record small { font-size: 10.5px; line-height: 1.4; }
+html[data-wifi-prototype] .wifi-a-detail { padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+html[data-wifi-prototype] .wifi-phase-content { flex: 1; min-height: 0; padding: 16px 18px; overflow: auto; }
+html[data-wifi-prototype] .wifi-phase-content h2 { font-size: 18px; margin-top: 7px; }
+html[data-wifi-prototype] .wifi-phase-copy { font-size: 12.5px; line-height: 1.65; }
+html[data-wifi-prototype] .wifi-phase-content .wifi-summary { gap: 6px 12px; padding-block: 9px; font-size: 11px; }
+html[data-wifi-prototype] .wifi-phase-content > .wifi-muted { margin-top: 10px; }
+html[data-wifi-prototype] .wifi-action-shelf { flex: none; padding: 10px 14px; background: var(--bg-surface); border-top: 1px solid var(--stroke); }
+html[data-wifi-prototype] .wifi-network-strip { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; font-size: 10.5px; line-height: 1.4; }
+html[data-wifi-prototype] .wifi-network-strip b { font-weight: 550; }
+html[data-wifi-prototype] .wifi-action-shelf > .wifi-muted { font-size: 10.5px; margin-top: 5px; }
+html[data-wifi-prototype] .wifi-action-shelf .wifi-actions { margin-top: 9px; gap: 6px; }
+html[data-wifi-prototype] .wifi-action-shelf .btn { font-size: 11.5px; min-height: 28px; padding: 5px 9px; }
+html[data-wifi-prototype] .wifi-initial-actions #wifi-action-fallback { border-color: transparent; background: transparent; text-decoration: underline; color: var(--text-secondary); }
+html[data-wifi-prototype] .wifi-consent { border-left: 3px solid var(--status-warn-g); background: var(--warn-tint); padding: 10px 12px; margin-top: 12px; font-size: 12px; line-height: 1.65; }
+html[data-wifi-prototype] .wifi-consent p { margin-top: 6px; }
+html[data-wifi-prototype] .wifi-consent ul { padding-left: 16px; }
+html[data-wifi-prototype] .wifi-checking { margin-top: 12px; padding: 10px; background: var(--run-tint); color: var(--status-run-t); font-size: 12px; }
+html[data-wifi-prototype] .wifi-live { min-height: 28px; max-height: 44px; overflow: auto; line-height: 1.45; }
+html[data-wifi-prototype] .device-sub { white-space: normal; font-size: 10.5px; }
+html[data-wifi-prototype] .wifi-library { padding: 22px 24px; height: 100%; overflow: auto; }
+html[data-wifi-prototype] .wifi-library > p { margin: 12px 0; color: var(--text-secondary); line-height: 1.7; }
+html[data-wifi-prototype] .wifi-library-list { margin-block: 18px; }
+html[data-wifi-prototype] .wifi-library-list article { padding: 16px 0; border-bottom: 1px solid var(--hairline); display: flex; align-items: center; justify-content: space-between; gap: 15px; }
+html[data-wifi-prototype] .wifi-library-list p, html[data-wifi-prototype] .wifi-library-list small { margin-top: 6px; font-size: 11px; display: block; }
+html[data-wifi-prototype] .wifi-library aside { padding: 14px; background: var(--warn-tint); margin-bottom: 16px; }
+html[data-wifi-prototype] .wifi-library aside p { margin-top: 10px; }
+html[data-wifi-prototype] .wifi-consent-check { display: flex; align-items: center; gap: 9px; margin-top: 20px; }
+html[data-wifi-prototype] .wifi-design-controls + .wifi-design-controls { border-top: 1px dashed var(--stroke); margin-top: 12px; padding-top: 12px; }
+html[data-win="min"][data-wifi-prototype] .wifi-layout-a { grid-template-columns: 260px minmax(0,1fr); }
+html[data-win="min"][data-wifi-prototype] .wifi-phase-content { padding: 12px 14px; }
+html[data-win="min"][data-wifi-prototype] .wifi-live { max-height: 30px; }
+html[data-wifi-prototype] [data-wifi-action="task"][role="button"] { cursor: pointer; }

@@ -1,5 +1,7 @@
 // koe · 原型共享控件。旅程和各页场景可直接从 file:// 打开。
 (function () {
+  // Throwaway Wi-Fi opt-in: skip ALL legacy initialization/storage; normal route is unchanged.
+  if (new URLSearchParams(location.search).get('prototype') === 'wifi') return;
   var root = document.documentElement;
   var RATES = ['0.75×', '1.0×', '1.25×', '1.5×', '2.0×'];
 
@@ -8,13 +10,14 @@
   // 不改变任何屏幕 .mac 窗口的布局（便于导入 Figma / Claude design）。
   var params = new URLSearchParams(location.search);
   var isEmbed = ['1', 'true'].includes(params.get('embed'));
+  var memoryOnly = isEmbed || params.get('memory') === '1';
   var urlMode = ['dark', 'light'].includes(params.get('mode')) ? params.get('mode') : null;
 
   // One-use, same-tab handoff. Direct presets, map frames and new tabs start fresh.
   var stateKey = 'koe-demo-state';
   var standalone = /\/(empty|index|states|user-journey)\.html$/.test(location.pathname);
   window.koeDemoState = null;
-  if (!isEmbed && window.top === window) {
+  if (!memoryOnly && window.top === window) {
     try {
       var handoff = JSON.parse(sessionStorage.getItem(stateKey));
       sessionStorage.removeItem(stateKey);
@@ -29,9 +32,10 @@
   window.koeLink = function (href, continueSession = true) {
     var url = new URL(href, location.href);
     url.searchParams.delete('carry');
+    if (memoryOnly) url.searchParams.set('memory','1');
     url.searchParams.set('mode', root.dataset.mode || 'light');
     var reset = standalone || /\/(empty|index|states|user-journey)\.html$/.test(url.pathname);
-    if (!isEmbed && window.top === window && continueSession) {
+    if (!memoryOnly && window.top === window && continueSession) {
       try {
         sessionStorage.removeItem(stateKey);
         var state = window.koeSnapshot ? window.koeSnapshot() : window.koeDemoState;
@@ -49,10 +53,11 @@
   }, true);
 
   function getSaved(key, fallback) {
+    if (memoryOnly) return fallback;
     try { return localStorage.getItem(key) || fallback; } catch (e) { return fallback; }
   }
   function save(key, val) {
-    if (isEmbed) return;
+    if (memoryOnly) return;
     try { localStorage.setItem(key, val); } catch (e) {}
   }
 
