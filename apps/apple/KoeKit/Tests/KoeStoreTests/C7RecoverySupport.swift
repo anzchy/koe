@@ -15,7 +15,7 @@ func c7OldLibrary(_ fixture: C5RetentionFixture, withC2: Bool = false) async thr
     try await fixture.seed(library)
     if withC2 { try await library.withValidatedDatabase { try $0.applyBusinessMigrations([.downloadRegistration]) } }
     await library.close()
-    guard try fixture.sql("SELECT count(*) FROM sqlite_master WHERE name='retention_download_facts'") == "0" else { throw C7Setup.fixture }
+    guard try await fixture.sql("SELECT count(*) FROM sqlite_master WHERE name='retention_download_facts'") == "0" else { throw C7Setup.fixture }
 }
 extension C5RetentionFixture {
     var layout: LibraryLayout { LibraryLayout(root: root) }
@@ -32,23 +32,23 @@ extension C5RetentionFixture {
                 "synthetic-c5-entry", "20260101000000", String(bytes.count), key(r.copy.id), r.copy.relativePath.value, r.copy.sha256].joined(separator: "|")
     }
     // /usr/bin/sqlite3 is a separate process and a separate SQLite build.
-    func facts(at database: URL? = nil) throws -> String {
-        try c7SQLite(database ?? layout.databaseLocation, """
+    func facts(at database: URL? = nil) async throws -> String {
+        try await c7SQLite(database ?? layout.databaseLocation, """
             SELECT o.operation_id,o.attempt_id,r.recording_id,r.title,s.source_id,s.verified_serial,s.original_name,s.recorded_time,
                 c.byte_count,c.copy_id,c.relative_path,c.sha256
             FROM registration_operations o JOIN logical_recordings r USING(recording_id) JOIN recording_sources s USING(source_id) JOIN local_copies c USING(copy_id)
             """)
     }
     func names(_ directory: URL) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted() }
-    func page(of object: String) throws -> (offset: UInt64, size: Int) {
-        guard let root = UInt64(try sql("SELECT rootpage FROM sqlite_master WHERE name='\(object)'")),
-              let size = Int(try sql("PRAGMA page_size")), root > 1 else { throw C7Setup.fixture }
+    func page(of object: String) async throws -> (offset: UInt64, size: Int) {
+        guard let root = UInt64(try await sql("SELECT rootpage FROM sqlite_master WHERE name='\(object)'")),
+              let size = Int(try await sql("PRAGMA page_size")), root > 1 else { throw C7Setup.fixture }
         return ((root - 1) * UInt64(size), size)
     }
     // Overwrites one whole b-tree page in place and moves SQLite's change
     // counter, so an already open connection cannot answer from its cache.
-    func damagePage(of object: String) throws {
-        let page = try page(of: object)
+    func damagePage(of object: String) async throws {
+        let page = try await page(of: object)
         try overwrite(page.offset, Data(repeating: 0xFF, count: page.size))
         try overwrite(24, Data([0x7F, 0, 0, 1]))
     }
@@ -57,21 +57,23 @@ extension C5RetentionFixture {
         defer { try? file.close() }
         try file.seek(toOffset: offset); try file.write(contentsOf: data); try file.synchronize()
     }
-    func edit(_ statement: String) throws { _ = try c7SQLite(layout.databaseLocation, statement, readOnly: false) }
+    func edit(_ statement: String) async throws { _ = try await c7SQLite(layout.databaseLocation, statement, readOnly: false) }
 }
-func c7SQLite(_ database: URL, _ query: String, readOnly: Bool = true) throws -> String {
-    let process = Process(), output = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-    process.arguments = (readOnly ? ["-readonly"] : []) + [database.path, query]
-    process.standardOutput = output; process.standardError = FileHandle.nullDevice
-    try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else { throw C7Setup.fixture }
-    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+func c7SQLite(_ database: URL, _ query: String, readOnly: Bool = true) async throws -> String {
+    try await StoreTestBlocking.run {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        process.arguments = (readOnly ? ["-readonly"] : []) + [database.path, query]
+        process.standardOutput = output; process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw C7Setup.fixture }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
-func c7Tables(_ database: URL) throws -> String {
-    try c7SQLite(database, "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name)")
+func c7Tables(_ database: URL) async throws -> String {
+    try await c7SQLite(database, "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name)")
 }
 func c7Issue(_ body: () async throws -> Void) async -> StoreIssue? {
     do { try await body(); return nil } catch { return error as? StoreIssue ?? .storageUnavailable }
