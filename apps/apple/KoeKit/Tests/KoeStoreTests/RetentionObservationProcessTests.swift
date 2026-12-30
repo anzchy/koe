@@ -80,7 +80,8 @@ final class C5RetentionFixture {
     }
     func run(_ action: String, record: RetentionDownloadRecord? = nil,
              observations: [RetentionObservation] = [], attemptID: AttemptID,
-             withRegistration: Bool = false) throws -> C5ProcessResult {
+             withRegistration: Bool = false) async throws -> C5ProcessResult {
+        let executable = self.executable, sandbox = self.sandbox
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw C5FixtureIssue.helperNotBuilt }
         let request = sandbox.appendingPathComponent("\(UUID()).request.json")
         let response = sandbox.appendingPathComponent("\(UUID()).response.json")
@@ -88,55 +89,60 @@ final class C5RetentionFixture {
                                      attemptID: attemptID, registration: withRegistration ? registration : nil,
                                      completeInput: withRegistration ? input : nil)
         try JSONEncoder().encode(value).write(to: request, options: .withoutOverwriting)
-        let process = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
-        process.executableURL = executable
-        process.arguments = ["--c5-retention-test-v1", sandbox.path, request.path, response.path]
-        process.standardOutput = output; process.standardError = errors
-        process.terminationHandler = { _ in ended.signal() }
-        try process.run()
-        guard ended.wait(timeout: .now() + 8) == .success else {
-            if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
-            throw C5FixtureIssue.processDeadline
+        return try await StoreTestBlocking.run {
+            let process = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
+            process.executableURL = executable
+            process.arguments = ["--c5-retention-test-v1", sandbox.path, request.path, response.path]
+            process.standardOutput = output; process.standardError = errors
+            process.terminationHandler = { _ in ended.signal() }
+            try process.run()
+            guard ended.wait(timeout: .now() + 8) == .success else {
+                if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+                throw C5FixtureIssue.processDeadline
+            }
+            let data = try? Data(contentsOf: response)
+            return C5ProcessResult(code: process.terminationStatus,
+                reply: data.flatMap { try? JSONDecoder().decode(C5ProcessReply.self, from: $0) },
+                output: output.fileHandleForReading.readDataToEndOfFile(),
+                diagnostic: errors.fileHandleForReading.readDataToEndOfFile())
         }
-        let data = try? Data(contentsOf: response)
-        return C5ProcessResult(code: process.terminationStatus,
-            reply: data.flatMap { try? JSONDecoder().decode(C5ProcessReply.self, from: $0) },
-            output: output.fileHandleForReading.readDataToEndOfFile(),
-            diagnostic: errors.fileHandleForReading.readDataToEndOfFile())
     }
     // Read-only SQL is a secondary oracle for migration and row counts, never
     // a substitute for the independently reopened public API assertions.
-    func sql(_ query: String) throws -> String {
-        let process = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        process.arguments = ["-readonly", LibraryLayout(root: root).databaseLocation.path, query]
-        process.standardOutput = output; process.standardError = errors
-        process.terminationHandler = { _ in ended.signal() }
-        try process.run()
-        guard ended.wait(timeout: .now() + 5) == .success else {
-            if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
-            throw C5FixtureIssue.processDeadline
+    func sql(_ query: String) async throws -> String {
+        let database = LibraryLayout(root: root).databaseLocation
+        return try await StoreTestBlocking.run {
+            let process = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+            process.arguments = ["-readonly", database.path, query]
+            process.standardOutput = output; process.standardError = errors
+            process.terminationHandler = { _ in ended.signal() }
+            try process.run()
+            guard ended.wait(timeout: .now() + 5) == .success else {
+                if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+                throw C5FixtureIssue.processDeadline
+            }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            guard process.terminationStatus == 0 else { throw C5FixtureIssue.sqliteFailure }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        guard process.terminationStatus == 0 else { throw C5FixtureIssue.sqliteFailure }
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
 @Suite struct RetentionObservationProcessTests {
-    @Test func markedFixtureHelperUsesPublicPrepareAndCreatesGenuineSQLite() throws {
+    @Test func markedFixtureHelperUsesPublicPrepareAndCreatesGenuineSQLite() async throws {
         let fixture = try C5RetentionFixture()
-        let prepared = try fixture.run("prepareNew", attemptID: AttemptID())
+        let prepared = try await fixture.run("prepareNew", attemptID: AttemptID())
         #expect(prepared.code == 0 && prepared.reply?.status == "prepared" && prepared.reply?.issue == nil)
         #expect(prepared.output == Data("C5_RETENTION_HELPER_COMPLETE\n".utf8))
         #expect(try Data(contentsOf: LibraryLayout(root: fixture.root).databaseLocation).prefix(16)
                 == Data("SQLite format 3\u{0}".utf8))
-        #expect(try fixture.sql("SELECT identifier FROM business_migrations WHERE sequence=3;") == "c5.retention-observations.v1")
+        #expect(try await fixture.sql("SELECT identifier FROM business_migrations WHERE sequence=3;") == "c5.retention-observations.v1")
     }
 
     @Test(arguments: [RetentionVisibleOutcome.downloadSucceeded, .downloadSucceededCardUnconfirmed,
                       .downloadSucceededCardAnomalous, .downloadSucceededOriginalAbsent, .downloadFailed])
-    func fiveVisibleResultsSurviveWriterExitAndIndependentPublicReader(_ expected: RetentionVisibleOutcome) throws {
+    func fiveVisibleResultsSurviveWriterExitAndIndependentPublicReader(_ expected: RetentionVisibleOutcome) async throws {
         let fixture = try C5RetentionFixture(), attempt = AttemptID()
         let fact: RetentionDownloadFact = expected == .downloadFailed ? .noCompleteCopy : .completeCopySaved
         let rows: [RetentionObservation]
@@ -152,71 +158,71 @@ final class C5RetentionFixture {
             rows = [.init(stage: .afterDownload, evidence: .completeComparableAbsent)]
         }
         let record = RetentionDownloadRecord(attemptID: attempt, download: fact)
-        let writer = try fixture.run("writeNew", record: record, observations: rows, attemptID: attempt)
+        let writer = try await fixture.run("writeNew", record: record, observations: rows, attemptID: attempt)
         #expect(writer.code == 0 && writer.reply?.status == "found")
         // Even RED's refusal must not skip the independent public reader.
-        let reader = try fixture.run("queryExisting", attemptID: attempt)
+        let reader = try await fixture.run("queryExisting", attemptID: attempt)
         #expect(reader.code == 0 && reader.reply?.status == "found")
         #expect(reader.reply?.history?.record == record)
         #expect(reader.reply?.history?.observations == rows)
         #expect(reader.reply?.history?.assessment.outcome == expected)
         #expect(try Data(contentsOf: LibraryLayout(root: fixture.root).databaseLocation).prefix(16)
                 == Data("SQLite format 3\u{0}".utf8))
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies);") == "0|0")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies);") == "0|0")
     }
 
-    @Test func q32ReliablePairAndLaterUnknownSurviveThreeSeparateProcesses() throws {
+    @Test func q32ReliablePairAndLaterUnknownSurviveThreeSeparateProcesses() async throws {
         let fixture = try C5RetentionFixture(), attempt = AttemptID()
         let first = RetentionObservation(stage: .afterDownload, evidence: .completeComparablePresent)
         let second = RetentionObservation(stage: .afterReconnect, evidence: .completeComparableAbsent)
         let last = RetentionObservation(stage: .readOnlyRecheck, evidence: .unconfirmed)
-        let writer = try fixture.run("writeNew", record: .init(attemptID: attempt, download: .completeCopySaved),
+        let writer = try await fixture.run("writeNew", record: .init(attemptID: attempt, download: .completeCopySaved),
                                      observations: [first, second], attemptID: attempt)
-        let recheck = try fixture.run("appendExisting", observations: [last], attemptID: attempt)
-        let reader = try fixture.run("queryExisting", attemptID: attempt)
+        let recheck = try await fixture.run("appendExisting", observations: [last], attemptID: attempt)
+        let reader = try await fixture.run("queryExisting", attemptID: attempt)
         #expect(writer.code == 0 && recheck.code == 0 && reader.code == 0)
         #expect(reader.reply?.history?.observations == [first, second, last])
         #expect(reader.reply?.history?.assessment.outcome == .downloadSucceededCardAnomalous)
         #expect(reader.reply?.history?.record.download == .completeCopySaved)
-        #expect(try fixture.sql("SELECT count(*) FROM retention_observations;") == "3")
+        #expect(try await fixture.sql("SELECT count(*) FROM retention_observations;") == "3")
     }
 
-    @Test func readOnlyRecheckPreservesRegisteredSyntheticCopyAndAllRecordCounts() throws {
+    @Test func readOnlyRecheckPreservesRegisteredSyntheticCopyAndAllRecordCounts() async throws {
         let fixture = try C5RetentionFixture(), record = fixture.linkedRecord()
         let first = RetentionObservation(stage: .afterDownload, evidence: .completeComparablePresent)
         let check = RetentionObservation(stage: .readOnlyRecheck, evidence: .unconfirmed)
-        let writer = try fixture.run("writeNew", record: record, observations: [first],
+        let writer = try await fixture.run("writeNew", record: record, observations: [first],
                                      attemptID: record.attemptID, withRegistration: true)
-        let recheck = try fixture.run("appendExisting", observations: [check], attemptID: record.attemptID)
-        let reader = try fixture.run("queryExisting", attemptID: record.attemptID)
+        let recheck = try await fixture.run("appendExisting", observations: [check], attemptID: record.attemptID)
+        let reader = try await fixture.run("queryExisting", attemptID: record.attemptID)
         #expect(writer.code == 0 && recheck.code == 0 && reader.code == 0)
         #expect(reader.reply?.history?.record == record)
         #expect(reader.reply?.history?.observations == [first, check])
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "1|1|1")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "1|1|1")
         let copy = fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value)
         #expect(try Data(contentsOf: copy) == fixture.bytes)
         #expect(try Data(contentsOf: fixture.input) == fixture.bytes)
     }
 
-    @Test func duplicateObservationAcrossProcessesIsIdempotentAndConflictKeepsOriginal() throws {
+    @Test func duplicateObservationAcrossProcessesIsIdempotentAndConflictKeepsOriginal() async throws {
         let fixture = try C5RetentionFixture(), attempt = AttemptID()
         let observation = RetentionObservation(stage: .afterDownload, evidence: .completeComparablePresent)
-        let writer = try fixture.run("writeNew", record: .init(attemptID: attempt, download: .completeCopySaved),
+        let writer = try await fixture.run("writeNew", record: .init(attemptID: attempt, download: .completeCopySaved),
                                      observations: [observation], attemptID: attempt)
-        let duplicate = try fixture.run("appendExisting", observations: [observation], attemptID: attempt)
+        let duplicate = try await fixture.run("appendExisting", observations: [observation], attemptID: attempt)
         let conflict = RetentionObservation(id: observation.id, stage: .afterReconnect, evidence: .unconfirmed)
-        let refused = try fixture.run("appendExisting", observations: [conflict], attemptID: attempt)
-        let reader = try fixture.run("queryExisting", attemptID: attempt)
+        let refused = try await fixture.run("appendExisting", observations: [conflict], attemptID: attempt)
+        let reader = try await fixture.run("queryExisting", attemptID: attempt)
         #expect(writer.code == 0 && duplicate.code == 0 && reader.code == 0)
         #expect(refused.code == 2 && refused.reply?.issue == .operationConflict)
         #expect(reader.reply?.history?.observations == [observation])
-        #expect(try fixture.sql("SELECT count(*) FROM retention_observations;") == "1")
+        #expect(try await fixture.sql("SELECT count(*) FROM retention_observations;") == "1")
     }
 
-    @Test func hostHelperRejectsUnmarkedFixtureBeforeCreatingLibrary() throws {
+    @Test func hostHelperRejectsUnmarkedFixtureBeforeCreatingLibrary() async throws {
         let fixture = try C5RetentionFixture()
         try FileManager.default.removeItem(at: fixture.sandbox.appendingPathComponent(".koe-c5-retention-fixture-v1"))
-        let refused = try fixture.run("prepareNew", attemptID: AttemptID())
+        let refused = try await fixture.run("prepareNew", attemptID: AttemptID())
         #expect(refused.code == 64)
         #expect(!FileManager.default.fileExists(atPath: fixture.root.location.path))
         #expect(refused.reply == nil)

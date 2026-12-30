@@ -40,7 +40,7 @@ import Testing
         default:
             statement = "DELETE FROM business_migrations WHERE sequence IN (1,3)"; openIssue = .storageUnavailable
         }
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         try await expectUnrecognizedAndUntouched(fixture, openIssue: openIssue)
     }
 
@@ -55,7 +55,7 @@ import Testing
         case "owner": "UPDATE migration_registrations SET owner='Synthetic' \(row)"
         default: "UPDATE migration_registrations SET sequence=9 \(row)"
         }
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         try await expectUnrecognizedAndUntouched(fixture, openIssue: .storageUnavailable)
     }
 
@@ -72,7 +72,7 @@ import Testing
             statement = "UPDATE business_migrations SET checksum='\(String(repeating: "d", count: 64))' WHERE sequence=2"; openIssue = .operationConflict
         default: statement = "UPDATE business_migrations SET identifier='synthetic.wrong.c5' WHERE sequence=3"; openIssue = .operationConflict
         }
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         try await expectUnrecognizedAndUntouched(fixture, openIssue: openIssue)
     }
 
@@ -93,7 +93,7 @@ import Testing
         try await c7Upgrade(fixture)
         let upgraded = await LibraryRecovery.inspect(fixture.root)
         #expect(upgraded.condition == .ready)
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
     }
 
     // Control: other refusals keep their own meaning. The first case also has a
@@ -104,19 +104,19 @@ import Testing
         let condition: LibraryCondition, openIssue: StoreIssue
         switch fault {
         case "newerFormat":
-            try c7EditIntact(fixture, "DELETE FROM migration_registrations WHERE identifier='c1.initial.v1'; PRAGMA user_version=2")
+            try await c7EditIntact(fixture, "DELETE FROM migration_registrations WHERE identifier='c1.initial.v1'; PRAGMA user_version=2")
             condition = .futureVersion; openIssue = .unsupportedVersion
         case "newerHeader":
-            try c7EditIntact(fixture, "UPDATE library_header SET schema_version=2")
+            try await c7EditIntact(fixture, "UPDATE library_header SET schema_version=2")
             condition = .futureVersion; openIssue = .unsupportedVersion
         case "newerLedger":
-            try c7EditIntact(fixture, "INSERT INTO business_migrations VALUES('synthetic.unknown','Synthetic',4,'\(String(repeating: "b", count: 64))')")
+            try await c7EditIntact(fixture, "INSERT INTO business_migrations VALUES('synthetic.unknown','Synthetic',4,'\(String(repeating: "b", count: 64))')")
             condition = .futureVersion; openIssue = .unsupportedVersion
         case "damagedLedger":
-            try fixture.damagePage(of: "business_migrations")
+            try await fixture.damagePage(of: "business_migrations")
             condition = .damaged; openIssue = .storageUnavailable
         default:
-            try c7EditIntact(fixture, "UPDATE library_header SET library_id='\(UUID().uuidString.lowercased())'")
+            try await c7EditIntact(fixture, "UPDATE library_header SET library_id='\(UUID().uuidString.lowercased())'")
             condition = .identityMismatch; openIssue = .rootIdentityMismatch
         }
         let before = try C7Untouched(fixture)
@@ -133,7 +133,7 @@ import Testing
     // the altered state. The live database is then damaged so restore is allowed.
     private func expectBackupRefused(_ statement: String) async throws {
         let fixture = try await c7UpgradedLibrary()
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         let captured = try c7CaptureCurrentState(fixture)
         try #require(captured.number == 2)
         try fixture.overwrite(0, Data(repeating: 0xA5, count: 4096))
@@ -149,7 +149,7 @@ import Testing
         // The refusal must not block the valid backup.
         let receipt = try await LibraryRecovery.restore(fixture.root, backup: 1)
         #expect(receipt.restored == LibraryBackupReference(number: 1, appliedSequence: 1, recordingCount: 1))
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
 
