@@ -71,3 +71,23 @@ journal 挂起前后以及后续起步 await 返回时，重新核对 active／a
 nil 分支不生成观察 epoch、不调用 journal、不增加 await；旧 P1／C2 分支的状态、时序和资源释放流程保留。原 R2 四方法及 18 控制代码逐字冻结。本轮实际 GREEN 编译／运行均为 **NOT_RUN**，等待 Root 在固定源码上构建和反馈。
 
 本候选只接初始确认屏障。完整阶段历史、SQLite 提交／公开 Store、真实重开、新授权和 managed C2 组合仍是后续必验；内存 recorder 通过不能代替它们。共享 artifact 待 Root 在本轮冻结后协调唯一作者接入，未在本树提前应用。
+
+## Root R3 与共享接入 R4 回执
+
+Root 已实际运行原 4 个 Queue 方法及 18 个冻结控制，全部通过；之后在停写检查点接入唯一共享作者的 catalog／localReview 补丁。真实 Store、既有 RetentionProcessHarness 和 CLI 构建成功，27 个选中 C5／C2／SQL／Queue 控制通过，失败、错误、跳过均零，锁不变。平台仍为 OS27.0.1／Xcode27.3／Swift6.4.4，目标 26 尚未运行。
+
+该共享检查点只证明编译与旧控制兼容。它不等于新增公开迁移／localReview 行为已验收，更不是完整持久历史通过。
+
+## R4 公开 prepare 与只读事实候选（待 Root 实跑）
+
+新增 `TaskJournalStore.prepare()`，持有 `KoeLibrary`，仅通过库内验证边界调用共享的 `ensureTaskJournalMigrations()`。不复制 DDL、不导出数据库连接或文件描述符，不提供尚未实现的 record／history／query。普通 open 和未启用 C4 的 C5 prepare 不因此安装 C4。
+
+新增 6 个 `C4MigrationActivationTests` 方法与 4 个 `C4LocalReviewTests` 方法。测试通过真实公开 Store 入口安装迁移、提交 C2 事实和查询 localReview；隔离 SQLite 仅用于独立检查与精确故障注入，不充当生产安装入口。
+
+迁移控制覆盖显式激活与幂等、关闭重开及旧记录／字节／C2／C5 保留、字段与 CHECK／checksum／owner／声明漂移、未来版本与孤立表／登记、真实 trigger 阻断 applied-row 后原子回滚，以及关闭库拒绝隐式重开。回滚比较逻辑文件字节与结构，不要求 SQLite 回滚抹去文件修改时间。
+
+localReview 控制覆盖严格 receipt 和原 inode part、无 receipt／缺失／替换／同名 target／额外别名／内容漂移、已登记与已保存事实优先，以及真实关闭重开后的只读观察。查询前后比较库中所有普通文件的名称、字节、inode、链接数、权限和修改时间，并比较事件；包含 mainDB 中的 state／recovered 字节。复用 C2 公开 producer 和既有合成 fixture，不新增 receipt 解析器。nil 仍表示未取得肯定事实，不能解释成无副本、可发送、可删除或新授权。
+
+上述 10 个新方法的编译和行为运行均为 **NOT_RUN**，由 Root 在固定源码实际执行并检查非空 SwiftTesting XML。现有正确共享路径直接补独立正负回归，本轮没有声称新的行为 RED 或 GREEN。Queue／合同、既有测试、共享实现、Package 和锁保持冻结。
+
+后续仍需公开批次／attempt／history SQL、Queue durable recorder、七阶段真实进程退出重开、明确新授权从零、迟到旧消息隔离，以及 C2 取消／未知提交组合。内存 recorder、迁移或 point-in-time 事实均不能替代这些验收。完整回归、目标 26 CI、双审及设备范围尚未执行；本轮不授权设备、最终合入或关票。
