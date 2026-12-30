@@ -191,3 +191,25 @@ owned消费者现仅接受 `receiptObservation == noReceiptForBoundIntent` 的ma
 新增Cold控制仅区分两类事实：真实writer lease在时其他进程拒绝；即使数据库重新打开也不证明旧Queue已经退休。它们不构成冷retry正向验收。当前canonical close会释放writer lock，而journal/pub ack可能仍活跃；不能从epoch不同、history或调用方bool制造冷授权。需要唯一owner提供真实库lease与runtime activity的不可伪造pin/quiescence reservation，以及C2按attempt的正向查询以处理operation尚未写入journal的崩溃窗口。精确请求在私有交接；本轮没有新造FS锁/DDL/receipt解析器或假cold许可。
 
 唯一一次开发build-tests在SwiftPM manifest被sandbox拒绝，测试目标未编译、行为执行0，三份锁前后验证通过；未调整安全配置、权限或重试。当前所有新候选 **NOT_RUN**，未获GREEN。Root应在冻结点集成G1/Opus2共享artifact、重核绑定后实际构建和执行；冷重试入口与跨进程新授权/新attempt0字节仍BLOCKED，未完成#39或Ready/Draft门禁。
+
+## R16 已编译 A/B 的实际 cold 消费候选
+
+Root 在 5a42 检查点已实际完成 strict helper/test build、A custody12+B attempt7及105原控制，完整 Kit229/Store263/CLI15共507通过，fail/error/skip零；这是本轮输入，不是新实现验收。平台OS27.0.1/Swift6.4.4，不替代target26。历史R11的canonical API缺口已经R15补齐，本轮不重放旧候选。
+
+新增公开 `authorizeColdRetry(approval:replacing:)`：fresh Queue/ListingSelection批准后仅保存真实quiescence reservation；无C4 attempt写、无source动作。first connecting通过同library actor的promotion body新查 `downloadAttemptReview`，核库/batch/source/attempt/op/current pointer/epoch/sequence，原validatedWrite原子新增ordinal+1、waiting1/connecting2和零字节。C2 runtime ItemID只按canonical intent的attempt归属映射，不当C4稳定ItemID使用。unknown/registered/savedPending/不一致均拒绝；nil operation仍查B，两表正向noBound才可作absence事实。没有raw receipt SQL、reconcile或从文件名猜登记。
+
+所有实际adapter在warm prepare/createBatch之前持activity/lifetime call，journal写另持实际call；cold first body失败也先保留返回activity/unresolvedCall再result.get。catch/deinit不退休，不盲mint或重试写。显式durable resolution只读实际已提交行或完整原行/无新attempt的事务结果，完成对应真实call。history也按attempt补canonical强事实，不制造C2 recovered=false或新授权。
+
+Queue新增不可外部构造的有限退休证明：C4 opt-in shutdown/明确retire/成功terminal handoff先永久封住enqueue/start/control/advance/reconcile，再通知实际adapter。idle、record、finished均不退休，nil/P1原路径不增加此语义；未返回journal、C2 publisher、source.end或mandatory cleanup期间不能seal。wrapper必须forward，漏通知仍busy。未用cold reservation可显式cancel；同owner/successor竞争由canonical实际资源控制，而不是bool/epoch。
+
+新增11个runtime集成方法和4个self-child cold方法（参数各3/3，共8个process parent case）：真实producer hold/kill/reap后，新进程open实际lease、fresh Session/List/P1 verifier和cold入口，完成0起步/ordinal+1/完整合成字节/C2登记，保留旧part、旧history和其他item。另验无授权启动只读、未知/已登记/已发布拒绝、live核验失败零download begin、取消/竞争/旧proof、丢first-write返回后实际echo。新子进程仅指定suite/请求，私有marker、PID/owner/nofollow/长度上限、30秒/40秒/5秒reap与失败预算不变；不新建helper/DDL/CI。
+
+当前全部新代码与测试 **NOT_RUN**，本轮遵守delegator executor未native构建/运行。旧507源码/断言未改。透明record-only wrapper通过真实调用的TaskLocal route登记实际adapter，永久seal后转发同一真实证明；route仅通知关系，不判断quiescence、不持canonical token，最多8个实际接收者。显式retirement接口存在时不走兜底，漏forward仍busy；丢调用上下文且没有显式forward同样busy。没有反射/扫描wrapper或catch释放pin。新增透明转发正控，旧fixture无需改动。全新实现仍NOT_RUN，不宣称507兼容PASS、整票Ready或CI通过；Root须实际编译/新19case/原507/目标26验证。
+
+## R17 cold 编译屏障修正（未运行）
+
+Root 对 R16 做了真实 strict Swift6 build-tests，exit1、行为执行0，首处诊断为 TaskJournalDatabase 的 guard 最后条件使用 Optional.map 尾闭包被解析成 guard body。它不是行为RED。R17仅将该 map 的闭包括号化，nil/some operation比较、epoch/pointer/sequence检查与同事务拒绝语义完全保留；不调整cold/warm契约或任何断言/超时。其余owned差异已做静态审阅，静态审阅不代替Swift编译，也不声称排除了后续诊断。
+
+计数纠正：原507独立方法 + 新15方法（runtime11/process4）= 全量预期522；KitStore预计507、CLI15。process参数分支8次独列，新增父调用总19，不加成19个独立方法；R16私有报告的526为历史计数错误，不继续使用。不删任何positive3stage/refusal3stage/noGrant/liveRefusal场景。
+
+本轮未执行native。Root先重新strict build-tests，成功后再当前CLI/Retention、runtime11/process4（8参数调用）/原warm10/canonical21，随后完整回归。编译失败时方法数仍0，不能以重复frontend诊断统计测试失败；当前行为及Ready均未验证。

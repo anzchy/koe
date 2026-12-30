@@ -34,6 +34,9 @@ public actor DownloadQueue: DownloadProviding {
     private var lifecycleC2Began = false
     private var terminalRetryContexts: [UUID: DownloadTerminalRetryContext] = [:]
     private var retiredRetryItems: Set<UUID> = []
+    private var lifecycleSealed = false
+    private var lifecycleIdentity: UUID?
+    private var lifecycleRoute: DownloadLifecycleRetirementRoute?
     private enum LifecycleScope { case starting, receiving, publication, closing }
 
     private func lifecycleOwner(_ id: UUID, _ token: UUID, generation: UUID,
@@ -91,8 +94,9 @@ public actor DownloadQueue: DownloadProviding {
             if case .closing = scope {
                 // close cancelled its reader: terminal durability is a cleanup
                 // barrier and must not inherit that cooperative cancellation.
-                try await Task.detached { try await journal.record(checkpoint) }.value
-            } else { try await journal.record(checkpoint) }
+                let route = lifecycleRoute
+                try await Task.detached { try await downloadRecordLifecycle(journal, checkpoint, route: route) }.value
+            } else { try await downloadRecordLifecycle(journal, checkpoint, route: lifecycleRoute) }
         } catch {
             if active == id, attempt == token {
                 lifecycleFailed = true; paused = true
@@ -186,6 +190,8 @@ public actor DownloadQueue: DownloadProviding {
         self.publicationProbe = publicationProbe; self.managedPolicy = managedPolicy
         self.lifecycleJournal = lifecycleJournal
         self.lifecycleEpoch = lifecycleJournal.map { _ in UUID() }
+        self.lifecycleIdentity = lifecycleJournal.map { _ in UUID() }
+        self.lifecycleRoute = lifecycleJournal.map { _ in DownloadLifecycleRetirementRoute() }
     }
     private func observePublicationProbe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
         guard let publicationProbe else { return }
@@ -224,6 +230,7 @@ public actor DownloadQueue: DownloadProviding {
               managedContext?.itemID == id, !ending, !terminalStarted else { throw DownloadIssue.staleAttempt }
     }
     public func reconcileManaged(_ id: UUID) async throws -> ManagedRegistrationAcknowledgement {
+        guard !lifecycleSealed else { throw DownloadIssue.staleAttempt }
         guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         guard active == nil, !starting, !ending, managedReviewOwner == nil, let policy = managedPolicy else { throw DownloadIssue.busy }
         if let completed = managedResults[id], completed.permitsContinuation, managedRecords[id] == nil { return completed }
@@ -263,6 +270,7 @@ public actor DownloadQueue: DownloadProviding {
         return result
     }
     @discardableResult public func enqueue(_ request: DownloadRequest) throws -> UUID {
+        guard !lifecycleSealed else { throw DownloadIssue.staleAttempt }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         guard managedPolicy == nil || publicationProbe?.experiment == nil else { throw DownloadIssue.invalidTransfer }
         guard request.entry.byteCount > 0, request.entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw DownloadIssue.invalidSize }
@@ -300,7 +308,30 @@ public actor DownloadQueue: DownloadProviding {
               active == nil, attempt == nil, !starting, !ending, managedOwner == nil, lifecycleWriting == nil,
               ledger.items.first(where: { $0.id == id })?.state == item.state else { throw DownloadIssue.staleAttempt }
         retiredRetryItems.insert(id)
+        try await sealLifecycle(owningReview: owner)
         return result
+    }
+    /// An idle/report/shutdown return is not proof: this method seals all
+    /// future transport paths BEFORE notifying the actual durable adapter.
+    public func retireLifecycle() async throws { try await sealLifecycle(owningReview: nil) }
+    private func sealLifecycle(owningReview owner: UUID?) async throws {
+        guard let journal = lifecycleJournal, let identity = lifecycleIdentity,
+              active == nil, attempt == nil, !starting, !ending, !terminalStarted,
+              lifecycleWriting == nil, managedOwner == nil, control == nil,
+              managedReviewOwner == owner else { throw DownloadIssue.busy }
+        lifecycleSealed = true
+        let proof = DownloadQueueRetirement(identity: identity, runtimeItems: ledger.items.map(\.id),
+            terminalAttempts: Array(terminalRetryContexts.values))
+        if let receiver = journal as? any DownloadLifecycleRetirementReceiving {
+            // Explicit wrappers own forwarding: never bypass an omitted notify.
+            try await receiver.retireQueue(proof)
+        } else if let lifecycleRoute {
+            // Ordinary await-forwarding preserves this actual call context even
+            // across actor wrappers. A detached/lost context remains conservative.
+            try await lifecycleRoute.forward(proof)
+        } else { throw DownloadIssue.stateUnknown }
+        // No old-owner mutation after this suspension. Retry of the notification
+        // is possible after an explicit durable echo, but this Queue never restarts.
     }
     // completed is download-only. Card retention is always an independent report.
     public func allRetentionConfirmed() -> Bool {
@@ -386,6 +417,7 @@ public actor DownloadQueue: DownloadProviding {
         publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown), registration: managedResults[id]))
     }
     public func start() async throws {
+        guard !lifecycleSealed else { throw DownloadIssue.staleAttempt }
         guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         guard control == nil, managedReviewOwner == nil else { throw DownloadIssue.busy }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
@@ -420,6 +452,7 @@ public actor DownloadQueue: DownloadProviding {
     // Cancellation invalidates the generation but does not let a competing control
     // operation steal a suspended verifier's lease.
     private func reserveControl(_ id: UUID, state expected: DownloadItemState, idle: Bool, reviewed: Bool = false) throws -> ControlLease {
+        guard !lifecycleSealed else { throw DownloadIssue.staleAttempt }
         guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         let locallyReviewed = reviewed && managedReviewed.contains(id) && managedRecords[id] == nil &&
             managedResults.filter { $0.key != id && !managedCancelledReviews.contains($0.key) }.values.allSatisfy { $0.permitsContinuation }
@@ -444,6 +477,7 @@ public actor DownloadQueue: DownloadProviding {
         if !paused, !selectionsInvalid, active == nil, !starting, !ending { Task { await self.advance() } }
     }
     private func advance(owning lease: UUID? = nil) async {
+        guard !lifecycleSealed else { return }
         guard retiredRetryItems.isEmpty else { return }
         guard control?.id == lease else { return }
         guard !paused, !selectionsInvalid, active == nil, !ending, ledger.snapshot.unresolvedFailures == 0,
@@ -467,7 +501,7 @@ public actor DownloadQueue: DownloadProviding {
                     let checkpoint = try DownloadLifecycleCheckpoint(itemID: item.id, attemptID: token,
                         processEpoch: epoch, sequence: 1, phase: .connecting,
                         effectiveBytes: 0, targetBytes: item.request.entry.byteCount)
-                    try await journal.record(checkpoint)
+                    try await downloadRecordLifecycle(journal, checkpoint, route: lifecycleRoute)
                     lifecycleSequence = 1; lifecyclePhase = .connecting; lifecycleBytes = 0
                 } catch {
                     lifecycleFailed = true; paused = true
@@ -945,5 +979,6 @@ public actor DownloadQueue: DownloadProviding {
         // Receipt-owned complete files survive ARC teardown; only capabilities
         // and reception buffers are released. No directory scanning/deletion.
         managedRecords.removeAll(); managedPrepared.removeAll(); managedReviewed.removeAll()
+        if lifecycleJournal != nil { try? await sealLifecycle(owningReview: nil) }
     }
 }

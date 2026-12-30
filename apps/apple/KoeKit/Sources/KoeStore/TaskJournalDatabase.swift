@@ -100,7 +100,9 @@ extension LibraryDatabase {
 
     func taskJournalStart(_ binding: TaskJournalAttemptBinding, item: TaskJournalItemSeed,
                           mode: DownloadRegistrationMode, replacing: AttemptID?, library: LibraryID,
-                          reviewed: DownloadTerminalRetryContext? = nil) throws {
+                          reviewed: DownloadTerminalRetryContext? = nil,
+                          cold: TaskJournalColdReference? = nil,
+                          connecting: DownloadLifecycleCheckpoint? = nil) throws {
         try validatedWrite { db in
             let current = try journalItem(db, batch: binding.batchID, item: binding.itemID, library: library)
             let currentID = try journalOptionalUUID(current, "current_attempt_id")
@@ -116,7 +118,13 @@ extension LibraryDatabase {
                 // Conservative core boundary. Replacing an operation-bound owner
                 // requires the later terminal/C2/localReview consumer, not nil.
                 guard oldOrdinal == ordinal else { throw StoreIssue.operationConflict }
-                if let reviewed {
+                if let cold {
+                    let sequence: Int64 = last["sequence"]
+                    guard cold.item == binding.itemID, cold.batch == binding.batchID,
+                          cold.attempt.rawValue == currentID, sequence == Int64(cold.sequence),
+                          try journalUUID(old, "process_epoch") == cold.epoch,
+                          operation == cold.operation.map({ journalID($0.rawValue) }) else { throw StoreIssue.operationConflict }
+                } else if let reviewed {
                     let sequence: Int64 = last["sequence"]
                     guard reviewed.journalConfirmed, !reviewed.physicalSaved, currentID == reviewed.attemptID,
                           try journalUUID(old, "process_epoch") == reviewed.processEpoch,
@@ -134,6 +142,14 @@ extension LibraryDatabase {
                 """, arguments: [attempt, itemKey, ordinal + 1, journalID(binding.processEpoch), mode.rawValue, Int64(binding.targetBytes)])
             try db.execute(sql: "INSERT INTO c4_task_checkpoints(attempt_id,sequence,phase,effective_bytes,target_bytes) VALUES(?,1,'waiting',0,?)",
                            arguments: [attempt, Int64(binding.targetBytes)])
+            if let connecting {
+                guard connecting.itemID == binding.runtimeItemID, connecting.attemptID == binding.attemptID.rawValue,
+                      connecting.processEpoch == binding.processEpoch, connecting.sequence == 2,
+                      connecting.phase == .connecting, connecting.effectiveBytes == 0,
+                      connecting.targetBytes == binding.targetBytes, connecting.operationID == nil,
+                      connecting.registration == nil, connecting.issue == nil else { throw StoreIssue.operationConflict }
+                try db.execute(sql: "INSERT INTO c4_task_checkpoints(attempt_id,sequence,phase,effective_bytes,target_bytes) VALUES(?,2,'connecting',0,?)", arguments: [attempt, Int64(binding.targetBytes)])
+            }
             try db.execute(sql: "UPDATE c4_task_items SET current_attempt_id=? WHERE item_id=?", arguments: [attempt, itemKey])
         }
     }

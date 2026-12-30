@@ -94,3 +94,16 @@ public struct DownloadTerminalRetryContext: Sendable {
     public let targetBytes: UInt64
     public let journalConfirmed: Bool
 }
+
+/// Only an irreversibly sealed Queue constructs this value. It contains no
+/// capability, clock origin or caller-supplied quiescence boolean.
+public struct DownloadQueueRetirement: Sendable {
+    public let identity: UUID
+    public let runtimeItems: [UUID]
+    public let terminalAttempts: [DownloadTerminalRetryContext]
+}
+/// Transparent wrappers must forward this to the ACTUAL durable adapter.
+/// Omitting the notification deliberately leaves its canonical activity pinned.
+public protocol DownloadLifecycleRetirementReceiving: AnyObject, Sendable {
+    func retireQueue(_ proof: DownloadQueueRetirement) async throws
+}

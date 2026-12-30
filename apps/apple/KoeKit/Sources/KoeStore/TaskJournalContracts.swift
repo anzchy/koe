@@ -73,7 +73,11 @@ public struct TaskJournalAttemptHistory: Sendable {
     // A separately queried, point-in-time C2 fact. Not a permit or an atomic
     // snapshot with the earlier journal read; C2 remains the sole authority.
     public internal(set) var registration: DownloadRegistrationResolution?
+    // Actual C1/C2 registration found by canonical attempt lookup, including a
+    // crash before the journal learned its operation. Never written as a permit.
+    public internal(set) var canonicalRecordingID: RecordingID? = nil
     public var reopenState: TaskJournalReopenState {
+        if canonicalRecordingID != nil { return .registered }
         switch registration?.state {
         case .registered: return .registered
         case .savedPendingRegistration: return .savedPendingRegistration

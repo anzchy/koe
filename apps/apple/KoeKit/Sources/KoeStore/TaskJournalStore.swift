@@ -15,6 +15,36 @@ public struct TaskJournalStore: Sendable {
         }
     }
 
+    // Canonical handles remain private to Store-owned adapters.
+    func runtimeOwner() async throws -> LibraryTaskRuntimeOwner { try await library.taskJournalRuntimeOwner() }
+    func beginActivity(_ owner: LibraryTaskRuntimeOwner) async throws -> LibraryTaskActivity { try await library.beginTaskJournalActivity(owner: owner) }
+    func beginCall(_ activity: LibraryTaskActivity, _ owner: LibraryTaskRuntimeOwner) async throws -> LibraryTaskRuntimeCall { try await library.beginTaskJournalRuntimeCall(activity, owner: owner) }
+    func completeCall(_ call: LibraryTaskRuntimeCall, _ owner: LibraryTaskRuntimeOwner) async throws { try await library.completeTaskJournalRuntimeCall(call, owner: owner) }
+    func retireActivity(_ activity: LibraryTaskActivity, _ owner: LibraryTaskRuntimeOwner) async throws { try await library.retireTaskJournalActivity(activity, owner: owner) }
+    func reserve(_ owner: LibraryTaskRuntimeOwner) async throws -> LibraryTaskQuiescence { try await library.reserveTaskJournalQuiescence(owner: owner) }
+    func cancelReservation(_ reservation: LibraryTaskQuiescence, _ owner: LibraryTaskRuntimeOwner) async throws { try await library.cancelTaskJournalQuiescence(reservation, owner: owner) }
+    func coldReference(_ batch: BatchID, item: TaskJournalItemSeed, replacing: AttemptID, newRuntime: UUID) async throws -> TaskJournalColdReference {
+        let id = library.root.libraryID
+        return try await library.withValidatedDatabase { db in
+            let reference = try db.taskJournalColdReference(batch, item: item, replacing: replacing, library: id)
+            try db.taskJournalValidateCold(reference, item: item, newRuntime: newRuntime, library: id)
+            return reference
+        }
+    }
+    func promoteCold(_ reservation: LibraryTaskQuiescence, owner: LibraryTaskRuntimeOwner,
+                     reference: TaskJournalColdReference, item: TaskJournalItemSeed,
+                     binding: TaskJournalAttemptBinding, checkpoint: DownloadLifecycleCheckpoint,
+                     observer: (@Sendable (TaskJournalColdCommit) throws -> Void)?) async throws -> LibraryTaskPromotion<TaskJournalAttemptBinding> {
+        let id = library.root.libraryID
+        return try await library.promoteTaskJournalQuiescence(reservation, owner: owner) { db in
+            try db.taskJournalValidateCold(reference, item: item, newRuntime: binding.runtimeItemID, library: id)
+            try db.taskJournalStart(binding, item: item, mode: .manualRetry, replacing: reference.attempt,
+                                    library: id, cold: reference, connecting: checkpoint)
+            try observer?(.init(item: item.id, previous: reference.attempt, attempt: binding.attemptID, connectingSequence: 2))
+            return binding
+        }
+    }
+
     /// Stable input order is persisted as position, independent of UUID order.
     public func createBatch(_ batch: BatchID, items: [TaskJournalItemSeed]) async throws {
         guard !items.isEmpty, items.count <= ReceiveLimits.maximumListCount,
@@ -115,12 +145,27 @@ public struct TaskJournalStore: Sendable {
         for item in history.items.indices {
             for attempt in history.items[item].attempts.indices {
                 let value = history.items[item].attempts[attempt]
-                if let operation = value.operationID {
-                    let fact = try await DownloadRegistrationHandoff(library: library).resolution(for: operation)
-                    guard fact == nil || (fact?.operationID == operation && fact?.attemptID == value.id) else {
-                        throw StoreIssue.operationConflict
-                    }
-                    history.items[item].attempts[attempt].registration = fact
+                // Always ask B by attempt: a missing operation is not absence,
+                // and a canonical C1/C2 registration outranks stale journal metadata.
+                switch try await DownloadRegistrationHandoff(library: library).localReview(forAttempt: value.id) {
+                case .unknown: break
+                case .noBoundOperation(let id):
+                    guard id == value.id else { throw StoreIssue.operationConflict }
+                case .bound(let intent, let review):
+                    guard intent.libraryID == libraryID, intent.batchID == batch, intent.attemptID == value.id,
+                          value.operationID == nil || value.operationID == intent.operationID,
+                          intent.source.verifiedSerial == history.items[item].source.verifiedSerial,
+                          intent.source.originalName == history.items[item].source.originalName,
+                          intent.source.byteCount == history.items[item].source.byteCount,
+                          try ListResponse.normalizedRecordingTime(intent.source.recordedTime) == history.items[item].source.recordedTime else { throw StoreIssue.operationConflict }
+                    history.items[item].attempts[attempt].registration = review.resolution
+                case .registered(let record):
+                    guard record.registration.attemptID == value.id, record.libraryID == libraryID,
+                          value.operationID == nil || value.operationID == record.registration.operationID else { throw StoreIssue.operationConflict }
+                    history.items[item].attempts[attempt].canonicalRecordingID = record.registration.recordingID
+                    // Preserve actual recovered metadata where C2 has a handoff;
+                    // no fabricated C2 receipt is made for a standalone C1 row.
+                    history.items[item].attempts[attempt].registration = try await DownloadRegistrationHandoff(library: library).resolution(for: record.registration.operationID)
                 }
             }
         }
