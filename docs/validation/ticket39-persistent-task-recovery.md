@@ -122,3 +122,30 @@ C2 operation 仅在公开 resolution 确认 operation+attempt 后绑定；登记
 本轮没有运行 Swift，也没有有效行为 RED／GREEN 回执，12 方法的执行数、失败／错误／跳过均为 **NOT_RUN**。没有加入 no-op 测试开关或伪造 expectedFailure。Root 须先在固定候选实际编译与运行，编译／import／setup／零匹配／超时仍不算行为结果。所有既有测试、Queue／合同、共享文件、Package／锁均保持原字节。
 
 本阶段的 startAttempt 只是记录入口，不证明设备已重新核验或用户已新授权，也不解除 Queue blocker；带 operation 的 predecessor 暂不允许替换。已知未发布 part 的严格重新授权路径、durable adapter（包含初始 sequence 映射）、七阶段真实进程、取消撞提交、并发 owner 组合、完整 P1 和 target26 仍为后续必验，不因此删减 #39 验收。
+
+## R6 durable adapter 的危险序列与构建屏障
+
+Root 已在真实 R5 检查点运行 history 12、公开控制 10、去重旧控制 41 共 63 方法，全数通过，failure／error／skip 为零，锁不变。实际仍为 OS27.0.1／Xcode27.3／Swift6.4.4，不是目标26；原两个 sqlite 子进程只证明 SQL 可见性。
+
+本轮先交真实 Store adapter 与最小行为 RED 检查点，不在 Root 回执前同时改 Queue 全阶段流程。adapter 通过明确批准的实际 Queue item snapshot 和既有 ListingSelection 建立稳定 ItemID 映射。批准操作显式安装／保存批次；未批准的 runtime item 不得触发请求。live binding 不 Codable，批准值和历史 mode 均不构成重连或重试授权。
+
+| 危险序列 | 独立预期 |
+| --- | --- |
+| Store waiting 与 Queue connecting 都用 sequence 1 | waiting 永久保留为持久 1；Queue n 映射持久 n+1，完整保留字段；溢出拒绝。 |
+| connecting 插入被真实 SQLite trigger 拒绝 | C2 begin／source verify／begin 均零；原产品失败非零语义不变，不假报 saved。 |
+| 真实 SQL 已提交，但 journal ack 挂起时取消 | 先确认取消 actor turn，再放回旧 ack；不产生 verify／begin，不复活该 attempt。 |
+| 同一 checkpoint 重送或被修改 | 完全相同的最近值只在真实 SQL 证明仍匹配时幂等返回；改值／旧 attempt／不匹配 SQL 拒绝，不覆盖旧序号。 |
+| 合成 managed Queue 真正发布并由 C2 登记 | 保存字节与 C2 正控先成立，再要求历史包含接收／校验／发布／terminal 及真实 C2 登记引用。当前 Queue 只有初始 hook，后者预期暴露行为缺口。 |
+| 分成逐字节输入的完整有效合成流 | 保存仍正确；持久 checkpoint 数有固定小上界，历史至少保留完整有效字节，不逐包刷库或仅靠 UI throttle。当前缺少后续观察，预期暴露缺口。 |
+
+本阶段不自动批准 retry、不替换已有 attempt、不消费 operation-bound predecessor 的 localReview。未知结果继续阻塞，已知未发布 part 的严格新授权路径仍是后续必须完成的 AC。Queue／Interfaces 及原 63 测试先保持字节不变；后续阶段观察、bounded sampling、cancel/switch/旧 ack 与 C2 丢返回组合须由此真实 RED 回执再推进。
+
+### R6 候选写入与未运行边界
+
+新增 `TaskJournalDownloadJournal` 实现已编译的 `DownloadLifecycleJournal`，显式 approve 后通过真实 Store 保存批次，再由 Queue 第一个实际 checkpoint 创建与 item／attempt／processEpoch 绑定的 attempt。Store waiting 1 保留，Queue n 完整映射为持久 n+1；确认返回前真实 SQL 已提交。完全相同的最近 checkpoint 重放仍会读取真实 history 核对当前 pointer／序号／字段，不能只信内存已写标志。并发同 item、改值重放、旧 attempt／epoch、跳号和溢出拒绝；不自动创建新的 retry attempt。
+
+新增 `C4DurableQueueTests` 7 方法及独立支持文件。预期 5 个对照通过、2 个行为方法暴露当前 Queue 仍仅发送 initial connecting 的缺口；后两者先要求真实保存字节／C2 登记正控成立，再要求完整阶段／绑定事实及有效字节入库。预计 3 个缺口断言，实际数量必须由 Root 构建回执确定；编译／setup／超时不是这个 RED。事务 trigger、真实提交后 ack 挂起取消、SQL 证明重放、未批准拒绝均有真实 Store 路径。此时不改 Queue，因而不声称阶段频率／新 await owner 全部实现。
+
+新增既有 RetentionProcessHarness 目标下的 `C4TaskJournalReader.swift`：只读打开明确标记的隔离 C4 fixture，以公开 history API 产生有限元数据私有响应；不 prepare、不 reconcile、不触发设备或授权恢复。独立 C4 flag 不匹配时返回 nil，不读取任何路径。使用 descriptor-relative、无链接、普通单链接输入与独占输出，固定诊断不暴露原始路径或异常。main 路由仍未接入、reader 尚未执行；Root 先真实编译本文件，再派唯一 main 作者接线，不能算作已完成跨进程公开 history 验收。
+
+本轮编译、7 方法、旧 63 复跑、reader 和全部 native 项均 **NOT_RUN**。后续还须从真实 RED 进入 Queue 完整观察与受控频率 GREEN、switch／旧 ack／新 attempt、C2 commit 丢返回与取消组合、严格重新授权／未发布 part、七阶段真实进程、完整回归、target26 CI 与双审。原 63 方法、共享文件、Queue／Interfaces、schema、Package 和锁保持冻结。
