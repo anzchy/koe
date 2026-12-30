@@ -130,10 +130,14 @@ public enum LibraryRecovery {
         try LibraryIntegrity.requireIntact(db)
         let core = ["library_header", "logical_recordings", "recording_sources", "local_copies", "registration_operations", "migration_registrations"]
         let tables = Set(try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type='table'"))
-        guard format == 1, tables.isSuperset(of: core),
-              let header = try Row.fetchOne(db, sql: "SELECT library_id,schema_version FROM library_header WHERE singleton=1") else { return .damaged }
-        let stored: String = header["library_id"], version: Int = header["schema_version"]
+        guard format == 1, tables.isSuperset(of: core) else { return .damaged }
+        // A header with other columns or value types is unknown, not damaged.
+        // Selecting every column keeps a missing one from becoming an SQL error.
+        guard try db.columns(in: "library_header").contains(where: { $0.name == "singleton" }) else { return .unrecognizedSchema }
+        guard let header = try Row.fetchOne(db, sql: "SELECT * FROM library_header WHERE singleton=1") else { return .damaged }
+        guard case .int64(let version)? = try storage(header, "schema_version") else { return .unrecognizedSchema }
         if version > 1 { return .futureVersion }
+        guard case .string(let stored)? = try storage(header, "library_id") else { return .unrecognizedSchema }
         guard stored == LibraryDatabase.key(libraryID) else { return .identityMismatch }
         guard version == 1 else { return .damaged }
         let hasLedger = tables.contains("business_migrations")
@@ -149,6 +153,12 @@ public enum LibraryRecovery {
         guard hasLedger else { return .upgradeAvailable }
         let applied = try Int.fetchOne(db, sql: "SELECT count(*) FROM business_migrations") ?? 0
         return applied == LibraryDatabase.businessMigrations.count + 1 ? .ready : .upgradeAvailable
+    }
+    // The stored SQLite type, without the trapping typed Row subscript. Nil
+    // means that the column does not exist.
+    private static func storage(_ row: Row, _ column: String) throws -> DatabaseValue.Storage? {
+        guard row.hasColumn(column) else { return nil }
+        return try row.decode(DatabaseValue.self, forColumn: column).storage
     }
     // One rule decides both what a report offers and what restore() accepts.
     private static func supported(_ db: Database, libraryID: LibraryID) -> Bool {
