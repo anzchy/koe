@@ -1,5 +1,21 @@
 # C4：持久任务恢复，phase 1 构建检查点
 
+## 当前 Root 冷启动候选与完整验证
+
+**执行源码 `961eb546fa50aeba526c88eaf97d5c141d2bded4`：Root 实际 Kit 229 / Store 278 / CLI 15，共 522 个独立方法，零失败、错误或跳过。原 Kit/Store 492 身份保留，新增 15 个独立方法；其中子进程 4 方法有 8 个参数分支，不能把参数调用与方法数混加为 526。**
+
+- 严格 Swift 6 编译及当前 CLI / Retention helper、真实源绑定 PR46Host 已构建核验；Python/Swift 凭据与三份生产依赖锁通过。全部父命令确认零残留、零额外强制清理。
+- 新 runtime 11、cold process 4、原 warm 10、canonical / 旧 cold fact 21 均实际通过，是完整回归的子集，不重复计数。waiting / receiving / publishing 三个真实 producer 被 kill/reap 后，新消费者进程经 fresh Session / 完整清单 / P1 live verifier / 实际 cold 入口从零字节完成并登记；旧 attempt、旧文件和其他 item 历史保持。
+- commitUnknown / commitReturnLost / registered 三分支拒绝默认重试，缺少新授权只读 history，live verification 拒绝时不开始下载；所有 8 个参数分支已在实际子进程控制中执行。SIGKILL 不等于物理掉电，合成输入不代替真卡。
+- 实际 adapter 在首个持久动作前取得 canonical runtime activity/call；Queue 永久封口后才通知退休；调用丢失、显式 wrapper 漏转发、旧 token / ack 等由负控保持保守。TaskLocal route 仅承载实际调用的退休通知，canonical A 仍是资源权威；其语义与完整代码范围须独立审查。
+- 旧记录本身不恢复 session、凭据、流、强制下载授权或时钟原点。first connecting 同一库 actor turn 新查 canonical C2 按 attempt 事实并原子写新 ordinal 的零字节检查点。
+- 本机 macOS 27.0.1 / Swift 6.4.4。当前固定 PR 的目标 macOS 26 / iOS 26 CI、完整 Opus/Agy 代码审查与最终策略门禁仍待完成；暂不标 Ready 或关票。基础测试时序修复独立见 #60 / PR #62。
+- 此后提交仅刷新本文；上述编译输入、测试与运行源码逐文件相同。
+
+## 历史阶段与交接记录
+
+下方保留历史的未实现、未编译、未运行状态；当前候选和 Root 已执行范围以上方为准。
+
 本轮已授权实现 #39，工作名 Spec11 对应父票 #35。本文件记录首个契约／探针检查点，不宣称 C4 完成或任何未执行用例通过。
 
 ## 危险序列与独立预期
