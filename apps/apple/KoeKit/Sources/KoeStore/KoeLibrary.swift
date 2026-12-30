@@ -52,23 +52,23 @@ public actor KoeLibrary {
             // The transaction performed its final file validation before commit.
             // Later file health cannot retroactively reject a durable registration.
             return result
-        } catch { throw Self.issue(error) }
+        } catch { throw issue(error) }
     }
     public func recording(_ id: RecordingID) async throws -> RegisteredRecording? {
         do { let (database, _) = try resources(); return try database.recording(id) }
-        catch { throw Self.issue(error) }
+        catch { throw issue(error) }
     }
     public func registration(for operation: OperationID) async throws -> RegisteredRecording? {
         do { let (database, _) = try resources(); return try database.registration(operation) }
-        catch { throw Self.issue(error) }
+        catch { throw issue(error) }
     }
     public func candidates(matching source: RecordingSource) async throws -> [LibraryCandidate] {
         do { let (database, _) = try resources(); try Self.validateSource(source); return try database.candidates(source) }
-        catch { throw Self.issue(error) }
+        catch { throw issue(error) }
     }
     public func registerMigrations(_ migrations: [LibraryMigrationRegistration]) async throws {
         do { let (database, _) = try resources(); try database.registerMigrations(migrations) }
-        catch { throw Self.issue(error) }
+        catch { throw issue(error) }
     }
     // C2 may call this before a request and again before publication. It checks
     // the existing root/identity now; it creates nothing and grants no card I/O.
@@ -77,7 +77,7 @@ public actor KoeLibrary {
             let (database, _) = try resources()
             try database.validate()
             return LibraryLayout(root: root)
-        } catch { throw Self.issue(error) }
+        } catch { throw issue(error) }
     }
     public func close() async {
         let ownedDatabase = database, ownedLease = lease
@@ -91,11 +91,12 @@ public actor KoeLibrary {
         do {
             let (database, _) = try resources()
             return try body(database)
-        } catch { throw Self.issue(error) }
+        } catch { throw issue(error) }
     }
     private func resources() throws -> (LibraryDatabase, LibraryRootLease) {
         guard let database, let lease else { throw StoreIssue.closed }
         try lease.validate()
+        try database.requireUsable()
         return (database, lease)
     }
     static func validateSource(_ source: RecordingSource) throws {
@@ -103,4 +104,8 @@ public actor KoeLibrary {
               source.byteCount > 0, source.byteCount <= 128 * 1024 * 1024 else { throw StoreIssue.invalidRequest }
     }
     private static func issue(_ error: any Error) -> StoreIssue { error as? StoreIssue ?? .storageUnavailable }
+    private func issue(_ error: any Error) -> StoreIssue {
+        database?.recordFailure(error)
+        return Self.issue(error)
+    }
 }
