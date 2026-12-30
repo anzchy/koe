@@ -31,13 +31,13 @@ func c7UpgradedLibrary() async throws -> C5RetentionFixture {
 }
 // Changes rows through the system sqlite3, then proves with a second process
 // that the file is still physically sound: only its registration is wrong.
-func c7EditIntact(_ fixture: C5RetentionFixture, _ statement: String) throws {
+func c7EditIntact(_ fixture: C5RetentionFixture, _ statement: String) async throws {
     let before = try Data(contentsOf: fixture.layout.databaseLocation)
-    try fixture.edit(statement)
+    try await fixture.edit(statement)
     guard try Data(contentsOf: fixture.layout.databaseLocation) != before,
-          try fixture.sql("PRAGMA integrity_check") == "ok",
-          try fixture.sql("SELECT count(*) FROM pragma_foreign_key_check") == "0",
-          try fixture.facts() == fixture.expectedFacts else { throw C7Setup.fixture }
+          try await fixture.sql("PRAGMA integrity_check") == "ok",
+          try await fixture.sql("SELECT count(*) FROM pragma_foreign_key_check") == "0",
+          try await fixture.facts() == fixture.expectedFacts else { throw C7Setup.fixture }
 }
 // The upgrade path refuses to back up such a library, so the production vault
 // is called directly under the real writer lease. It copies, verifies and

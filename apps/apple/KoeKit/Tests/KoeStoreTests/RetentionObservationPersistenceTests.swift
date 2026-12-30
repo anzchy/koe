@@ -11,15 +11,15 @@ import KoeStore
         try await store.prepare()
         try await store.prepare() // genuine migration idempotence, not a fake DDL in the test
         await library.close()
-        #expect(try fixture.sql("PRAGMA user_version;") == "1")
-        #expect(try fixture.sql("SELECT group_concat(identifier,'|') FROM (SELECT identifier FROM business_migrations ORDER BY sequence);")
+        #expect(try await fixture.sql("PRAGMA user_version;") == "1")
+        #expect(try await fixture.sql("SELECT group_concat(identifier,'|') FROM (SELECT identifier FROM business_migrations ORDER BY sequence);")
                 == "c1.initial.v1|c2.download-registration.v1|c5.retention-observations.v1")
-        #expect(try fixture.sql("SELECT group_concat(name,'|') FROM pragma_table_info('retention_download_facts');")
+        #expect(try await fixture.sql("SELECT group_concat(name,'|') FROM pragma_table_info('retention_download_facts');")
                 == "attempt_id|physical_result|recording_id|copy_id")
-        #expect(try fixture.sql("SELECT group_concat(name,'|') FROM pragma_table_info('retention_observations');")
+        #expect(try await fixture.sql("SELECT group_concat(name,'|') FROM pragma_table_info('retention_observations');")
                 == "sequence|observation_id|attempt_id|stage|evidence")
-        #expect(try fixture.sql("SELECT length(checksum) FROM business_migrations WHERE sequence=3;") == "64")
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "0|0|0|0")
+        #expect(try await fixture.sql("SELECT length(checksum) FROM business_migrations WHERE sequence=3;") == "64")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "0|0|0|0")
     }
 
     @Test func savedPendingRegistrationStaysSavedWithoutInventingAnAssociation() async throws {
@@ -38,7 +38,7 @@ import KoeStore
         #expect(value?.assessment.outcome == .downloadSucceededCardUnconfirmed)
         #expect(value?.record.recordingID == nil && value?.record.copyID == nil)
         await reopened.close()
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies);") == "0|0")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies);") == "0|0")
     }
 
     @Test func repeatedRecordAndObservationAreIdempotentWhileImmutablePayloadConflictRejects() async throws {
@@ -63,7 +63,7 @@ import KoeStore
         #expect(value?.record == record)
         #expect(value?.observations == [observation])
         await library.close()
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "1|1")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "1|1")
     }
 
     @Test func observationIDCannotBeReusedForADifferentAttempt() async throws {
@@ -96,7 +96,7 @@ import KoeStore
             #expect(try await store.history(for: attempt) == nil)
         } catch { Issue.record("An unknown attempt should be absent, not an implementation or storage error") }
         await library.close()
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "0|0|0|0")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts)||'|'||(SELECT count(*) FROM retention_observations);") == "0|0|0|0")
     }
 
     @Test func linkedSavedFactRequiresActualMatchingRegisteredCopyAndRechecksPreserveIt() async throws {
@@ -117,7 +117,7 @@ import KoeStore
             Issue.record("Retention association must not attach another recording's physical copy")
         } catch { #expect(error as? StoreIssue == .invalidRequest) }
         await library.close()
-        #expect(try fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "1|1|1")
+        #expect(try await fixture.sql("SELECT (SELECT count(*) FROM logical_recordings)||'|'||(SELECT count(*) FROM local_copies)||'|'||(SELECT count(*) FROM retention_download_facts);") == "1|1|1")
         #expect(try Data(contentsOf: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value)) == fixture.bytes)
     }
 
@@ -131,7 +131,7 @@ import KoeStore
             Issue.record("An association must be either absent or contain both exact record and copy IDs")
         } catch { #expect(error as? StoreIssue == .invalidRequest) }
         await library.close()
-        #expect(try fixture.sql("SELECT count(*) FROM retention_download_facts;") == "0")
+        #expect(try await fixture.sql("SELECT count(*) FROM retention_download_facts;") == "0")
     }
 
     @Test func closedLibraryRefusesRetentionOperationsWithoutReopeningAnything() async throws {
