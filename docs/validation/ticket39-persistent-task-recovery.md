@@ -91,3 +91,34 @@ localReview 控制覆盖严格 receipt 和原 inode part、无 receipt／缺失�
 上述 10 个新方法的编译和行为运行均为 **NOT_RUN**，由 Root 在固定源码实际执行并检查非空 SwiftTesting XML。现有正确共享路径直接补独立正负回归，本轮没有声称新的行为 RED 或 GREEN。Queue／合同、既有测试、共享实现、Package 和锁保持冻结。
 
 后续仍需公开批次／attempt／history SQL、Queue durable recorder、七阶段真实进程退出重开、明确新授权从零、迟到旧消息隔离，以及 C2 取消／未知提交组合。内存 recorder、迁移或 point-in-time 事实均不能替代这些验收。完整回归、目标 26 CI、双审及设备范围尚未执行；本轮不授权设备、最终合入或关票。
+
+## R5 核心合同与独立预期（实现前冻结）
+
+Root 已在 R4 实际树运行 10 个公开方法与 41 个去重旧控制，全部通过，失败／错误／跳过为零，锁不变。该回执只证明 prepare／localReview 及旧控制，未证明历史核心；平台仍为非目标 OS27.0.1／Xcode27.3／Swift6.4.4。
+
+本轮 Store 核心先固定以下值合同：来源仅从既有 `ListingSelection` 提取完整清单已绑定的 serial／名称／归一化时间／字节；不持久化清单序号、session、密钥、流或授权。稳定 ItemID 与运行时 Queue item UUID 由非 Codable binding 显式对应，不能靠 UUID 碰巧相等。processEpoch 仅比较身份，不进行时间运算；historicalMode 只作历史值。
+
+| 最短危险序列 | 独立预期 |
+| --- | --- |
+| 第二条写入被真实 SQLite trigger 阻断 | 批次与两条项目全部回滚；撤销故障后公开入口按输入顺序保存两条。 |
+| 新 attempt 插入后更新 current pointer 被 trigger 阻断 | ordinal、attempt、初始 checkpoint 与 pointer 一起回滚；旧历史逐字保留。 |
+| 旧 attempt 有部分字节，终止后明确记录新尝试 | 新 ordinal 加一、初始 checkpoint 为零；旧字节与其他项目历史不改写。 |
+| 旧 binding 迟到、错 item／epoch、重复或跳号／倒退字节 | 事务拒绝，当前 pointer 和 checkpoint 行数不变。 |
+| 本地历史 failure 晚于 C2 登记／保存事实 | 历史 issue 可以保留，但公开投影优先引用真实 C2 结果，不报告无副本。 |
+| 退出重开后读取历史 | 仅只读投影与 requiresRecheck／unknown；不恢复 binding、不触发请求或补发布。 |
+
+本轮先实现 batch 内 position 顺序、独立 attempt／checkpoint 事务和按 BatchID 的只读历史；不提供跨 batch 全局时间线。初始 attempt 在同一事务保存 sequence 1、waiting、零字节。后续 durable adapter 须显式处理该初始行与 Queue sequence 的映射，本轮尚不消费。新尝试只接受显式 fresh seed 与 expected-current 比较；它是日志写入边界，不是重核或授权服务。带 C2 operation 的旧尝试暂不允许由此入口替换，必须留待严格 terminal-owner／operation+attempt／localReview 消费者接入，不能据 nil 或旧 mode 解除 blocker。
+
+以上新合同和预期尚未编译／运行，均为 NOT_RUN；本轮不提前接 durable adapter 或修改 Queue。
+
+## R5 Store 核心候选（待 Root 实际构建）
+
+已在自有文件实现 `createBatch`、`startAttempt`、`record` 与 `history`。写入只使用既有 `KoeLibrary` actor 和 `LibraryDatabase.validatedWrite` 的真实事务，读取使用 validatedRead；不创建另一数据库、不复制 DDL、不自动安装 schema。batch 相同顺序／主体可幂等重记，冲突顺序拒绝；attempt、零 checkpoint 与 current pointer 原子保存，后续 checkpoint 要求连续 sequence、同 epoch／主体／目标及不倒退字节，terminal 以后拒绝追加。
+
+C2 operation 仅在公开 resolution 确认 operation+attempt 后绑定；登记 recordingID 仅引用真实 C2 结果。历史中的 failure 不覆盖 C2 registered／savedPendingRegistration；没有 receipt 或没有查到事实不推导无副本。journal snapshot 与随后只读 C2 查询分别是 point-in-time 观察，不包装成跨 await 的原子授权收据。调用者不能从 history 重建非 Codable live binding；mode 不恢复强制重下权限。
+
+新增 `C4TaskJournalHistoryTests` 12 方法，先写独立预期及测试，再落实现；包括真实 SQLite trigger 事务故障、关闭重开、旧 attempt／错主体／epoch／目标／重复／跳号／倒退字节拒绝、真实 C2 已登记与已保存正控、缺失／错 attempt 的 C2 负控、14 种封闭 issue 的 SQL 往返及 source／ID 复用反例。独立子进程只读真实 SQLite 行，是跨进程可见性的辅助控制；它不等同另一进程通过公开 history API 重开，后者仍需唯一共享作者接入既有 helper。
+
+本轮没有运行 Swift，也没有有效行为 RED／GREEN 回执，12 方法的执行数、失败／错误／跳过均为 **NOT_RUN**。没有加入 no-op 测试开关或伪造 expectedFailure。Root 须先在固定候选实际编译与运行，编译／import／setup／零匹配／超时仍不算行为结果。所有既有测试、Queue／合同、共享文件、Package／锁均保持原字节。
+
+本阶段的 startAttempt 只是记录入口，不证明设备已重新核验或用户已新授权，也不解除 Queue blocker；带 operation 的 predecessor 暂不允许替换。已知未发布 part 的严格重新授权路径、durable adapter（包含初始 sequence 映射）、七阶段真实进程、取消撞提交、并发 owner 组合、完整 P1 和 target26 仍为后续必验，不因此删减 #39 验收。
