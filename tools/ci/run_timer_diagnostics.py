@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple, Optional
 
 from apple_environment import EnvironmentFailure, tool_environment
 from verify_package_locks import PackageLockFailure, _read, swift_summary, verify_lock, verify_production_locks
@@ -36,8 +37,9 @@ KIT = 'apps/apple/KoeKit'
 STRICT = ('-Xswiftc', '-swift-version', '-Xswiftc', '6', '-Xswiftc', '-strict-concurrency=complete')
 
 SETUP_REASONS = ('NONE', 'INTERNAL', 'INTERRUPTED', 'PLATFORM', 'CHECKOUT', 'LOCKS', 'RESOLVE', 'KOECLI_BUILD',
-                 'PR46_HOST_BUILD', 'KOEKIT_BUILD', 'RETENTION_HELPER_BUILD', 'HELPER_MISSING', 'INVENTORY')
-ROUND_REASONS = ('NONE', 'NOT_RUN', 'DEADLINE', 'OUTPUT_LIMIT', 'INTERRUPTED', 'TESTS_FAILED', 'NOT_VERIFIED')
+                 'PR46_HOST_BUILD', 'KOEKIT_BUILD', 'RETENTION_HELPER_BUILD', 'HELPER_MISSING', 'INVENTORY', 'CLEANUP_UNVERIFIED')
+ROUND_REASONS = ('NONE', 'NOT_RUN', 'DEADLINE', 'OUTPUT_LIMIT', 'INTERRUPTED', 'TESTS_FAILED', 'NOT_VERIFIED',
+                 'PROCESSES_LEFT_RUNNING', 'CLEANUP_UNVERIFIED')
 DIAGNOSTIC_STATES = ('NOT_RUN', 'OK', 'MISSING', 'DUPLICATE', 'INVALID')
 STATUSES = ('RUNNING', 'SETUP_FAILED', 'ROUND_FAILED', 'EVIDENCE_INCOMPLETE', 'ALL_ROUNDS_PASSED')
 PROGRESS = ('notArmed', 'sleeping', 'cancelled', 'awakened', 'deadlineChecked', 'cleanupEntered', 'cleanupReturned', 'reportObserved')
@@ -146,16 +148,18 @@ def reporter(methods=None, files=None):
         reason=one_of(*SUMMARY_REASONS), method=method, kind=one_of(*SUMMARY_KINDS), caught=one_of(*CAUGHT)),
         missing=('method', 'kind', 'caught')), 64)))
     row = record(dict(round=integer(1, ROUNDS), started=boolean, passed=boolean, reason=one_of(*ROUND_REASONS),
-        exitCode=optional(integer(-255, 255)), seconds=integer(0, 7200), outputTruncated=boolean, leftoverProcesses=COUNT,
+        exitCode=optional(integer(-255, 255)), seconds=integer(0, 7200), outputTruncated=boolean,
+        processesToClean=optional(COUNT), processesSurviving=optional(COUNT), cleanupVerified=boolean,
         products=integer(0, 1000), executed=COUNT, failedMethods=rows(method, MAX_METHODS), failedMethodCount=COUNT,
         inventoryMatches=boolean, requiredSuitesPresent=boolean, canonicalVerified=boolean,
         issues=rows(issue, MAX_ISSUES), issuesReported=optional(COUNT), issuesUnparsed=COUNT, issuesComplete=boolean,
         summary=summary, probeState=one_of(*DIAGNOSTIC_STATES), probe=optional(PROBE),
         controlState=one_of(*DIAGNOSTIC_STATES), control=rows(CONTROL, 16)))
-    return record(dict(schema=integer(1, 1), issue=integer(60, 60), environment=one_of('target', 'local'),
+    return record(dict(schema=integer(2, 2), issue=integer(60, 60), environment=one_of('target', 'local'),
         rootCause=one_of('UNKNOWN'), status=one_of(*STATUSES), setupReason=one_of(*SETUP_REASONS),
         checkoutHead=optional(SHA), sourceHead=optional(SHA), macOS=optional(VERSION), xcode=optional(VERSION), swift=optional(VERSION),
         buildSystem=one_of('default', 'native'), plannedRounds=integer(ROUNDS, ROUNDS), probeSeconds=integer(SECONDS, SECONDS),
+        prepareSteps=COUNT, prepareStepsCleaned=COUNT, prepareProcessesToClean=COUNT,
         inventory=COUNT, rounds=rows(row, ROUNDS)))
 
 
@@ -182,9 +186,17 @@ def check_report(report, methods, files):
     reporter(methods, files)(report)
     if [row['round'] for row in report['rounds']] != list(range(1, ROUNDS + 1)):
         raise Unsafe()
-    passed = [row for row in report['rounds'] if row_passed(row)]
-    if report['status'] == 'ALL_ROUNDS_PASSED' and (len(passed) != ROUNDS or report['setupReason'] != 'NONE'):
+    if report['status'] == 'ALL_ROUNDS_PASSED' and conclude(report) != 'ALL_ROUNDS_PASSED':
         raise Unsafe()
+    if report['prepareStepsCleaned'] > report['prepareSteps']:
+        raise Unsafe()
+    blocked = report['prepareStepsCleaned'] != report['prepareSteps']
+    for row in report['rounds']:
+        # Verified means exactly "looked again and found none"; an unknown count
+        # is null. Nothing may start after a clean-up that was not verified.
+        if row['cleanupVerified'] and (row['processesSurviving'] != 0 or row['processesToClean'] is None) or row['started'] and blocked:
+            raise Unsafe()
+        blocked = blocked or row['started'] and not row['cleanupVerified']
     if any(row['passed'] != row_passed(row) for row in report['rounds']):
         raise Unsafe()
     data = (json.dumps(report, sort_keys=True, indent=1) + '\n').encode()
@@ -198,6 +210,7 @@ def row_passed(row):
     return (row['started'] and row['reason'] == 'NONE' and row['exitCode'] == 0 and row['canonicalVerified']
             and row['products'] == 1 and row['inventoryMatches'] and row['requiredSuitesPresent'] and row['executed'] > 0
             and not row['failedMethodCount'] and not row['issues'] and not row['issuesUnparsed'] and row['issuesComplete']
+            and row['cleanupVerified'] and row['processesSurviving'] == 0 and row['processesToClean'] == 0
             and not row['outputTruncated'] and row['probeState'] == 'OK' and row['probe'] is not None
             and not row['probe']['timeouts'] and not row['probe']['unreported']
             and row['controlState'] == 'OK' and control_complete(row['control']))
@@ -309,7 +322,7 @@ def read_summary(repo, log, head, exit_code, methods, run=subprocess.run):
 
 def blank_round(number):
     return dict(round=number, started=False, passed=False, reason='NOT_RUN', exitCode=None, seconds=0, outputTruncated=False,
-        leftoverProcesses=0, products=0, executed=0, failedMethods=[], failedMethodCount=0, inventoryMatches=False,
+        processesToClean=None, processesSurviving=None, cleanupVerified=False, products=0, executed=0, failedMethods=[], failedMethodCount=0, inventoryMatches=False,
         requiredSuitesPresent=False, canonicalVerified=False, issues=[], issuesReported=None, issuesUnparsed=0, issuesComplete=False,
         summary=dict(available=False, truncated=False, records=[]), probeState='NOT_RUN', probe=None, controlState='NOT_RUN', control=[])
 
@@ -354,49 +367,118 @@ def read_round(row, repo, directory, xunit, head, inventory, methods, files, sum
         row['reason'] = 'TESTS_FAILED'
         row['summary'] = summarise(repo, log, head, row['exitCode'], methods)
     row['passed'] = row_passed(row)
+    # Only an otherwise unexplained round gets a clean-up reason, so a deadline,
+    # an output limit or a test failure stays visible. The fields always say it.
     if row['reason'] == 'NONE' and not row['passed']:
-        row['reason'] = 'NOT_VERIFIED'
+        row['reason'] = ('CLEANUP_UNVERIFIED' if not row['cleanupVerified'] else
+                         'PROCESSES_LEFT_RUNNING' if row['processesToClean'] else 'NOT_VERIFIED')
 
 
 # Processes -------------------------------------------------------------------
-def session_members(leader):
-    """Only processes in the session this script created for its own child."""
-    listing = subprocess.run(['ps', '-axo', 'pid='], capture_output=True, text=True, timeout=20, check=False).stdout
-    members = []
-    for word in listing.split():
+class ProcessListUnavailable(Exception):
+    """Who is still running is unknown, which is never the same as nobody."""
+
+
+class Cleanup(NamedTuple):
+    needed: Optional[int]     # owned processes, besides the command itself, that had to be ended
+    surviving: Optional[int]  # owned processes in the last listing; None when unknown
+    verified: bool            # the command was reaped and a final listing found none
+
+
+class Outcome(NamedTuple):
+    code: Optional[int]
+    reason: str
+    seconds: int
+    cleanup: Cleanup
+
+
+def process_table():
+    """pid -> (parent, identity) for running processes; refuses a partial answer."""
+    try:
+        done = subprocess.run(['ps', '-axo', 'pid=,ppid=,stat=,lstart='], capture_output=True, text=True, timeout=20, check=False,
+                              env=dict(PATH=os.environ.get('PATH', os.defpath), LC_ALL='C'))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ProcessListUnavailable() from None
+    table = {}
+    for line in done.stdout.splitlines():
+        match = re.fullmatch(r'\s*([0-9]+)\s+([0-9]+)\s+(\S+)\s+(\S.*?)\s*', line)
+        if not match:
+            raise ProcessListUnavailable()
+        if not match[3].startswith('Z'):  # already ended, only waiting for its parent
+            table[int(match[1])] = (int(match[2]), match[4])
+    if done.returncode or os.getpid() not in table:
+        raise ProcessListUnavailable()
+    return table
+
+
+def owned_processes(process, known):
+    """This command's session plus descendants seen now or earlier in this clean-up.
+
+    `known` pins pid to start time, so a reused pid is never taken for ours. A
+    process that left the session and lost its parent before the first listing
+    cannot be linked to us and is outside this check.
+    """
+    table, leader = process_table(), process.pid
+    if process.returncode is not None and leader in table and known.get(leader) != table[leader][1]:
+        raise ProcessListUnavailable()  # the number was reused; its session is no longer proof
+    owned = set()
+    for pid, (_, identity) in table.items():
         try:
-            if int(word) != os.getpid() and os.getsid(int(word)) == leader:
-                members.append(int(word))
-        except (OSError, ValueError):
+            if os.getsid(pid) == leader or known.get(pid) == identity:
+                owned.add(pid)
+        except ProcessLookupError:
             continue
-    return members
+        except OSError:
+            raise ProcessListUnavailable() from None
+    grew = True
+    while grew:
+        found = {pid for pid, (parent, _) in table.items() if parent in owned} - owned
+        owned |= found
+        grew = bool(found)
+    owned.discard(os.getpid())
+    known.update((pid, table[pid][1]) for pid in owned)
+    return owned
 
 
-def stop_session(leader, process):
-    """Returns how many members were still alive, after ending all of them."""
-    before = [pid for pid in session_members(leader) if pid != leader]
-    for attempt in range(30):
-        alive = session_members(leader)
-        if process.poll() is not None:
-            alive = [pid for pid in alive if pid != leader]
-        if not alive:
-            break
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGTERM if attempt < 5 else signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        time.sleep(0.1)
-    process.wait(timeout=10)
-    return len(before)
+def stop_session(process):
+    """Bounded: ends owned processes only, then proves the result or says it cannot."""
+    leader, known, needed = process.pid, {}, set()
+    try:
+        alive = owned_processes(process, known)
+        for attempt in range(30):
+            needed |= alive - {leader}
+            if not alive:
+                break
+            for pid in alive:
+                try:
+                    os.kill(pid, signal.SIGTERM if attempt < 5 else signal.SIGKILL)
+                except OSError:
+                    pass  # gone, or still listed below as surviving
+            time.sleep(0.1)
+            process.poll()
+            alive = owned_processes(process, known)
+        return Cleanup(len(needed), len(alive), not alive and reaped(process))
+    except ProcessListUnavailable:
+        # The unreaped command itself is certainly ours; nothing else is provable.
+        if process.poll() is None:
+            process.kill()
+        reaped(process)
+        return Cleanup(len(needed) or None, None, False)
+
+
+def reaped(process):
+    try:
+        process.wait(timeout=10)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def execute(argv, *, cwd, env, directory, deadline, limit=OUTPUT_LIMIT):
-    """Returns (exit code or None, reason, whole seconds, leftover processes)."""
+    """Clean-up is reported beside the exit code and reason and never replaces them."""
     started, reason = time.monotonic(), 'NONE'
     with open(directory / 'stdout', 'xb') as out, open(directory / 'stderr', 'xb') as err:
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-        leftover = 0
         try:
             while process.poll() is None:
                 if time.monotonic() - started > deadline:
@@ -410,10 +492,10 @@ def execute(argv, *, cwd, env, directory, deadline, limit=OUTPUT_LIMIT):
             reason = 'INTERRUPTED'
         finally:
             finished = process.poll() is not None
-            leftover = stop_session(process.pid, process)
+            cleanup = stop_session(process)
     if finished and os.path.getsize(directory / 'stdout') + os.path.getsize(directory / 'stderr') > limit:
         reason = 'OUTPUT_LIMIT'
-    return (process.returncode if finished else None), reason, int(time.monotonic() - started), leftover
+    return Outcome(process.returncode if finished else None, reason, int(time.monotonic() - started), cleanup)
 
 
 # Preparation -----------------------------------------------------------------
@@ -467,9 +549,10 @@ class Session:
     def __init__(self, repo, output, *, target, expected_head, source_head):
         self.repo, self.output, self.target, self.expected_head = repo, output, target, expected_head
         self.methods, self.files = source_index(repo)
-        self.report = dict(schema=1, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
+        self.report = dict(schema=2, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
             setupReason='NONE', checkoutHead=None, sourceHead=source_head, macOS=None, xcode=None, swift=None, buildSystem='default',
-            plannedRounds=ROUNDS, probeSeconds=SECONDS, inventory=0, rounds=[blank_round(n + 1) for n in range(ROUNDS)])
+            plannedRounds=ROUNDS, probeSeconds=SECONDS,
+            prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0, inventory=0, rounds=[blank_round(n + 1) for n in range(ROUNDS)])
         self.save()
 
     def save(self):
@@ -481,12 +564,17 @@ class Session:
 
     def step(self, reason, argv, env):
         directory = private_directory(self.scratch)
-        code, why, seconds, _ = execute(argv, cwd=self.repo, env=env, directory=directory, deadline=PREPARE_DEADLINE)
-        print(json.dumps(dict(step=reason, passed=code == 0 and why == 'NONE', seconds=seconds)), flush=True)
+        self.report['prepareSteps'] += 1
+        code, why, seconds, cleanup = execute(argv, cwd=self.repo, env=env, directory=directory, deadline=PREPARE_DEADLINE)
+        self.report['prepareStepsCleaned'] += cleanup.verified
+        self.report['prepareProcessesToClean'] += cleanup.needed or 0
+        print(json.dumps(dict(step=reason, passed=code == 0 and why == 'NONE', cleanupVerified=cleanup.verified, seconds=seconds)), flush=True)
         if why == 'INTERRUPTED':
             raise SetupFailure('INTERRUPTED')
         if code != 0 or why != 'NONE':
             raise SetupFailure(reason)
+        if not cleanup.verified:
+            raise SetupFailure('CLEANUP_UNVERIFIED')
         return directory
 
     def prepare(self):
@@ -551,10 +639,10 @@ class Session:
         xunit.mkdir(mode=0o700)
         temporary.mkdir(mode=0o700)
         row['started'] = True
-        code, row['reason'], row['seconds'], row['leftoverProcesses'] = execute(
+        code, row['reason'], row['seconds'], cleanup = execute(
             [*self.test, '--xunit-output', str(xunit / 'execution.xml')], cwd=self.repo,
             env=round_environment(self.env, temporary), directory=directory, deadline=ROUND_DEADLINE)
-        row['exitCode'] = code
+        row.update(exitCode=code, processesToClean=cleanup.needed, processesSurviving=cleanup.surviving, cleanupVerified=cleanup.verified)
         read_round(row, self.repo, directory, xunit, self.report['checkoutHead'], self.inventory, self.methods, self.files)
 
     def run(self):
@@ -564,8 +652,8 @@ class Session:
             for row in report['rounds']:
                 self.round(row)
                 self.save()
-                print(json.dumps({key: row[key] for key in ('round', 'passed', 'reason', 'executed', 'failedMethodCount', 'probeState')}), flush=True)
-                if row['reason'] == 'INTERRUPTED':
+                print(json.dumps({key: row[key] for key in ('round', 'passed', 'reason', 'executed', 'failedMethodCount', 'probeState', 'cleanupVerified')}), flush=True)
+                if row['reason'] == 'INTERRUPTED' or not row['cleanupVerified']:
                     break
         except SetupFailure as failure:
             report['setupReason'] = failure.reason
@@ -593,7 +681,7 @@ def read_inventory(raw):
 
 
 def conclude(report):
-    if report['setupReason'] != 'NONE':
+    if report['setupReason'] != 'NONE' or report['prepareStepsCleaned'] != report['prepareSteps']:
         return 'SETUP_FAILED'
     if all(row_passed(row) for row in report['rounds']):
         return 'ALL_ROUNDS_PASSED'

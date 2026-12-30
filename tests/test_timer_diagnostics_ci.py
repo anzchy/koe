@@ -60,7 +60,7 @@ def xml(names=None, failing=()):
 
 
 class RoundCase(unittest.TestCase):
-    def read(self, stdout=None, *, exit_code=0, report=None, stderr=b'', reason='NONE', summary=None):
+    def read(self, stdout=None, *, exit_code=0, report=None, stderr=b'', reason='NONE', summary=None, cleanup=None):
         stdout = output() if stdout is None else stdout
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp).resolve()
@@ -69,7 +69,8 @@ class RoundCase(unittest.TestCase):
             (directory / 'xunit').mkdir()
             (directory / 'xunit/execution.xml').write_text(xml() if report is None else report)
             row = runner.blank_round(1)
-            row.update(started=True, exitCode=exit_code, reason=reason)
+            row.update(started=True, exitCode=exit_code, reason=reason, processesToClean=0, processesSurviving=0, cleanupVerified=True)
+            row.update(cleanup or {})
             empty = dict(available=False, truncated=False, records=[])
             runner.read_round(row, ROOT, directory, directory / 'xunit', HEAD, INVENTORY, METHODS, FILES,
                               summarise=lambda *_: summary or empty)
@@ -78,9 +79,9 @@ class RoundCase(unittest.TestCase):
         return row
 
     def document(self, *rows, status='RUNNING'):
-        report = dict(schema=1, issue=60, environment='local', rootCause='UNKNOWN', status=status, setupReason='NONE',
+        report = dict(schema=2, issue=60, environment='local', rootCause='UNKNOWN', status=status, setupReason='NONE',
             checkoutHead=HEAD, sourceHead=None, macOS='26.7.3', xcode='26.6', swift='6.3.3', buildSystem='default',
-            plannedRounds=3, probeSeconds=60, inventory=len(INVENTORY),
+            plannedRounds=3, probeSeconds=60, prepareSteps=7, prepareStepsCleaned=7, prepareProcessesToClean=2, inventory=len(INVENTORY),
             rounds=[*rows, *(runner.blank_round(n + 1) for n in range(len(rows), 3))])
         runner.check_report(report, METHODS, FILES)
         return report
@@ -130,6 +131,41 @@ class RoundTests(RoundCase):
         row = self.read(output().encode() + b'\xff' + CANARY.encode())
         self.assertFalse(row['passed'])
         self.assertFalse(self.read(output().encode().replace(b'"slowestMs": 12', b'"slowestMs": "\xff"'))['passed'])
+
+
+class CleanupReportTests(RoundCase):
+    CASES = ((dict(processesToClean=1), 'PROCESSES_LEFT_RUNNING'), (dict(processesSurviving=1, cleanupVerified=False), 'CLEANUP_UNVERIFIED'),
+             (dict(processesToClean=None, processesSurviving=None, cleanupVerified=False), 'CLEANUP_UNVERIFIED'))
+
+    def test_each_cleanup_problem_has_its_own_record_and_fails(self):
+        for change, reason in self.CASES:
+            row = self.read(cleanup=change)
+            self.assertEqual((row['passed'], row['reason']), (False, reason))
+        self.assertEqual(self.read(output(failed=True), exit_code=1, cleanup=self.CASES[1][0])['reason'], 'TESTS_FAILED')
+        self.assertEqual(self.read(exit_code=None, reason='DEADLINE', cleanup=self.CASES[2][0])['reason'], 'DEADLINE')
+
+    def test_no_edited_report_can_claim_all_rounds_passed(self):
+        good = self.document(*(dict(self.read(), round=n) for n in (1, 2, 3)), status='ALL_ROUNDS_PASSED')
+        edits = [lambda v, c=change: v['rounds'][2].update(c) for change, _ in self.CASES]
+        edits += [lambda v: v.update(prepareStepsCleaned=6), lambda v: v['rounds'][2].update(processesSurviving=1),
+                  lambda v: v['rounds'][2].update(processesSurviving=None), lambda v: v['rounds'][2].pop('cleanupVerified')]
+        for edit in edits:
+            for claim in (True, False):
+                value = copy.deepcopy(good)
+                edit(value)
+                value['rounds'][2]['passed'] = claim
+                with self.assertRaises(runner.Unsafe):
+                    runner.check_report(value, METHODS, FILES)
+                with tempfile.TemporaryDirectory() as temp:
+                    (Path(temp) / runner.REPORT_NAME).write_text(json.dumps(value, sort_keys=True, indent=1) + '\n')
+                    with self.assertRaises(runner.Unsafe):
+                        runner.validate(ROOT, Path(temp))
+
+    def test_nothing_may_start_after_an_unverified_cleanup(self):
+        bad = self.read(cleanup=self.CASES[1][0])
+        self.document(bad)
+        with self.assertRaises(runner.Unsafe):
+            self.document(bad, dict(self.read(), round=2))
 
 
 class IssueTests(RoundCase):
@@ -278,7 +314,7 @@ class SessionTests(RoundCase):
         self.assertEqual([row['reason'] for row in value['rounds']], ['NOT_RUN'] * 3)
 
     def test_interrupted_run_keeps_earlier_rounds(self):
-        stopped = dict(runner.blank_round(2), started=True, reason='INTERRUPTED')
+        stopped = dict(runner.blank_round(2), started=True, reason='INTERRUPTED', processesToClean=1, processesSurviving=0, cleanupVerified=True)
         code, calls, value = self.session([self.read(), stopped])
         self.assertEqual((code, calls, value['status']), (1, [1, 2], 'EVIDENCE_INCOMPLETE'))
         self.assertTrue(value['rounds'][0]['passed'])
@@ -299,8 +335,8 @@ class ProcessTests(unittest.TestCase):
         return result, directory
 
     def test_exit_status_and_streams_are_kept_apart(self):
-        (code, reason, _, leftover), directory = self.execute('import sys;print("a");print("b",file=sys.stderr);sys.exit(3)')
-        self.assertEqual((code, reason, leftover), (3, 'NONE', 0))
+        (code, reason, _, cleanup), directory = self.execute('import sys;print("a");print("b",file=sys.stderr);sys.exit(3)')
+        self.assertEqual((code, reason, cleanup), (3, 'NONE', (0, 0, True)))
         self.assertEqual(((directory / 'stdout').read_text(), (directory / 'stderr').read_text()), ('a\n', 'b\n'))
 
     def test_deadline_ends_grandchildren_in_other_process_groups_only(self):
@@ -309,8 +345,8 @@ class ProcessTests(unittest.TestCase):
         child = ('import subprocess,sys,time,os;p=subprocess.Popen([sys.executable,"-c","import signal,time;'
                  'signal.signal(signal.SIGTERM,signal.SIG_IGN);print(1,flush=True);time.sleep(60)"],stdout=subprocess.PIPE,preexec_fn=lambda:os.setpgid(0,0));'
                  'p.stdout.readline();print(p.pid,flush=True);time.sleep(60)')
-        (code, reason, _, leftover), directory = self.execute(child, deadline=2)
-        self.assertEqual((code, reason, leftover), (None, 'DEADLINE', 1))
+        (code, reason, _, cleanup), directory = self.execute(child, deadline=2)
+        self.assertEqual((code, reason, cleanup), (None, 'DEADLINE', (1, 0, True)))
         grandchild = int((directory / 'stdout').read_text())
         for _ in range(50):
             state = subprocess.run(['ps', '-o', 'stat=', '-p', str(grandchild)], capture_output=True, text=True).stdout.strip()
@@ -321,13 +357,136 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNone(bystander.poll())
 
     def test_output_is_bounded(self):
-        (_, reason, _, _), _ = self.execute('import time\nwhile True: print("x"*4096,flush=True)', limit=64 * 1024)
-        self.assertEqual(reason, 'OUTPUT_LIMIT')
+        (_, reason, _, cleanup), _ = self.execute('import time\nwhile True: print("x"*4096,flush=True)', limit=64 * 1024)
+        self.assertEqual((reason, cleanup.verified), ('OUTPUT_LIMIT', True))
 
     def test_interrupt_is_recorded_after_cleanup(self):
         with mock.patch.object(runner.time, 'sleep', side_effect=[KeyboardInterrupt] + [None] * 100):
-            (code, reason, _, _), _ = self.execute('import time;time.sleep(60)')
+            (code, reason, _, cleanup), _ = self.execute('import time;time.sleep(60)')
         self.assertEqual((code, reason), (None, 'INTERRUPTED'))
+        self.assertIsInstance(cleanup.verified, bool)
+
+    def test_unverified_cleanup_never_replaces_the_original_outcome(self):
+        with mock.patch.object(runner, 'process_table', side_effect=runner.ProcessListUnavailable):
+            for source, options, expected in (('raise SystemExit(3)', {}, (3, 'NONE')), ('import time;time.sleep(60)', dict(deadline=0.5), (None, 'DEADLINE')),
+                                              ('import time\nwhile True: print("x"*4096,flush=True)', dict(limit=64 * 1024), (None, 'OUTPUT_LIMIT'))):
+                outcome, _ = self.execute(source, **options)
+                self.assertEqual((outcome.code, outcome.reason), expected)
+                self.assertEqual(outcome.cleanup, (None, None, False))
+
+    def test_descendant_in_another_session_is_ended_with_its_parent(self):
+        child = ('import subprocess,sys,time;p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"],start_new_session=True);'
+                 'print(p.pid,flush=True);time.sleep(60)')
+        outcome, directory = self.execute(child, deadline=2)
+        self.assertEqual(outcome.cleanup, (1, 0, True))
+        state = subprocess.run(['ps', '-o', 'stat=', '-p', (directory / 'stdout').read_text().strip()], capture_output=True, text=True).stdout
+        self.assertTrue(not state.strip() or state.strip().startswith('Z'))
+
+    def test_reused_leader_number_is_unknown_and_never_signalled(self):
+        process = mock.Mock(pid=424242, returncode=0)
+        process.poll.return_value = 0
+        table = {os.getpid(): (1, 'self'), 424242: (1, 'someone else')}
+        with mock.patch.object(runner, 'process_table', return_value=table), mock.patch.object(runner.os, 'kill') as kill:
+            self.assertEqual(runner.stop_session(process), (None, None, False))
+        kill.assert_not_called()
+        process.kill.assert_not_called()
+
+
+class CleanupGateTests(RoundCase):
+    """Real child processes behind the real step/round/run code; only Swift is replaced."""
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        (self.root / 'safe').mkdir()
+        (self.root / 'scratch').mkdir()
+        self.children = self.root / 'children'
+        self.children.write_text('')
+        self.addCleanup(self.end_children)
+        suite = self.root / 'suite.py'
+        suite.write_text(
+            'import os,subprocess,sys\n'
+            'if sys.argv[1] == "leave":\n'
+            '    p = subprocess.Popen([sys.executable, "-c", "import time;print(1,flush=True);time.sleep(40)"], stdout=subprocess.PIPE,\n'
+            '                         stderr=subprocess.DEVNULL, preexec_fn=lambda: os.setpgid(0, 0))\n'
+            '    p.stdout.readline()\n'
+            '    open(%r, "a").write(str(p.pid) + "\\n")\n'
+            'if sys.argv[-2] == "--xunit-output": open(sys.argv[-1], "w").write(%r)\n'
+            'sys.stdout.reconfigure(encoding="utf-8"); print(%r)\n'
+            'sys.stdout.flush(); os._exit(int(sys.argv[2]))\n' % (str(self.children), xml(), output()))
+        self.suite = str(suite)
+
+    def end_children(self):
+        for pid in self.children.read_text().split():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), 9)
+
+    def broken_ps(self, body):
+        folder = self.root / 'bin'
+        folder.mkdir(exist_ok=True)
+        (folder / 'ps').write_text('#!/bin/sh\n' + body + '\n')
+        (folder / 'ps').chmod(0o700)
+        return mock.patch.dict(os.environ, PATH=str(folder) + ':' + os.environ['PATH'])
+
+    def session(self, mode='clean', code=0):
+        made = runner.Session(ROOT, self.root / 'safe', target=False, expected_head=None, source_head=None)
+        made.scratch, made.env, made.inventory = self.root / 'scratch', dict(PATH=os.environ['PATH']), INVENTORY
+        made.report.update(checkoutHead=HEAD, inventory=len(INVENTORY))
+        made.test = [sys.executable, self.suite, mode, str(code)]
+        return made
+
+    def run_rounds(self, session):
+        def prepare(target):
+            target.step('KOEKIT_BUILD', [sys.executable, '-c', ''], target.env)
+        with mock.patch.object(runner.Session, 'prepare', prepare), contextlib.redirect_stdout(io.StringIO()):
+            code = session.run()
+        return code, runner.validate(ROOT, self.root / 'safe')
+
+    def step(self, session, mode='clean', code=0):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return session.step('KOEKIT_BUILD', [sys.executable, self.suite, mode, str(code)], session.env)
+
+    def test_clean_rounds_still_pass(self):
+        code, value = self.run_rounds(self.session())
+        self.assertEqual((code, value['status']), (0, 'ALL_ROUNDS_PASSED'))
+
+    def test_child_left_running_by_a_finished_suite_cannot_pass(self):
+        code, value = self.run_rounds(self.session('leave'))
+        self.assertEqual([row['exitCode'] for row in value['rounds']], [0, 0, 0])
+        self.assertEqual([row['passed'] for row in value['rounds']], [False] * 3)
+        self.assertEqual([(r['processesToClean'], r['processesSurviving'], r['cleanupVerified'], r['reason']) for r in value['rounds']],
+                         [(1, 0, True, 'PROCESSES_LEFT_RUNNING')] * 3)
+        self.assertEqual((code, value['status']), (1, 'EVIDENCE_INCOMPLETE'))
+
+    def test_round_whose_child_survives_stops_the_run(self):
+        with mock.patch.object(runner.os, 'kill', lambda *_: None):
+            code, value = self.run_rounds(self.session('leave'))
+        self.assertEqual([row['started'] for row in value['rounds']], [True, False, False])
+        self.assertEqual((code, value['status']), (1, 'EVIDENCE_INCOMPLETE'))
+
+    def test_unavailable_process_list_is_not_zero_processes(self):
+        for body in ('exit 1', 'exit 0', 'echo nonsense', 'echo 1'):
+            with self.subTest(body=body), self.broken_ps(body), self.assertRaises(runner.SetupFailure):
+                self.step(self.session())
+
+    def test_round_with_unavailable_process_list_stops_the_run(self):
+        session, real = self.session(), runner.Session.round
+
+        def broken(target, row):
+            with self.broken_ps('exit 1'):
+                real(target, row)
+        with mock.patch.object(runner.Session, 'round', broken):
+            code, value = self.run_rounds(session)
+        self.assertEqual([row['started'] for row in value['rounds']], [True, False, False])
+        self.assertEqual((code, value['status']), (1, 'EVIDENCE_INCOMPLETE'))
+
+    def test_preparation_continues_only_after_its_children_are_gone(self):
+        self.step(self.session(), 'leave')
+        pid = int(self.children.read_text())
+        state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        self.assertTrue(not state or state.startswith('Z'))
+        with mock.patch.object(runner.os, 'kill', lambda *_: None), self.assertRaises(runner.SetupFailure):
+            self.step(self.session(), 'leave')
 
 
 class EnvironmentTests(unittest.TestCase):
