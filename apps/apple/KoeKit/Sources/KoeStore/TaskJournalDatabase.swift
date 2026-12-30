@@ -39,6 +39,39 @@ private func journalItem(_ db: Database, batch: BatchID, item: ItemID, library: 
 }
 
 extension LibraryDatabase {
+    func taskJournalValidateRetry(_ batch: BatchID, item: TaskJournalItemSeed,
+                                 previous: DownloadTerminalRetryContext, library: LibraryID) throws {
+        guard previous.journalConfirmed, !previous.physicalSaved,
+              previous.journalSequence > 0, previous.journalSequence < UInt64(Int64.max),
+              let history = try taskJournalHistory(batch, library: library),
+              let stored = history.items.first(where: { $0.id == item.id }), stored.source == item.source,
+              stored.currentAttemptID?.rawValue == previous.attemptID,
+              let attempt = stored.attempts.last, attempt.id.rawValue == previous.attemptID,
+              attempt.processEpoch == previous.processEpoch,
+              attempt.operationID?.rawValue == previous.operationID,
+              let last = attempt.checkpoints.last, last.sequence == previous.journalSequence + 1,
+              last.effectiveBytes == previous.receivedBytes,
+              previous.targetBytes == item.source.byteCount else { throw StoreIssue.operationConflict }
+        if let operation = previous.operationID {
+            let review = try downloadLocalReview(OperationID(operation))
+            guard let resolution = review.resolution, resolution.operationID.rawValue == operation,
+                  resolution.attemptID.rawValue == previous.attemptID,
+                  resolution.state != .registered, resolution.state != .savedPendingRegistration else { throw StoreIssue.operationConflict }
+            if previous.preparedComplete {
+                guard review.retainedUnpublished != nil else { throw StoreIssue.operationConflict }
+            } else {
+                // Missing positive producer fact: nil retainedUnpublished is NOT
+                // proof of no receipt. Root must assign the C2 owner this seam.
+                throw StoreIssue.operationConflict
+            }
+        } else {
+            // Positive Queue custody proves that C2 was never entered and no
+            // strict complete material/physical copy existed; no nil inference.
+            guard !previous.c2Began, !previous.preparedComplete,
+                  last.phase == .settled || last.phase == .interrupted else { throw StoreIssue.operationConflict }
+        }
+    }
+
     func taskJournalCreateBatch(_ batch: BatchID, items: [TaskJournalItemSeed], library: LibraryID) throws {
         try validatedWrite { db in
             guard try journalEnabled(db) else { throw StoreIssue.invalidRequest }
@@ -66,7 +99,8 @@ extension LibraryDatabase {
     }
 
     func taskJournalStart(_ binding: TaskJournalAttemptBinding, item: TaskJournalItemSeed,
-                          mode: DownloadRegistrationMode, replacing: AttemptID?, library: LibraryID) throws {
+                          mode: DownloadRegistrationMode, replacing: AttemptID?, library: LibraryID,
+                          reviewed: DownloadTerminalRetryContext? = nil) throws {
         try validatedWrite { db in
             let current = try journalItem(db, batch: binding.batchID, item: binding.itemID, library: library)
             let currentID = try journalOptionalUUID(current, "current_attempt_id")
@@ -77,12 +111,20 @@ extension LibraryDatabase {
             guard count == ordinal, ordinal >= 0, ordinal < Int64.max else { throw StoreIssue.storageUnavailable }
             if let currentID {
                 guard let old = try Row.fetchOne(db, sql: "SELECT * FROM c4_task_attempts WHERE item_id=? AND attempt_id=?", arguments: [itemKey, journalID(currentID)]),
-                      let last = try Row.fetchOne(db, sql: "SELECT phase FROM c4_task_checkpoints WHERE attempt_id=? ORDER BY sequence DESC LIMIT 1", arguments: [journalID(currentID)]) else { throw StoreIssue.storageUnavailable }
+                      let last = try Row.fetchOne(db, sql: "SELECT phase,sequence FROM c4_task_checkpoints WHERE attempt_id=? ORDER BY sequence DESC LIMIT 1", arguments: [journalID(currentID)]) else { throw StoreIssue.storageUnavailable }
                 let oldOrdinal: Int64 = old["ordinal"], operation: String? = old["operation_id"], phase: String = last["phase"]
                 // Conservative core boundary. Replacing an operation-bound owner
                 // requires the later terminal/C2/localReview consumer, not nil.
-                guard oldOrdinal == ordinal, operation == nil,
-                      phase == "settled" || phase == "interrupted" else { throw StoreIssue.operationConflict }
+                guard oldOrdinal == ordinal else { throw StoreIssue.operationConflict }
+                if let reviewed {
+                    let sequence: Int64 = last["sequence"]
+                    guard reviewed.journalConfirmed, !reviewed.physicalSaved, currentID == reviewed.attemptID,
+                          try journalUUID(old, "process_epoch") == reviewed.processEpoch,
+                          operation == reviewed.operationID.map(journalID),
+                          sequence == Int64(reviewed.journalSequence + 1) else { throw StoreIssue.operationConflict }
+                } else {
+                    guard operation == nil, phase == "settled" || phase == "interrupted" else { throw StoreIssue.operationConflict }
+                }
             } else { guard ordinal == 0 else { throw StoreIssue.storageUnavailable } }
             let attempt = journalID(binding.attemptID.rawValue)
             guard try Int.fetchOne(db, sql: "SELECT count(*) FROM c4_task_attempts WHERE attempt_id=?", arguments: [attempt]) == 0 else { throw StoreIssue.operationConflict }

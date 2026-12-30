@@ -78,3 +78,19 @@ public struct DownloadPublicationProbe: Sendable {
         await asynchronous?(phase, context)
     }
 }
+
+/// Current-process terminal custody only; not Codable, not a transport grant.
+/// Only Queue can construct it after all publication/close/write owners retire.
+public struct DownloadTerminalRetryContext: Sendable {
+    public let runtimeItemID: UUID
+    public let attemptID: UUID
+    public let processEpoch: UUID
+    public let journalSequence: UInt64
+    public let operationID: UUID?
+    public let c2Began: Bool
+    public let preparedComplete: Bool
+    public let physicalSaved: Bool
+    public let receivedBytes: UInt64
+    public let targetBytes: UInt64
+    public let journalConfirmed: Bool
+}

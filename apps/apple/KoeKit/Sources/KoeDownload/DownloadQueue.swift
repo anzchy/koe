@@ -31,6 +31,9 @@ public actor DownloadQueue: DownloadProviding {
     private var lifecycleWriting: UUID?
     private var lifecycleWriteWaiters: [CheckedContinuation<Void, Never>] = []
     private var lifecycleTerminalIssue: DownloadIssue?
+    private var lifecycleC2Began = false
+    private var terminalRetryContexts: [UUID: DownloadTerminalRetryContext] = [:]
+    private var retiredRetryItems: Set<UUID> = []
     private enum LifecycleScope { case starting, receiving, publication, closing }
 
     private func lifecycleOwner(_ id: UUID, _ token: UUID, generation: UUID,
@@ -221,6 +224,7 @@ public actor DownloadQueue: DownloadProviding {
               managedContext?.itemID == id, !ending, !terminalStarted else { throw DownloadIssue.staleAttempt }
     }
     public func reconcileManaged(_ id: UUID) async throws -> ManagedRegistrationAcknowledgement {
+        guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         guard active == nil, !starting, !ending, managedReviewOwner == nil, let policy = managedPolicy else { throw DownloadIssue.busy }
         if let completed = managedResults[id], completed.permitsContinuation, managedRecords[id] == nil { return completed }
         if managedCancelledReviews.contains(id), let reviewed = managedResults[id] { return reviewed }
@@ -275,6 +279,29 @@ public actor DownloadQueue: DownloadProviding {
     }
     public func report(for id: UUID) -> DownloadReport? { reports[id] }
     public func failureHistory(for id: UUID) -> [DownloadIssue] { history[id] ?? [] }
+
+    /// Explicit one-time handoff to a freshly authorized Queue. The callback
+    /// only validates/configures the recipient; it must not send or create an
+    /// attempt. On success this old runtime item can never acquire an owner again.
+    public func withTerminalRetryGuard<Value: Sendable>(_ id: UUID,
+        _ body: @Sendable (DownloadTerminalRetryContext) async throws -> Value) async throws -> Value {
+        guard !Task.isCancelled, !retiredRetryItems.contains(id), control == nil, managedReviewOwner == nil,
+              active == nil, attempt == nil, !starting, !ending, !terminalStarted,
+              managedOwner == nil, lifecycleWriting == nil,
+              let item = ledger.items.first(where: { $0.id == id }), item.state == .failed || item.state == .cancelled,
+              let context = terminalRetryContexts[id], context.journalConfirmed, !context.physicalSaved else {
+            throw DownloadIssue.busy
+        }
+        let owner = UUID(), generation = controlEpoch
+        managedReviewOwner = owner
+        defer { if managedReviewOwner == owner { managedReviewOwner = nil } }
+        let result = try await body(context)
+        guard !Task.isCancelled, managedReviewOwner == owner, controlEpoch == generation,
+              active == nil, attempt == nil, !starting, !ending, managedOwner == nil, lifecycleWriting == nil,
+              ledger.items.first(where: { $0.id == id })?.state == item.state else { throw DownloadIssue.staleAttempt }
+        retiredRetryItems.insert(id)
+        return result
+    }
     // completed is download-only. Card retention is always an independent report.
     public func allRetentionConfirmed() -> Bool {
         !ledger.items.isEmpty && ledger.items.allSatisfy { reports[$0.id]?.retention.status == .present && $0.state == .saved }
@@ -359,6 +386,7 @@ public actor DownloadQueue: DownloadProviding {
         publishReport(id, DownloadReport(download: .cancelled, retention: RetentionResult(status: .unknown), registration: managedResults[id]))
     }
     public func start() async throws {
+        guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         guard control == nil, managedReviewOwner == nil else { throw DownloadIssue.busy }
         guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
         guard active == nil, !starting, !ending, !managedPending, ledger.snapshot.unresolvedFailures == 0 else { throw DownloadIssue.busy }
@@ -392,6 +420,7 @@ public actor DownloadQueue: DownloadProviding {
     // Cancellation invalidates the generation but does not let a competing control
     // operation steal a suspended verifier's lease.
     private func reserveControl(_ id: UUID, state expected: DownloadItemState, idle: Bool, reviewed: Bool = false) throws -> ControlLease {
+        guard retiredRetryItems.isEmpty else { throw DownloadIssue.staleAttempt }
         let locallyReviewed = reviewed && managedReviewed.contains(id) && managedRecords[id] == nil &&
             managedResults.filter { $0.key != id && !managedCancelledReviews.contains($0.key) }.values.allSatisfy { $0.permitsContinuation }
         guard control == nil, !starting, !ending, !terminalStarted, managedOwner == nil, managedReviewOwner == nil, (!managedPending || locallyReviewed), !idle || active == nil else { throw DownloadIssue.busy }
@@ -415,6 +444,7 @@ public actor DownloadQueue: DownloadProviding {
         if !paused, !selectionsInvalid, active == nil, !starting, !ending { Task { await self.advance() } }
     }
     private func advance(owning lease: UUID? = nil) async {
+        guard retiredRetryItems.isEmpty else { return }
         guard control?.id == lease else { return }
         guard !paused, !selectionsInvalid, active == nil, !ending, ledger.snapshot.unresolvedFailures == 0,
               let item = ledger.items.first(where: { $0.state == .waiting }) else { return }
@@ -424,6 +454,7 @@ public actor DownloadQueue: DownloadProviding {
         if lifecycleJournal != nil {
             lifecycleSequence = 0; lifecyclePhase = nil; lifecycleBytes = 0
             lifecycleOperation = nil; lifecycleFailed = false; lifecycleTerminalIssue = nil
+            lifecycleC2Began = false
         }
         state(item.id, .connecting)
         await publishProgress()
@@ -447,6 +478,7 @@ public actor DownloadQueue: DownloadProviding {
             }
             if let policy = managedPolicy {
                 managedContext = context
+                if lifecycleJournal != nil { lifecycleC2Began = true }
                 do {
                     let permit = try await policy.begin(context)
                     try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
@@ -749,6 +781,14 @@ public actor DownloadQueue: DownloadProviding {
             DownloadPublicationProbeContext(itemID: id, attemptID: token, request: $0.request,
                 directory: directory.root, prepared: preparedObservation, report: finalReport)
         }
+        if lifecycleJournal != nil, let epoch = lifecycleEpoch, let item = ledger.items.first(where: { $0.id == id }) {
+            terminalRetryContexts[id] = .init(runtimeItemID: id, attemptID: token, processEpoch: epoch,
+                journalSequence: lifecycleSequence, operationID: managedPermit?.operationID ?? lifecycleOperation,
+                c2Began: lifecycleC2Began, preparedComplete: managedPrepared[id] != nil || preparedObservation != nil,
+                physicalSaved: pendingCopy != nil || managedRecords[id] != nil,
+                receivedBytes: reception?.received ?? lifecycleBytes, targetBytes: item.request.entry.byteCount,
+                journalConfirmed: !lifecycleFailed && lifecycleWriting == nil && lifecycleSequence > 0)
+        }
         publishReport(id, finalReport)
         managedPermit?.observe(.completionAfter)
         // No mandatory cleanup suspension is allowed between completion and
@@ -771,6 +811,7 @@ public actor DownloadQueue: DownloadProviding {
         if !paused, !selectionsInvalid { Task { await self.advance() } }
     }
     public func retry(_ id: UUID) async throws {
+        guard !retiredRetryItems.contains(id) else { throw DownloadIssue.staleAttempt }
         let lease = try reserveControl(id, state: .failed, idle: true, reviewed: true)
         defer { releaseControl(lease) }
         let result = try await verificationResult(lease.request)
@@ -788,6 +829,7 @@ public actor DownloadQueue: DownloadProviding {
         await advance(owning: lease.id)
     }
     public func skip(_ id: UUID) async throws {
+        guard !retiredRetryItems.contains(id) else { throw DownloadIssue.staleAttempt }
         let lease = try reserveControl(id, state: .failed, idle: true, reviewed: true)
         defer { releaseControl(lease) }
         let result = try await verificationResult(lease.request)
@@ -808,6 +850,7 @@ public actor DownloadQueue: DownloadProviding {
     }
     public func cancelItem(_ id: UUID) async { await cancelItem(id, owning: nil) }
     private func cancelItem(_ id: UUID, owning lease: UUID?) async {
+        guard !retiredRetryItems.contains(id) else { return }
         guard let item = ledger.items.first(where: { $0.id == id }) else { return }
         let experimentOwns = publicationProbe?.experiment != nil && active == id && attempt != nil && experimentalPublicationOwner == attempt
         let managedOwns = managedPolicy != nil && active == id && attempt != nil && managedOwner == attempt

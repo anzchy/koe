@@ -42,6 +42,32 @@ public struct TaskJournalStore: Sendable {
         return binding
     }
 
+    // Internal consumer: the only caller holds a Queue-created terminal
+    // context. No public constructor/decoder turns history into this custody.
+    func validateRetryPreparation(in batch: BatchID, item: TaskJournalItemSeed,
+                                  previous: DownloadTerminalRetryContext) async throws {
+        let libraryID = library.root.libraryID
+        try await library.withValidatedDatabase { database in
+            try database.taskJournalValidateRetry(batch, item: item, previous: previous, library: libraryID)
+        }
+    }
+
+    func startReviewedAttempt(in batch: BatchID, item: TaskJournalItemSeed, attemptID: AttemptID,
+                              runtimeItemID: UUID, processEpoch: UUID,
+                              previous: DownloadTerminalRetryContext) async throws -> TaskJournalAttemptBinding {
+        let libraryID = library.root.libraryID
+        let binding = TaskJournalAttemptBinding(batchID: batch, itemID: item.id, attemptID: attemptID,
+            runtimeItemID: runtimeItemID, processEpoch: processEpoch, targetBytes: item.source.byteCount)
+        try await library.withValidatedDatabase { database in
+            // Fresh producer snapshot and write share this synchronous library
+            // actor turn: no await, cached review, receipt parsing or publication.
+            try database.taskJournalValidateRetry(batch, item: item, previous: previous, library: libraryID)
+            try database.taskJournalStart(binding, item: item, mode: .manualRetry,
+                replacing: AttemptID(previous.attemptID), library: libraryID, reviewed: previous)
+        }
+        return binding
+    }
+
     /// Sequence is the persistent sequence: attempt creation already wrote 1.
     /// A future Queue adapter must map its own sequence explicitly, not reuse 1.
     public func record(_ checkpoint: DownloadLifecycleCheckpoint, for binding: TaskJournalAttemptBinding) async throws {

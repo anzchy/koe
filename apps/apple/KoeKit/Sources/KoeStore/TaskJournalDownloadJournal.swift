@@ -36,6 +36,7 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
     private var preparing = false
     private var entries: [UUID: Entry] = [:]
     private var busy: Set<UUID> = []
+    private var retryContexts: [UUID: DownloadTerminalRetryContext] = [:]
 
     public init(store: TaskJournalStore, batchID: BatchID = BatchID()) {
         self.store = store; self.batchID = batchID
@@ -51,6 +52,23 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
         try await store.prepare()
         try await store.createBatch(batchID, items: items.map(\.item))
         approvals = Dictionary(uniqueKeysWithValues: items.map { ($0.runtimeItemID, $0) })
+    }
+
+    /// This call is the explicit new authorization. It never starts transport;
+    /// the fresh Queue must still run its existing P1/C2 live verification.
+    public func authorizeRetry(from previousQueue: DownloadQueue, item previousItem: UUID,
+                               approval: TaskJournalQueueApproval) async throws {
+        guard approvals == nil, !preparing, approval.historicalMode == .manualRetry else { throw StoreIssue.invalidRequest }
+        preparing = true
+        defer { preparing = false }
+        let store = self.store, batch = batchID
+        let context = try await previousQueue.withTerminalRetryGuard(previousItem) { terminal in
+            guard terminal.runtimeItemID != approval.runtimeItemID else { throw StoreIssue.operationConflict }
+            try await store.validateRetryPreparation(in: batch, item: approval.item, previous: terminal)
+            return terminal
+        }
+        retryContexts[approval.runtimeItemID] = context
+        approvals = [approval.runtimeItemID: approval]
     }
 
     public func record(_ checkpoint: DownloadLifecycleCheckpoint) async throws {
@@ -69,9 +87,17 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
                   checkpoint.operationID == nil, checkpoint.registration == nil, checkpoint.issue == nil else {
                 throw StoreIssue.operationConflict
             }
-            let binding = try await store.startAttempt(in: batchID, item: approved.item,
-                attemptID: AttemptID(checkpoint.attemptID), runtimeItemID: checkpoint.itemID,
-                processEpoch: checkpoint.processEpoch, mode: approved.historicalMode, replacing: nil)
+            let binding: TaskJournalAttemptBinding
+            if let previous = retryContexts[checkpoint.itemID] {
+                binding = try await store.startReviewedAttempt(in: batchID, item: approved.item,
+                    attemptID: AttemptID(checkpoint.attemptID), runtimeItemID: checkpoint.itemID,
+                    processEpoch: checkpoint.processEpoch, previous: previous)
+                retryContexts.removeValue(forKey: checkpoint.itemID)
+            } else {
+                binding = try await store.startAttempt(in: batchID, item: approved.item,
+                    attemptID: AttemptID(checkpoint.attemptID), runtimeItemID: checkpoint.itemID,
+                    processEpoch: checkpoint.processEpoch, mode: approved.historicalMode, replacing: nil)
+            }
             entry = Entry(binding: binding, last: nil)
             // Retain a committed attempt even when the following SQL write fails.
             // Never blindly mint another attempt or retry an uncertain commit.
