@@ -122,6 +122,23 @@ final class LibraryDatabase: @unchecked Sendable {
     static func validateRecoveryHeader(_ db: Database, libraryID: LibraryID) throws {
         try checkHeader(db, libraryID: libraryID)
     }
+    // Metadata must keep its SQLite storage class. Typed Row subscripts use
+    // try! and even String? may trap or coerce a non-TEXT value. Missing columns
+    // and invalid storage are controlled metadata refusal, not physical damage.
+    private static func headerText(_ row: Row, _ column: String) throws -> String {
+        guard row.hasColumn(column),
+              case .string(let value) = try row.decode(DatabaseValue.self, forColumn: column).storage else {
+            throw StoreIssue.storageUnavailable
+        }
+        return value
+    }
+    private static func headerInteger(_ row: Row, _ column: String) throws -> Int64 {
+        guard row.hasColumn(column),
+              case .int64(let value) = try row.decode(DatabaseValue.self, forColumn: column).storage else {
+            throw StoreIssue.storageUnavailable
+        }
+        return value
+    }
     private static func checkHeader(_ db: Database, libraryID: LibraryID, catalog: [LibraryBusinessMigration]? = nil) throws {
         guard try Int.fetchOne(db, sql: "PRAGMA user_version") == 1 else { throw StoreIssue.unsupportedVersion }
         let tables = try Int.fetchOne(db, sql: """
@@ -130,11 +147,11 @@ final class LibraryDatabase: @unchecked Sendable {
             """)
         guard tables == 6 else { throw StoreIssue.storageUnavailable }
         guard let row = try Row.fetchOne(db, sql: "SELECT library_id, schema_version FROM library_header WHERE singleton=1") else { throw StoreIssue.storageUnavailable }
-        let stored: String = row["library_id"], version: Int = row["schema_version"]
+        let stored = try headerText(row, "library_id"), version = try headerInteger(row, "schema_version")
         guard stored == key(libraryID) else { throw StoreIssue.rootIdentityMismatch }
         guard version == 1 else { throw StoreIssue.unsupportedVersion }
         guard let initial = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier='c1.initial.v1'") else { throw StoreIssue.storageUnavailable }
-        let owner: String = initial["owner"], sequence: Int64 = initial["sequence"]
+        let owner = try headerText(initial, "owner"), sequence = try headerInteger(initial, "sequence")
         guard owner == "C1", sequence == 1 else { throw StoreIssue.storageUnavailable }
         try checkBusinessHeader(db, catalog: catalog ?? businessMigrations)
     }
@@ -272,7 +289,7 @@ final class LibraryDatabase: @unchecked Sendable {
             for registration in registrations {
                 guard !registration.identifier.isEmpty, !registration.owner.isEmpty, registration.sequence > 0 else { throw StoreIssue.invalidRequest }
                 if let row = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier=?", arguments: [registration.identifier]) {
-                    let owner: String = row["owner"], sequence: Int64 = row["sequence"]
+                    let owner = try Self.headerText(row, "owner"), sequence = try Self.headerInteger(row, "sequence")
                     guard owner == registration.owner, sequence == Int64(registration.sequence) else { throw StoreIssue.operationConflict }
                     continue
                 }
@@ -321,7 +338,7 @@ extension LibraryDatabase {
                 guard Int64(value.sequence) == last + 1 else { throw StoreIssue.operationConflict }
                 if let declared = try Row.fetchOne(db, sql: "SELECT identifier, owner, sequence FROM migration_registrations WHERE sequence=? OR identifier=?",
                                                     arguments: [Int64(value.sequence), value.identifier]) {
-                    let identifier: String = declared["identifier"], owner: String = declared["owner"], sequence: Int64 = declared["sequence"]
+                    let identifier = try Self.headerText(declared, "identifier"), owner = try Self.headerText(declared, "owner"), sequence = try Self.headerInteger(declared, "sequence")
                     guard identifier == value.identifier, owner == value.owner, sequence == Int64(value.sequence) else { throw StoreIssue.operationConflict }
                 } else {
                     try db.execute(sql: "INSERT INTO migration_registrations VALUES(?,?,?)", arguments: [value.identifier, value.owner, Int64(value.sequence)])
@@ -348,7 +365,8 @@ extension LibraryDatabase {
         }
     }
     private static func matchMigration(_ row: Row, registration: LibraryMigrationRegistration, checksum: String) throws {
-        let identifier: String = row["identifier"], owner: String = row["owner"], sequence: Int64 = row["sequence"], stored: String = row["checksum"]
+        let identifier = try headerText(row, "identifier"), owner = try headerText(row, "owner")
+        let sequence = try headerInteger(row, "sequence"), stored = try headerText(row, "checksum")
         guard identifier == registration.identifier, owner == registration.owner, sequence == Int64(registration.sequence), stored == checksum else {
             throw StoreIssue.operationConflict
         }
@@ -360,7 +378,7 @@ extension LibraryDatabase {
         guard !rows.isEmpty else { throw StoreIssue.storageUnavailable }
         if rows.count > catalog.count + 1 { throw StoreIssue.unsupportedVersion }
         for (index, row) in rows.enumerated() {
-            let sequence: Int64 = row["sequence"]
+            let sequence = try headerInteger(row, "sequence")
             guard sequence == Int64(index + 1) else { throw StoreIssue.storageUnavailable }
             if index == 0 {
                 try matchMigration(row, registration: .init(identifier: "c1.initial.v1", owner: "C1", sequence: 1), checksum: initialBusinessChecksum)
