@@ -149,3 +149,23 @@ Root 已在真实 R5 检查点运行 history 12、公开控制 10、去重旧控
 新增既有 RetentionProcessHarness 目标下的 `C4TaskJournalReader.swift`：只读打开明确标记的隔离 C4 fixture，以公开 history API 产生有限元数据私有响应；不 prepare、不 reconcile、不触发设备或授权恢复。独立 C4 flag 不匹配时返回 nil，不读取任何路径。使用 descriptor-relative、无链接、普通单链接输入与独占输出，固定诊断不暴露原始路径或异常。main 路由仍未接入、reader 尚未执行；Root 先真实编译本文件，再派唯一 main 作者接线，不能算作已完成跨进程公开 history 验收。
 
 本轮编译、7 方法、旧 63 复跑、reader 和全部 native 项均 **NOT_RUN**。后续还须从真实 RED 进入 Queue 完整观察与受控频率 GREEN、switch／旧 ack／新 attempt、C2 commit 丢返回与取消组合、严格重新授权／未发布 part、七阶段真实进程、完整回归、target26 CI 与双审。原 63 方法、共享文件、Queue／Interfaces、schema、Package 和锁保持冻结。
+
+## Root R6 实际 durable RED 回执
+
+Root 已在真实工程编译 Store、含 C4 reader 的既有 RetentionProcessHarness 及 CLI；7 个 durable 方法中 5 通过、2 个预期行为失败，共 3 个 assertion issues。缺口为真实 managed 保存成功后缺后续阶段／C2 登记引用，以及最终有效字节未入库。实际 C2 保存、SQL-before-source 正控成立。原 63 控制通过，error／skip／timeout 为零，锁不变。平台仍为 OS27.0.1／Xcode27.3／Swift6.4.4；target26 尚未运行，reader 只编译、未接 main。
+
+## R7 全阶段最小 GREEN 候选（未运行）
+
+仅修改 Queue 生产代码；Store 核心、durable adapter、序号映射、Interfaces 和 reader 均冻结。保留 Store waiting 1／Queue n→持久 n+1；连接确认后记录 C2 operation 绑定，再依真实动作记录 receiving、completion/window 等待、validating、publishing、commitUnknown，以及 settled／取消／失败 issue。注册状态来自 C2 原 commit／lookup／ack，未知／review 不被冒充成已登记或无副本。
+
+写入频率独立于 UI：同阶段、同 operation 的有效字节每增加至少 64 KiB 才采样；阶段变化、operation 变化与最终字节强制确认。一个 receive 流串行等待、一次最多一个 durable write，没有逐包任务池。128 MiB 上限对应最多 2048 个字节量子，再加有限阶段／元数据边界；正常生命周期保守上界 2064 行，不是性能实测。本轮 tiny bytewise 正控仍要求不超过原冻结的 16 行。
+
+每个新增写入与 clock await 前后核对 item／attempt／generation／terminal。切换目标仅预留 preflight lease 不等于已取消当前接收者；经验证的 cancel/switch 才改变该 owner。C2 已拥有的发布取消仍按原 join 屏障处理。close 等待在途写入完成；已确认的 sequence 先递增，再判断旧 owner 是否失效，避免取消后重用已提交序号。closing 在取消隔离的单次任务中确认终态，并在确认后重核旧 owner；nil 路径没有新增 await。
+
+日志失败发出 storageFailure 事件并暂停自动后继。物理副本已发布时另保留可查询的历史 storageFailure，继续由原 C2 commit／lookup 决定已保存／已登记事实，不把它们改报无副本。已验证未发布 part 的保全仍由既有 C2／FileStore 处分，未修改 receipt 解析或清理实现。确认等待后以当前 clock 再校验／发布，不用等待前的时间戳放松超时。
+
+新增 `C4DurableLifecycleSafetyTests` 7 方法：真实 validating／publishing／terminal SQLite trigger 故障；terminal 失败保留 C2 登记与字节且不自动发送下一项；publishing 确认挂起时取消 join；真实 commit 成功后丢返回，只 lookup 不重提交；receiving 旧 ack 取消；确认切换目标后旧 ack 不覆盖新 attempt。发布前日志失败另核对原 receipt-bound part、inode、字节及只读 localReview，不能用普通 setup 错误替代保全证明。
+
+上述候选和 7 个安全方法均 **NOT_RUN**，原 7 durable 与旧 63 亦未在本轮复跑；不声称 GREEN。Root 先实际编译，按固定断言运行原 7、旧 63，再跑新 7 安全方法；新行为若出现真实失败先保存 RED，不在回执前修改受测源码。原 70 方法和全部旧 P1／C1／C2／C5 测试逐字保留。
+
+公开 history 独立进程／七阶段进程退出重开、严格新授权及 terminal-owner/localReview 重新尝试、完整回归、target26 CI／双审仍待后续真实验证。此候选不恢复历史 mode/session/keys/流、不自动批准 retry，也没有扩大共享 main／Package／FS／C6/C7 的写集。

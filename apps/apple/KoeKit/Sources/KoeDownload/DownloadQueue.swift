@@ -23,6 +23,99 @@ public actor DownloadQueue: DownloadProviding {
     // Queue-local observation identity only: no clock origin or retry grant.
     // Legacy nil callers allocate no epoch and take no additional suspension.
     private let lifecycleEpoch: UUID?
+    private var lifecycleSequence: UInt64 = 0
+    private var lifecyclePhase: DownloadLifecyclePhase?
+    private var lifecycleBytes: UInt64 = 0
+    private var lifecycleOperation: UUID?
+    private var lifecycleFailed = false
+    private var lifecycleWriting: UUID?
+    private var lifecycleWriteWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lifecycleTerminalIssue: DownloadIssue?
+    private enum LifecycleScope { case starting, receiving, publication, closing }
+
+    private func lifecycleOwner(_ id: UUID, _ token: UUID, generation: UUID,
+                                lease: UUID?, scope: LifecycleScope) throws {
+        guard active == id, attempt == token else { throw DownloadIssue.staleAttempt }
+        switch scope {
+        case .starting:
+            try startingOwner(id, token, controlGeneration: generation, controlLease: lease,
+                              request: ledger.items.first(where: { $0.id == id })?.request)
+        case .receiving:
+            guard !starting, !ending, !terminalStarted, !cancellationRequested, !Task.isCancelled,
+                  controlEpoch == generation else { throw DownloadIssue.cancelled }
+            // Reserving a target's preflight lease does not yet cancel this
+            // receiver. Only the validated switch/cancel changes its owner.
+        case .publication:
+            guard !ending, !terminalStarted else { throw DownloadIssue.staleAttempt }
+            // A cancellation JOIN of C2's existing publication owner must not
+            // invent a different cancellation/publication decision.
+            let joined = managedOwner == token && cancellationRequested && managedPermit != nil
+            guard joined || (!cancellationRequested && !Task.isCancelled && controlEpoch == generation) else { throw DownloadIssue.cancelled }
+        case .closing:
+            guard ending, terminalStarted,
+                  (controlEpoch == generation && control?.id == lease) || cancellationRequested || pendingCopy != nil else { throw DownloadIssue.staleAttempt }
+        }
+    }
+
+    // One in-flight durable write, no per-packet task pool. At most 2048 byte
+    // samples for a 128 MiB item, plus the finite real stage/metadata boundaries.
+    // UI progress throttling is deliberately independent of this acknowledgement.
+    private func persistLifecycle(_ token: UUID, phase: DownloadLifecyclePhase, bytes: UInt64,
+                                  scope: LifecycleScope, registration: ManagedRegistrationAcknowledgement? = nil,
+                                  issue: DownloadIssue? = nil) async throws {
+        guard let journal = lifecycleJournal, let epoch = lifecycleEpoch, let id = active,
+              let item = ledger.items.first(where: { $0.id == id }), lifecycleSequence > 0,
+              !lifecycleFailed, lifecycleWriting == nil else { throw DownloadIssue.storageFailure }
+        let generation = controlEpoch, lease = control?.id
+        try lifecycleOwner(id, token, generation: generation, lease: lease, scope: scope)
+        let operation = registration?.operationID ?? managedPermit?.operationID ?? lifecycleOperation
+        if phase == lifecyclePhase, operation == lifecycleOperation, registration == nil, issue == nil,
+           bytes == lifecycleBytes || (bytes < item.request.entry.byteCount && bytes >= lifecycleBytes && bytes - lifecycleBytes < 65_536) { return }
+        guard lifecycleSequence < UInt64(Int64.max) - 1 else { throw DownloadIssue.storageFailure }
+        let sequence = lifecycleSequence + 1, write = UUID()
+        let checkpoint = try DownloadLifecycleCheckpoint(itemID: id, attemptID: token, processEpoch: epoch,
+            sequence: sequence, phase: phase, effectiveBytes: bytes, targetBytes: item.request.entry.byteCount,
+            operationID: operation, registration: registration, issue: issue)
+        lifecycleWriting = write
+        defer {
+            if lifecycleWriting == write {
+                lifecycleWriting = nil
+                let waiting = lifecycleWriteWaiters; lifecycleWriteWaiters.removeAll()
+                for waiter in waiting { waiter.resume() }
+            }
+        }
+        do {
+            if case .closing = scope {
+                // close cancelled its reader: terminal durability is a cleanup
+                // barrier and must not inherit that cooperative cancellation.
+                try await Task.detached { try await journal.record(checkpoint) }.value
+            } else { try await journal.record(checkpoint) }
+        } catch {
+            if active == id, attempt == token {
+                lifecycleFailed = true; paused = true
+                if pendingCopy != nil { history[id, default: []].append(.storageFailure) }
+                emit(.issue(id, .storageFailure))
+            }
+            throw DownloadIssue.storageFailure
+        }
+        // Commit advanced SQL even if cancellation joined while awaiting ack.
+        // Account for that sequence BEFORE the post-await owner check; close
+        // joins this write and must never reuse its committed sequence.
+        if active == id, attempt == token {
+            lifecycleSequence = sequence; lifecyclePhase = phase
+            lifecycleBytes = bytes; lifecycleOperation = operation
+        }
+        try lifecycleOwner(id, token, generation: generation, lease: lease, scope: scope)
+    }
+
+    private func lifecycleNow(_ token: UUID, scope: LifecycleScope) async throws -> Duration {
+        guard let id = active else { throw DownloadIssue.staleAttempt }
+        let generation = controlEpoch, lease = control?.id
+        try lifecycleOwner(id, token, generation: generation, lease: lease, scope: scope)
+        let now = await clock.elapsed()
+        try lifecycleOwner(id, token, generation: generation, lease: lease, scope: scope)
+        return now
+    }
     private var managedContext: ManagedDownloadContext?
     private var managedPermit: ManagedDownloadPermit?
     private var managedPlan: ManagedPublicationPlan?
@@ -328,6 +421,10 @@ public actor DownloadQueue: DownloadProviding {
         let token = UUID()
         let journalControlEpoch = lifecycleJournal.map { _ in controlEpoch }
         active = item.id; attempt = token; starting = true; cancellationRequested = false; terminalStarted = false; managedSourceTouched = false
+        if lifecycleJournal != nil {
+            lifecycleSequence = 0; lifecyclePhase = nil; lifecycleBytes = 0
+            lifecycleOperation = nil; lifecycleFailed = false; lifecycleTerminalIssue = nil
+        }
         state(item.id, .connecting)
         await publishProgress()
         do {
@@ -340,7 +437,11 @@ public actor DownloadQueue: DownloadProviding {
                         processEpoch: epoch, sequence: 1, phase: .connecting,
                         effectiveBytes: 0, targetBytes: item.request.entry.byteCount)
                     try await journal.record(checkpoint)
-                } catch { throw DownloadIssue.storageFailure }
+                    lifecycleSequence = 1; lifecyclePhase = .connecting; lifecycleBytes = 0
+                } catch {
+                    lifecycleFailed = true; paused = true
+                    throw DownloadIssue.storageFailure
+                }
                 try startingOwner(item.id, token, controlGeneration: journalControlEpoch,
                                   controlLease: lease, request: item.request)
             }
@@ -351,6 +452,10 @@ public actor DownloadQueue: DownloadProviding {
                     try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
                     guard permit.itemID == item.id, permit.attemptID == token, permit.directory.matches(directory.root) else { throw DownloadIssue.staleAttempt }
                     managedPermit = permit
+                    if lifecycleJournal != nil {
+                        try await persistLifecycle(token, phase: .connecting, bytes: 0, scope: .starting)
+                        try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
+                    }
                 } catch {
                     if publicationProbe != nil { await observePublicationProbe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root)) }
                     throw error
@@ -382,6 +487,9 @@ public actor DownloadQueue: DownloadProviding {
             reception = try DownloadReception(request: item.request, directory: actualDirectory, at: now, timing: timing)
             starting = false
             state(item.id, .receiving)
+            if lifecycleJournal != nil {
+                try await persistLifecycle(token, phase: .receiving, bytes: 0, scope: .receiving)
+            }
             armTimer(token)
             reader = Task { [weak self] in
                 do {
@@ -417,16 +525,25 @@ public actor DownloadQueue: DownloadProviding {
                 guard owner == attempt, !ending, !terminalStarted else { return }
                 if reception.awaitingCompletion { state(id, .awaitingCompletion) }
                 else if reception.completeSignal { state(id, .awaitingWindowEnd) }
+                if lifecycleJournal != nil {
+                    let phase: DownloadLifecyclePhase = reception.awaitingCompletion ? .awaitingCompletion : (reception.completeSignal ? .awaitingWindowEnd : .receiving)
+                    try await persistLifecycle(owner, phase: phase, bytes: reception.received, scope: .receiving)
+                }
                 armTimer(owner)
             case .windowEnded(let binding):
                 guard binding == owner else { return }
                 state(id, .validating); emitItem(id, .validating)
+                var publicationTime = now
+                if lifecycleJournal != nil {
+                    try await persistLifecycle(owner, phase: .validating, bytes: reception.received, scope: .receiving)
+                    publicationTime = try await lifecycleNow(owner, scope: .receiving)
+                }
                 let copy: LocalCopy
                 if let policy = managedPolicy, let context = managedContext, let permit = managedPermit {
                     // Strict synchronous preparation can still be an ordinary
                     // content/storage failure. Acquire ownership only on success,
                     // still before the first critical await (no cancellation gap).
-                    let material = try reception.prepareWindow(at: now)
+                    let material = try reception.prepareWindow(at: publicationTime)
                     managedOwner = owner; preparedObservation = material
                     // A local-only lookup token is retained even if prepare writes
                     // its receipt and then loses the acknowledgement. NEVER publish
@@ -444,13 +561,18 @@ public actor DownloadQueue: DownloadProviding {
                     }
                     try await policy.validatePublication(context, permit: permit, plan: plan)
                     try publicationOwner(id, owner, permit)
-                    do { copy = try reception.publishManaged(material, plan: plan, permit: permit, at: now).copy }
+                    if lifecycleJournal != nil {
+                        try await persistLifecycle(owner, phase: .publishing, bytes: reception.received, scope: .publication)
+                        publicationTime = try await lifecycleNow(owner, scope: .publication)
+                        try publicationOwner(id, owner, permit)
+                    }
+                    do { copy = try reception.publishManaged(material, plan: plan, permit: permit, at: publicationTime).copy }
                     catch ManagedPublicationWriteFailure.physicalSaved(let physical) { copy = physical.copy; managedSyncFailed = true }
                     pendingCopy = copy
                     managedRecords[id] = ManagedRecord(context: context, permit: permit, plan: plan, material: material, reception: reception, copy: copy)
                 } else if let publicationProbe {
                     guard let item = ledger.items.first(where: { $0.id == id }) else { throw DownloadIssue.stateUnknown }
-                    let prepared = try reception.prepareWindow(at: now)
+                    let prepared = try reception.prepareWindow(at: publicationTime)
                     preparedObservation = prepared
                     if publicationProbe.experiment != nil { experimentalPublicationOwner = owner }
                     let context = DownloadPublicationProbeContext(itemID: id, attemptID: owner, request: item.request,
@@ -459,9 +581,18 @@ public actor DownloadQueue: DownloadProviding {
                     // Preserve old-attempt isolation across this new suspension.
                     // No durable-retention/cancel barrier is supplied by a probe.
                     guard owner == attempt, !ending, !terminalStarted else { return }
-                    copy = try reception.publishPrepared(prepared, at: now) { phase, _ in
+                    if lifecycleJournal != nil {
+                        try await persistLifecycle(owner, phase: .publishing, bytes: reception.received, scope: .publication)
+                        publicationTime = try await lifecycleNow(owner, scope: .publication)
+                    }
+                    copy = try reception.publishPrepared(prepared, at: publicationTime) { phase, _ in
                         publicationProbe.synchronous?(phase, context)
                     }
+                } else if lifecycleJournal != nil {
+                    let prepared = try reception.prepareWindow(at: publicationTime)
+                    try await persistLifecycle(owner, phase: .publishing, bytes: reception.received, scope: .publication)
+                    publicationTime = try await lifecycleNow(owner, scope: .publication)
+                    copy = try reception.publishPrepared(prepared, at: publicationTime)
                 } else { copy = try reception.finishWindow(at: now) }
                 pendingCopy = copy
                 await close(owner, report: DownloadReport(download: .saved(copy), retention: RetentionResult(status: .unknown)))
@@ -494,6 +625,7 @@ public actor DownloadQueue: DownloadProviding {
     }
     private func fail(_ token: UUID, issue: DownloadIssue) async {
         guard token == attempt, !ending, !terminalStarted, let id = active else { return }
+        if lifecycleJournal != nil { lifecycleTerminalIssue = issue }
         terminalStarted = true
         paused = true
         if managedOwner == token, let permit = managedPermit, managedRecords[id] == nil {
@@ -518,10 +650,19 @@ public actor DownloadQueue: DownloadProviding {
         guard token == attempt, !ending, let id = active else { return }
         ending = true; starting = false; terminalStarted = true
         reader?.cancel(); reader = nil; timer?.cancel(); timer = nil
+        if lifecycleJournal != nil, lifecycleWriting != nil {
+            await withCheckedContinuation { lifecycleWriteWaiters.append($0) }
+            guard active == id, attempt == token, ending else { return }
+        }
         let source = self.source
         // Cleanup is an uncancelled barrier; no next request starts before it returns.
         if managedPolicy == nil || managedSourceTouched { await Task.detached { await source.end(attempt: token) }.value }
         guard active == id, attempt == token, ending else { return }
+        if lifecycleJournal != nil, lifecycleSequence > 0, !lifecycleFailed, cancellationRequested {
+            do { try await persistLifecycle(token, phase: .cancelRequested, bytes: reception?.received ?? lifecycleBytes, scope: .closing, issue: .cancelled) }
+            catch { paused = true }
+            guard active == id, attempt == token, ending else { return }
+        }
         let report: DownloadReport
         if pendingCopy != nil {
             state(id, .saved)
@@ -538,6 +679,14 @@ public actor DownloadQueue: DownloadProviding {
         var finalReport = report
         if let policy = managedPolicy, let record = managedRecords[id], record.context.attemptID == token {
             var result = ManagedRegistrationAcknowledgement(operationID: record.permit.operationID, attemptID: token, state: .unknown)
+            if lifecycleJournal != nil, lifecycleSequence > 0, !lifecycleFailed {
+                do { try await persistLifecycle(token, phase: .commitUnknown, bytes: record.copy.byteCount, scope: .closing) }
+                catch { paused = true }
+                guard active == id, attempt == token, ending, managedOwner == token, managedPermit?.id == record.permit.id else { return }
+                // A journal fault cannot turn an already published copy into
+                // no-copy. Existing C2 commit/lookup below remains authoritative;
+                // paused prevents any successor card request on that fault.
+            }
             if !managedSyncFailed {
                 do {
                     result = try await policy.commit(record.context, permit: record.permit, plan: record.plan, copy: record.copy)
@@ -581,6 +730,20 @@ public actor DownloadQueue: DownloadProviding {
                 try? ledger.cancel(id); emit(.state(id, .cancelled))
             }
             finalReport = DownloadReport(download: .cancelled, retention: finalReport.retention, registration: finalReport.registration)
+        }
+        if lifecycleJournal != nil, lifecycleSequence > 0, !lifecycleFailed {
+            let acknowledgement = finalReport.registration
+            let unknown = acknowledgement?.state == .unknown || acknowledgement?.state == .pendingReview
+            // Unknown/review is a Queue projection, not proof of a C2 state.
+            // Bind the operation, but let Store query C2 rather than assert a
+            // fabricated registered/saved/cancelled outcome.
+            let fact = unknown ? nil : acknowledgement
+            do {
+                try await persistLifecycle(token, phase: unknown ? .commitUnknown : .settled,
+                    bytes: reception?.received ?? lifecycleBytes, scope: .closing, registration: fact,
+                    issue: finalReport.download == .cancelled ? .cancelled : lifecycleTerminalIssue)
+            } catch { paused = true }
+            guard active == id, attempt == token, ending else { return }
         }
         let afterResultContext = ledger.items.first(where: { $0.id == id }).map {
             DownloadPublicationProbeContext(itemID: id, attemptID: token, request: $0.request,
