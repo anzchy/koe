@@ -62,17 +62,22 @@ enum C7HeaderChild {
 
     // Missing helper, launch failure, bad request and deadline all throw: they
     // are setup faults and never count as the behaviour under test.
-    static func run(_ entry: Entry, _ fixture: C5RetentionFixture) throws -> Outcome {
+    static func run(_ entry: Entry, _ fixture: C5RetentionFixture) async throws -> Outcome {
         let arguments = CommandLine.arguments
         guard let flag = arguments.firstIndex(of: "--test-bundle-path"), arguments.indices.contains(flag + 1) else { throw C7Setup.helperMissing }
         let name = UUID().uuidString
         let request = Request(entry: entry, root: fixture.root, reached: fixture.sandbox.appendingPathComponent(name + ".reached"),
                               reply: fixture.sandbox.appendingPathComponent(name + ".reply.json"))
-        let child = Process(), ended = DispatchSemaphore(value: 0)
-        child.executableURL = URL(fileURLWithPath: arguments[0])
-        child.arguments = ["--test-bundle-path", arguments[flag + 1], "--filter", "C7HeaderRefusalTests", arguments[flag + 1], "--testing-library", "swift-testing"]
-        child.environment = ProcessInfo.processInfo.environment.merging(
+        let childArguments = ["--test-bundle-path", arguments[flag + 1], "--filter", "C7HeaderRefusalTests", arguments[flag + 1], "--testing-library", "swift-testing"]
+        let environment = ProcessInfo.processInfo.environment.merging(
             [variable: String(decoding: try JSONEncoder().encode(request), as: UTF8.self), "SWIFT_BACKTRACE": "enable=no"]) { $1 }
+        return try await StoreTestBlocking.run {
+            try launchAndWait(request, executable: URL(fileURLWithPath: arguments[0]), arguments: childArguments, environment: environment)
+        }
+    }
+    private static func launchAndWait(_ request: Request, executable: URL, arguments: [String], environment: [String: String]) throws -> Outcome {
+        let child = Process(), ended = DispatchSemaphore(value: 0)
+        child.executableURL = executable; child.arguments = arguments; child.environment = environment
         child.standardInput = FileHandle.nullDevice; child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
         child.terminationHandler = { _ in ended.signal() }
         try child.run()
@@ -85,7 +90,7 @@ enum C7HeaderChild {
         let ending: Ending = child.terminationReason == .uncaughtSignal ? .signalled(status) : .exited(status)
         guard ending != .exited(badRequest), ending != .signalled(SIGKILL), ending != .signalled(SIGALRM) else { throw C7Setup.childNotReady }
         let reply = (try? Data(contentsOf: request.reply)).flatMap { try? JSONDecoder().decode(Reply.self, from: $0) }
-        return Outcome(ending: ending, reachedEntry: (try? Data(contentsOf: request.reached)) == Data(entry.rawValue.utf8), reply: reply)
+        return Outcome(ending: ending, reachedEntry: (try? Data(contentsOf: request.reached)) == Data(request.entry.rawValue.utf8), reply: reply)
     }
 }
 
@@ -112,7 +117,7 @@ enum C7LedgerFault: String, CaseIterable, Sendable {
     }
     func library() async throws -> C5RetentionFixture {
         let fixture = try await c7UpgradedLibrary()
-        if let statement { try c7EditIntact(fixture, statement) }
+        if let statement { try await c7EditIntact(fixture, statement) }
         return fixture
     }
 }

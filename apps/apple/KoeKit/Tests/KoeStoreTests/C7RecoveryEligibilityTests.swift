@@ -27,7 +27,7 @@ private let c7UnsupportedStates = [
         try await RetentionObservationStore(library: library).prepare()
         try await fixture.seed(library)
         await library.close()
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         let captured = try c7CaptureCurrentState(fixture)
         try #require(captured.number == 1)
         try damage(fixture)
@@ -46,7 +46,7 @@ private let c7UnsupportedStates = [
     @Test(arguments: c7UnsupportedStates)
     func validBackupIsStillOfferedNextToAnUnsupportedOne(statement: String) async throws {
         let fixture = try await c7UpgradedLibrary()
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
         let captured = try c7CaptureCurrentState(fixture)
         try #require(captured.number == 2)
         try damage(fixture)
@@ -63,7 +63,7 @@ private let c7UnsupportedStates = [
         let after = try C7Untouched(fixture), restoredObject = try inode(fixture)
         #expect(after.backups == before.backups && after.audio == before.audio && after.identity == before.identity)
         #expect(restoredObject == object)
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
     }
 
     @Test(arguments: [1, 2])
@@ -82,14 +82,14 @@ private let c7UnsupportedStates = [
         #expect(restored.condition == (number == 2 ? .ready : .upgradeAvailable))
         let restoredObject = try inode(fixture)
         #expect(restoredObject == object)
-        #expect(try fixture.facts() == fixture.expectedFacts)
+        #expect(try await fixture.facts() == fixture.expectedFacts)
         #expect(try Data(contentsOf: fixture.audioFile) == fixture.bytes)
     }
 
     // A ledger without the expected columns must be reported, not trapped on.
     @Test func ledgerWithMissingColumnsIsUnrecognized() async throws {
         let fixture = try await c7UpgradedLibrary()
-        try c7EditIntact(fixture, "DROP TABLE business_migrations; CREATE TABLE business_migrations(identifier TEXT, sequence INTEGER); INSERT INTO business_migrations VALUES('c1.initial.v1',1)")
+        try await c7EditIntact(fixture, "DROP TABLE business_migrations; CREATE TABLE business_migrations(identifier TEXT, sequence INTEGER); INSERT INTO business_migrations VALUES('c1.initial.v1',1)")
         let before = try C7Untouched(fixture)
         let report = await LibraryRecovery.inspect(fixture.root)
         #expect(report.condition == .unrecognizedSchema && !report.writable)

@@ -9,11 +9,11 @@ import Testing
 enum C7LeadingFault: String, Sendable {
     case idBytes, idAsBlob, versionText, versionBytes, versionReal, noLibraryID, noVersion, noSingleton
     case valid, newerHeader, newerHeaderWithBadID, newerFormatWithBadID, foreignID, numericID, damagedPage
-    func apply(to fixture: C5RetentionFixture) throws {
+    func apply(to fixture: C5RetentionFixture) async throws {
         let statement: String
         switch self {
         case .valid: return
-        case .damagedPage: try fixture.damagePage(of: "library_header"); return
+        case .damagedPage: try await fixture.damagePage(of: "library_header"); return
         // 0xFF never occurs in UTF-8, so no text conversion can accept it.
         case .idBytes: statement = "UPDATE library_header SET library_id=x'FF'"
         case .idAsBlob: statement = "UPDATE library_header SET library_id=CAST(library_id AS BLOB)"
@@ -29,7 +29,7 @@ enum C7LeadingFault: String, Sendable {
         case .foreignID: statement = "UPDATE library_header SET library_id='\(UUID().uuidString.lowercased())'"
         case .numericID: statement = "UPDATE library_header SET library_id=42" // stored as text
         }
-        try c7EditIntact(fixture, statement)
+        try await c7EditIntact(fixture, statement)
     }
 }
 private let c7DistinctHeaders: [(C7LeadingFault, StoreIssue?, LibraryCondition)] = [
@@ -45,13 +45,13 @@ private let c7DistinctHeaders: [(C7LeadingFault, StoreIssue?, LibraryCondition)]
 @Suite(.serialized) struct C7LeadingHeaderRefusalTests {
     private func expect(_ fault: C7LeadingFault, open issue: StoreIssue?, inspect condition: LibraryCondition) async throws {
         let fixture = try await c7UpgradedLibrary()
-        try fault.apply(to: fixture)
+        try await fault.apply(to: fixture)
         let before = try C7Untouched(fixture)
-        let opened = try C7HeaderChild.run(.open, fixture)
+        let opened = try await C7HeaderChild.run(.open, fixture)
         #expect(opened.reachedEntry)
         #expect(opened.ending == .exited(issue == nil ? C7HeaderChild.opened : C7HeaderChild.refused))
         #expect(opened.reply == C7HeaderChild.Reply(issue: issue))
-        let inspected = try C7HeaderChild.run(.inspect, fixture)
+        let inspected = try await C7HeaderChild.run(.inspect, fixture)
         #expect(inspected.reachedEntry)
         #expect(inspected.ending == .exited(C7HeaderChild.inspected))
         #expect(inspected.reply == C7HeaderChild.Reply(condition: condition, writable: condition == .ready))
@@ -72,12 +72,12 @@ private let c7DistinctHeaders: [(C7LeadingFault, StoreIssue?, LibraryCondition)]
     // inspect() and restore() apply the same check to each backup.
     @Test func backupWithAMalformedHeaderIsNeitherOfferedNorRestored() async throws {
         let fixture = try await c7UpgradedLibrary()
-        try C7LeadingFault.versionText.apply(to: fixture)
+        try await C7LeadingFault.versionText.apply(to: fixture)
         let captured = try c7CaptureCurrentState(fixture)
         try #require(captured.number == 2)
         try fixture.overwrite(0, Data(repeating: 0xA5, count: 4096))
         let before = try C7Untouched(fixture)
-        let child = try C7HeaderChild.run(.inspect, fixture)
+        let child = try await C7HeaderChild.run(.inspect, fixture)
         #expect(child.reachedEntry)
         // Only a child that survived makes the in-process calls below safe.
         try #require(child.ending == .exited(C7HeaderChild.inspected))
