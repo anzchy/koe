@@ -142,13 +142,23 @@ private func c3ReadInIndependentProcess(_ fixture: C1Fixture) throws -> (Int32, 
         #expect(snapshot.candidates.first?.health == .pendingReview)
         #expect(snapshot.candidates.first?.recordingID == fixture.registration.recordingID)
         let inventory = LibraryCandidateInventory(library: library)
-        await #expect(throws: LibraryCandidateIssue.needsRevalidation) {
-            try await inventory.copies(for: entry, source: session.identity)
-        }
+        // Historical method name kept for the selector. The phase-only stop is
+        // now replaced by a fresh real strict-verification witness, never none.
+        let verifier: any LibraryCandidateRevalidating = library
+        let checked = try await verifier.revalidateCandidates(matching: target)
+        #expect(!checked.requiresLocalRevalidation && checked.candidates.count == 1)
+        #expect(checked.candidates.first?.health == .verified)
+        #expect(checked.candidates.first?.recordingID == fixture.registration.recordingID)
+        let copies = try await inventory.copies(for: entry, source: session.identity)
+        #expect(copies.count == 1 && copies.first?.state == .verified)
+        #expect(copies.first?.contentDigest == fixture.registration.copy.sha256)
+        #expect(try Data(contentsOf: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value)) == fixture.bytes)
         let listing = RecordingListing(sessions: C3Sessions(session), adapter: C3List(entry), inventory: inventory)
         #expect(try await listing.refresh().isDownloadReady)
         let observed = try await c3Prepare(listing, entry: entry)
-        #expect(observed.selection == nil && observed.failure == .inventoryFailure)
+        #expect(observed.failure == nil && observed.selection?.downloadRequired == false)
+        if let selection = observed.selection, case .candidate(let copy) = selection.candidate { #expect(copy.state == .verified) }
+        else { Issue.record("A revalidated stored target must not be omitted as none") }
         #expect(try await library.recording(fixture.registration.recordingID)?.registration.title == fixture.registration.title)
         await library.close()
     }

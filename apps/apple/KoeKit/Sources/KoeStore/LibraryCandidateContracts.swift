@@ -48,17 +48,20 @@ public struct LibraryCandidateTarget: Equatable, Sendable {
 public struct LibraryCandidateSnapshot: Equatable, Sendable {
     public let target: LibraryCandidateTarget
     public let candidates: [LibraryCandidate]
-    public init(target: LibraryCandidateTarget, candidates: [LibraryCandidate]) {
-        self.target = target; self.candidates = candidates
+    // A pending C2 outcome has attribution but may not yet have a recording/copy
+    // row. Keep that fact separate; never invent a candidate ID or mark missing.
+    public let hasUnsettledDownload: Bool
+    public init(target: LibraryCandidateTarget, candidates: [LibraryCandidate], hasUnsettledDownload: Bool = false) {
+        self.target = target; self.candidates = candidates; self.hasUnsettledDownload = hasUnsettledDownload
     }
     public var requiresLocalRevalidation: Bool {
-        candidates.contains { $0.health == .needsRevalidation || $0.health == .pendingReview }
+        hasUnsettledDownload || candidates.contains { $0.health == .needsRevalidation || $0.health == .pendingReview }
     }
 }
 
-// Signature contract for the next behavior round. KoeLibrary intentionally does
-// not claim this conformance until real selected-file verification is built and
-// exercised. Revalidation never grants card/session/force-download authority.
+// Fresh selected-target observation; raw candidateSnapshot remains attribution
+// only. Revalidation never grants card/session/force-download authority and is
+// not a persisted authorization or health cache.
 public protocol LibraryCandidateRevalidating: Sendable {
     func revalidateCandidates(matching target: LibraryCandidateTarget) async throws -> LibraryCandidateSnapshot
 }

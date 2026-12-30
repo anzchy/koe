@@ -420,8 +420,8 @@ struct DownloadDispositionSelection: Sendable {
     let validateOriginal: (@Sendable () throws -> Void)?
 }
 extension LibraryDatabase {
-    func inspectReusableDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
-        do { return try inspectExistingDownloadCopy(copy) }
+    func inspectReusableDownloadCopy(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryCopyInspection {
+        do { return try inspectExistingDownloadCopy(copy, cooperateWithCancellation: cooperateWithCancellation) }
         catch StoreIssue.linkedObject {
             // A previous completed C2 publication may still have its receipt-
             // bound redundant name. Never relax the general multilink guard.
@@ -432,7 +432,58 @@ extension LibraryDatabase {
                 }
             }
             guard receipts.count == 1, let receipt = receipts.first, receipt.proposedCopy == copy else { throw StoreIssue.linkedObject }
-            return .verified(try inspectDownloadPublished(receipt))
+            return .verified(try inspectDownloadPublished(receipt, cooperateWithCancellation: cooperateWithCancellation))
+        }
+    }
+    // Outstanding receipt-backed/unknown local outcomes must be reconciled by
+    // C2, not hidden as an empty C3 inventory that invites another card request.
+    // Only small intent/receipt metadata is read; no file or state is changed.
+    func candidateTargetRequiresReview(serial: String, name: String, normalizedTime: String, bytes: UInt64) throws -> Bool {
+        try validatedRead { db in
+            guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1 else { return false }
+            let operations = try String.fetchAll(db, sql: """
+                SELECT operation_id FROM download_registration_handoffs
+                WHERE state IN ('receiptDurable','savedPendingRegistration','pendingReview') ORDER BY rowid
+                """)
+            for operation in operations {
+                try Task.checkCancellation()
+                guard let uuid = UUID(uuidString: operation), let stored = try storedDownload(OperationID(uuid), db: db) else { throw StoreIssue.storageUnavailable }
+                let source = stored.intent.source
+                guard source.verifiedSerial == serial, source.originalName == name, source.byteCount == bytes,
+                      try ListResponse.normalizedRecordingTime(source.recordedTime) == normalizedTime else { continue }
+                // Commit-unknown is checked against C2's real registered result;
+                // reading this observation never performs reconciliation itself.
+                if try resolutionValue(stored, db: db).state != .registered { return true }
+            }
+            return false
+        }
+    }
+    // Read-only C3 projection evidence. Reuse C2's checked receipt decoder and
+    // committed-result binding; this neither changes disposition nor grants I/O.
+    func candidateReplacementPredecessors(_ candidate: LibraryCandidate) throws -> [CopyID] {
+        try validatedRead { db in
+            guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1 else { return [] }
+            let operations = try String.fetchAll(db, sql: """
+                SELECT o.operation_id FROM registration_operations o
+                JOIN download_registration_handoffs h ON h.operation_id=o.operation_id
+                WHERE o.copy_id=? AND o.recording_id=? AND h.state='registered' ORDER BY o.rowid
+                """, arguments: [Self.key(candidate.copy.id), Self.key(candidate.recordingID)])
+            var previous = Set<CopyID>()
+            for operation in operations {
+                try Task.checkCancellation()
+                guard let uuid = UUID(uuidString: operation),
+                      let stored = try storedDownload(OperationID(uuid), db: db),
+                      let committed = try registeredWithinTransaction(stored.intent.operationID, db: db) else { throw StoreIssue.storageUnavailable }
+                try matchCommitted(committed.registration, handoff: stored, db: db)
+                guard committed.registration.recordingID == candidate.recordingID,
+                      committed.registration.copy == candidate.copy else { throw StoreIssue.operationConflict }
+                guard let receipt = stored.receipt else { continue } // legacy committed fact is not replacement proof
+                if case .replaceConfirmedUnusable(let id, let copy, _) = receipt.disposition {
+                    guard id == candidate.recordingID, copy != candidate.copy.id else { throw StoreIssue.operationConflict }
+                    previous.insert(copy)
+                }
+            }
+            return Array(previous)
         }
     }
     func selectDownloadDisposition(_ intent: DownloadRegistrationIntent, proposed: LibraryCopy) throws -> DownloadDispositionSelection {

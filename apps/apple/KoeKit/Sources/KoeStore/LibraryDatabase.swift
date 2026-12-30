@@ -185,11 +185,11 @@ final class LibraryDatabase: @unchecked Sendable {
     func inspectDownloadPart(_ receipt: DownloadPublicationReceipt, unpublished: Bool) throws -> LibraryInspectedFile {
         try root.inspectDownloadReceipt(receipt, published: false, requireUnpublished: unpublished)
     }
-    func inspectDownloadPublished(_ receipt: DownloadPublicationReceipt) throws -> LibraryInspectedFile {
-        try root.inspectDownloadReceipt(receipt, published: true, requireUnpublished: false)
+    func inspectDownloadPublished(_ receipt: DownloadPublicationReceipt, cooperateWithCancellation: Bool = false) throws -> LibraryInspectedFile {
+        try root.inspectDownloadReceipt(receipt, published: true, requireUnpublished: false, cooperateWithCancellation: cooperateWithCancellation)
     }
-    func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
-        try root.inspectExistingDownloadCopy(copy)
+    func inspectExistingDownloadCopy(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryCopyInspection {
+        try root.inspectExistingDownloadCopy(copy, cooperateWithCancellation: cooperateWithCancellation)
     }
     func candidates(_ source: RecordingSource) throws -> [LibraryCandidate] {
         try candidateRows(serial: source.verifiedSerial, name: source.originalName,

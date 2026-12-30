@@ -1,6 +1,24 @@
 # #38 · 持久候选与标题保留
 
-## 当前 R7：标题最小实现与真实库存闭环 RED 请求
+## 当前 R9：选中目标严格重验与有效候选投影待 Root 验证
+
+当前检查点 `9347bc9c1a5a30054937335461c458746d11a396`。Root 已真实编译R8并执行新增11方法：5失败方法、6断言issue（缺失/损坏各一参数case），6方法通过，其中标题3项通过；原8+72控制全通过，error/skip均0。失败均为持久库存统一 needsRevalidation 导致的选择/多版本行为差异；对应C2下载、替代、投影及独立重开尚未到达，不能写已验收。
+
+本轮实现 `LibraryCandidateRevalidating` 与真实库存接线：只查已验证来源/所选目标的现有metadata索引，复用C1/C2同一严格文件校验（真实受管FD、长度、共享Ogg、摘要及对象/路径复核），完成后再次核对选中见证。返回当前verified/missing/damaged或needsRevalidation，不用stat缓存冒充有效。不确定、临时I/O/链接/过程中对象漂移仍明确阻断；全坏仍返回缺失/损坏候选，不能变none。raw candidateSnapshot继续是保守归属观察，不持久保存健康或授权。
+
+有效投影只消费C2既有checked receipt/registered结果：本次严格有效的副本与已提交replaceConfirmedUnusable链正向绑定后，才让同录音ID/同内容的已证坏历史退出候选；审计行和旧文件不删。多有效不同内容、不同逻辑ID、没有替代凭据、以及未知健康不做任挑合并。C2仍唯一负责保存/取消/发布/登记及完整part保全；本轮增加的接点只读，不执行reconcile或改变状态。
+
+C2存在未结案receipt/待登记/待核对结果时，即便尚无录音或副本行，也通过独立 `hasUnsettledDownload` 事实明确阻断，不虚构ID或将完整未发布part叫missing。归属库存本身仍使用现有source索引；未结案交接仅扫描未结案状态的小型intent/receipt metadata，逐项协作取消，不读取其文件内容或扫描摘要。不为此引入JSON/schema/索引迁移或占用C4序号。
+
+严格读取的取消合作仅由C3显式启用，在文件chunk循环和共享Ogg调用前后检查；C1/C2原提交路径保持默认关闭，取消裁决不变。Ogg内部同步校验本身没有新增逐页取消承诺。
+
+新增8方法（1方法2参数，共9调用）的独立控制：真pending/临时不可验证、已证缺失损坏不变none、同名对象漂移、严格重验途中取消、1000个不相关持久副本只读metadata且仅选中目标做内容校验、receipt完整未发布part阻断空目标、不以ID/hash推断替代、真实连续C2替代链保留全部审计。另获批的唯一阶段方法保留名称/fixture及raw pending断言，将临时阻断断言迁移为真实重验/非空verified见证；其他原C3方法、新11方法及全部旧断言/fixture均冻结，精确例外diff已交Root。
+
+本轮一次授权build-tests自检在manifest阶段被sandbox拒绝，未到源码编译；锁前后检查通过。未绕过或重试。**本轮源码编译、11项GREEN、所有新增控制、下载替换和独立重开均NOT_RUN**。下方记录仅代表原阶段。Root在同一实际源码上构建并核实际到达的断言/参数case，未到达不能算通过；目标26/CI/双审/H1/#17及合入/关票保持独立。
+
+## R7 历史阶段记录
+
+### R7：标题最小实现与真实库存闭环 RED 请求
 
 基线为 `6573c31520607600f89663183c50bfa334a7efdc`。Root 已在该阶段实际验证原 C3 8 方法及 Listing/P1/C2 72 控制，0 failure/error/skip；平台为 OS27.0.1 / Xcode27.3 / Swift6.4.4，不是目标26。下方 R1/R2 的 NOT_RUN 是当时记录，不覆盖这一已发生的最小 GREEN。
 

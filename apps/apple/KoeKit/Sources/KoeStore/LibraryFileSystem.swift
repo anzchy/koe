@@ -274,7 +274,7 @@ final class LibraryRootLease: @unchecked Sendable {
         if available { releaseLock.unlock() }
         try observe(available) // a throwing RED observer aborts before audioFD use
     }
-    func inspect(_ copy: LibraryCopy) throws -> LibraryInspectedFile {
+    func inspect(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryInspectedFile {
         let inspected = try withValidatedAudioFD { audioFD in
             let parts = copy.relativePath.value.split(separator: "/").map(String.init)
             guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
@@ -286,13 +286,13 @@ final class LibraryRootLease: @unchecked Sendable {
             guard UInt64(truncatingIfNeeded: before.st_dev) == identity.audio.device else { Darwin.close(fd); throw StoreIssue.invalidCompleteFile }
             return LibraryInspectedFile(root: self, fd: fd, name: parts[1], before: before)
         }
-        try inspected.verifyContent(copy)
+        try inspected.verifyContent(copy, cooperateWithCancellation: cooperateWithCancellation)
         return inspected
     }
     // C2 alone may inspect the two names of a receipt-proven publication.
     // Ordinary C1 inspection stays single-link and never follows aliases.
     func inspectDownloadReceipt(_ receipt: DownloadPublicationReceipt, published: Bool,
-                                requireUnpublished: Bool) throws -> LibraryInspectedFile {
+                                requireUnpublished: Bool, cooperateWithCancellation: Bool = false) throws -> LibraryInspectedFile {
         let result = try withValidatedAudioFD { audioFD in
             guard receipt.intent.libraryID == reference.libraryID else { throw StoreIssue.rootIdentityMismatch }
             let part = receipt.part.value.split(separator: "/").map(String.init)
@@ -331,10 +331,10 @@ final class LibraryRootLease: @unchecked Sendable {
             }
             return LibraryInspectedFile(root: self, fd: fd, name: name, before: value, boundNames: names)
         }
-        try result.verifyContent(receipt.proposedCopy)
+        try result.verifyContent(receipt.proposedCopy, cooperateWithCancellation: cooperateWithCancellation)
         return result
     }
-    func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
+    func inspectExistingDownloadCopy(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryCopyInspection {
         let before = try withValidatedAudioFD { audioFD -> stat? in
             let parts = copy.relativePath.value.split(separator: "/").map(String.init)
             guard parts.count == 2, parts[0] == "audio" else { throw StoreIssue.unsafeRelativePath }
@@ -347,7 +347,7 @@ final class LibraryRootLease: @unchecked Sendable {
             return value
         }
         guard let before else { return .missing }
-        do { return .verified(try inspect(copy)) }
+        do { return .verified(try inspect(copy, cooperateWithCancellation: cooperateWithCancellation)) }
         catch StoreIssue.invalidCompleteFile {
             try withValidatedAudioFD { audioFD in
                 let name = copy.relativePath.value.split(separator: "/")[1]
@@ -425,12 +425,14 @@ final class LibraryInspectedFile: @unchecked Sendable {
         self.root = root; self.fd = fd; self.name = name; self.before = before
         self.boundNames = boundNames ?? [name]
     }
-    func verifyContent(_ copy: LibraryCopy) throws {
+    func verifyContent(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws {
+        if cooperateWithCancellation { try Task.checkCancellation() }
         let info = before
         guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), UInt64(info.st_nlink) == UInt64(boundNames.count),
               info.st_size > 0, info.st_size <= 128 * 1024 * 1024, UInt64(info.st_size) == copy.byteCount else { throw StoreIssue.invalidCompleteFile }
         var bytes = Data(), hash = SHA256(), chunk = [UInt8](repeating: 0, count: 65_536)
         while true {
+            if cooperateWithCancellation { try Task.checkCancellation() }
             let count = chunk.withUnsafeMutableBufferPointer { buffer in
                 Darwin.read(fd, buffer.baseAddress, buffer.count)
             }
@@ -439,7 +441,9 @@ final class LibraryInspectedFile: @unchecked Sendable {
             guard bytes.count + count <= 128 * 1024 * 1024 else { throw StoreIssue.invalidCompleteFile }
             let data = Data(chunk.prefix(count)); bytes.append(data); hash.update(data: data)
         }
+        if cooperateWithCancellation { try Task.checkCancellation() }
         do { try DownloadOgg.validate(bytes) } catch { throw StoreIssue.invalidCompleteFile }
+        if cooperateWithCancellation { try Task.checkCancellation() }
         let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
         guard bytes.count == Int(info.st_size), digest == copy.sha256 else { throw StoreIssue.invalidCompleteFile }
         try validate()
