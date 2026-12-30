@@ -8,6 +8,7 @@ public enum TimerDiagnosticStage: String, Codable, CaseIterable, Sendable {
     case sleepEntered, sleepReturned, sleepCancelled, clockRead
     case endEntered, endReturned
     case watchdogExpired, reportObserved
+    case waitStarted, waitPassed, waitFailed
 }
 public struct TimerDiagnosticEvent: Equatable, Sendable {
     public let stage: TimerDiagnosticStage
@@ -15,6 +16,11 @@ public struct TimerDiagnosticEvent: Equatable, Sendable {
     public let logical: Duration?
     /// Real time since the recorder was created.
     public let real: Duration
+}
+/// Atomic copy, including its actual final observation edge. No async reads.
+public struct TimerDiagnosticSnapshot: Sendable {
+    public let events: [TimerDiagnosticEvent]
+    public let dropped: Int
 }
 /// The furthest boundary reached by the timer with one given deadline.
 public enum TimerDiagnosticProgress: String, Codable, CaseIterable, Sendable {
@@ -36,6 +42,13 @@ public final class TimerDiagnosticRecorder: Sendable {
             // Stamped inside the lock, so order and time always agree.
             let event = TimerDiagnosticEvent(stage: stage, logical: logical, real: start.duration(to: .now))
             if $0.events.count < Self.capacity { $0.events.append(event) } else { $0.dropped += 1 }
+        }
+    }
+    public func snapshot(ending boundary: TimerDiagnosticStage) -> TimerDiagnosticSnapshot {
+        state.withLock {
+            let edge = TimerDiagnosticEvent(stage: boundary, logical: nil, real: start.duration(to: .now))
+            if $0.events.count < Self.capacity { $0.events.append(edge) } else { $0.dropped += 1 }
+            return TimerDiagnosticSnapshot(events: $0.events, dropped: $0.dropped)
         }
     }
     public var events: [TimerDiagnosticEvent] { state.withLock { $0.events } }

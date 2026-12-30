@@ -194,7 +194,16 @@ import KoeTestSupport
                                   timing: DownloadTiming(stalledAfter: limit))
         let id = try await queue.enqueue(downloadRequest())
         try await queue.start()
-        try await downloadEventually { await queue.report(for: id) != nil }
+        recorder.record(.waitStarted)
+        do {
+            try await downloadEventually { await queue.report(for: id) != nil }
+        } catch {
+            let snapshot = recorder.snapshot(ending: .waitFailed)
+            RealClockObservationWindow(snapshot, outcome: error is DownloadTestTimeout ? .watchdog : .otherError).publish()
+            throw error
+        }
+        let observation = RealClockObservationWindow(recorder.snapshot(ending: .waitPassed), outcome: .passed)
+        if timerDiagnosticSeconds > 0 { observation.publish() }
         #expect(await queue.failureHistory(for: id) == [.stalled])
         #expect(await source.attempts().count == 1)
         let entered = try #require(recorder.events.first { $0.stage == .sleepEntered })
