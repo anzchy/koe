@@ -63,7 +63,9 @@ public enum LibraryRecovery {
             defer { lease.release() }
             let condition = classify(lease)
             let vault = try? LibraryBackupVault.open(statePath: statePath(lease), libraryID: root.libraryID, create: false)
-            return LibraryRecoveryReport(condition: condition, verifiedBackups: (try? vault?.verifiedReferences()) ?? [])
+            // Backups this version cannot restore stay on disk but are not offered.
+            let usable = try? vault?.verifiedReferences { supported($0, libraryID: root.libraryID) }
+            return LibraryRecoveryReport(condition: condition, verifiedBackups: usable ?? [])
         } catch {
             let condition: LibraryCondition = switch error as? StoreIssue {
             case .rootMissing: .missing
@@ -90,7 +92,7 @@ public enum LibraryRecovery {
             }
             return try vault.withVerified(number) { source, digest in
                 let snapshot = try LibraryContentSnapshot(source)
-                guard supported(source) else { throw StoreIssue.unsupportedVersion }
+                guard supported(source, libraryID: root.libraryID) else { throw StoreIssue.unsupportedVersion }
                 let preserved = try preserveDamaged(lease)
                 try observe?(.damagedCopyPreserved)
                 do { try replace(lease, from: source, digest: digest) }
@@ -134,21 +136,23 @@ public enum LibraryRecovery {
         if version > 1 { return .futureVersion }
         guard stored == LibraryDatabase.key(libraryID) else { return .identityMismatch }
         guard version == 1 else { return .damaged }
-        guard tables.contains("business_migrations") else { return .upgradeAvailable }
-        let catalog = LibraryDatabase.businessMigrations
-        let rows = try Row.fetchAll(db, sql: "SELECT identifier,owner,sequence,checksum FROM business_migrations ORDER BY sequence")
-        for (entry, row) in zip(catalog, rows.dropFirst()) {
-            let identifier: String = row["identifier"], owner: String = row["owner"], sequence: Int64 = row["sequence"], checksum: String = row["checksum"]
-            guard identifier == entry.registration.identifier, owner == entry.registration.owner,
-                  sequence == Int64(entry.registration.sequence), checksum == entry.checksum,
-                  (try? entry.validate(db)) != nil else { return .unrecognizedSchema }
+        let hasLedger = tables.contains("business_migrations")
+        if hasLedger {
+            // The shared check reads these columns by name and needs them all.
+            let columns = Set(try db.columns(in: "business_migrations").map(\.name))
+            guard columns.isSuperset(of: ["identifier", "owner", "sequence", "checksum"]) else { return .unrecognizedSchema }
         }
-        if rows.count > catalog.count + 1 { return .futureVersion }
-        return rows.count == catalog.count + 1 ? .ready : .upgradeAvailable
+        // The same registration rules open() applies. Newer formats, damage and
+        // a foreign library ID are already decided; read errors still propagate.
+        do { try LibraryDatabase.validateRecoveryHeader(db, libraryID: libraryID) }
+        catch let issue as StoreIssue { return issue == .unsupportedVersion ? .futureVersion : .unrecognizedSchema }
+        guard hasLedger else { return .upgradeAvailable }
+        let applied = try Int.fetchOne(db, sql: "SELECT count(*) FROM business_migrations") ?? 0
+        return applied == LibraryDatabase.businessMigrations.count + 1 ? .ready : .upgradeAvailable
     }
-    private static func supported(_ db: Database) -> Bool {
-        guard let id = try? String.fetchOne(db, sql: "SELECT library_id FROM library_header WHERE singleton=1"), let uuid = UUID(uuidString: id),
-              let condition = try? classify(db, libraryID: LibraryID(uuid)) else { return false }
+    // One rule decides both what a report offers and what restore() accepts.
+    private static func supported(_ db: Database, libraryID: LibraryID) -> Bool {
+        guard let condition = try? classify(db, libraryID: libraryID) else { return false }
         return condition == .ready || condition == .upgradeAvailable
     }
     // Evidence copy of a file SQLite has already refused. It is not a backup.

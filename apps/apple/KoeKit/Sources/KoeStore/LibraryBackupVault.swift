@@ -173,8 +173,10 @@ final class LibraryBackupVault {
     }
     private func published(_ number: Int) -> Bool { manifest(number) != nil }
 
-    func verifiedReferences() throws -> [LibraryBackupReference] {
-        try manifests().compactMap { (try? verify($0)) == nil ? nil : $0.reference }
+    func verifiedReferences(where accepts: (Database) -> Bool) throws -> [LibraryBackupReference] {
+        try manifests().compactMap { manifest in
+            (try? withVerified(manifest.number) { db, _ in accepts(db) }) == true ? manifest.reference : nil
+        }
     }
     // Newest first.
     private func manifests() throws -> [Manifest] {
