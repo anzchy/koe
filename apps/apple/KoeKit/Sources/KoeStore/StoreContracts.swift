@@ -81,7 +81,7 @@ public struct LibraryLayout: Sendable {
     public var identityLocation: URL { root.location.appendingPathComponent("state/library-id.json") }
     public var lockLocation: URL { root.location.appendingPathComponent("state/writer.lock") }
 }
-public enum CopyHealth: String, Equatable, Codable, Sendable { case verified, missing, needsRevalidation, pendingReview }
+public enum CopyHealth: String, Equatable, Codable, Sendable { case verified, missing, damaged, needsRevalidation, pendingReview }
 // Declares the completed caller boundary; Store must revalidate the actual file.
 public enum CompleteFileEvidence: String, Equatable, Codable, Sendable { case p1StrictOgg }
 // Candidate metadata never supplies a permanent recording ID or uniqueness key.
