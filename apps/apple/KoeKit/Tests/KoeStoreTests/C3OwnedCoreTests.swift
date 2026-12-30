@@ -35,32 +35,24 @@ private struct C3OwnedChildRequest: Encodable {
     let recordingID: RecordingID
     let operationID: OperationID
 }
-private struct C3OwnedChildReply: Decodable {
+private struct C3OwnedChildReply: Decodable, Sendable {
     let status: String
     let issue: StoreIssue?
     let record: RegisteredRecording?
 }
-private func c3OwnedReader(_ fixture: C1Fixture, id: RecordingID, operationID: OperationID? = nil) throws -> C3OwnedChildReply {
+private func c3OwnedReader(_ fixture: C1Fixture, id: RecordingID, operationID: OperationID? = nil,
+                          isolation: isolated (any Actor)? = #isolation) async throws -> C3OwnedChildReply {
+    defer { withExtendedLifetime(fixture) {} }
     guard FileManager.default.isExecutableFile(atPath: fixture.executable.path) else { throw C3OwnedSetup.helperNotBuilt }
     let request = fixture.sandbox.appendingPathComponent(UUID().uuidString + ".c3-query.json")
     let response = fixture.sandbox.appendingPathComponent(UUID().uuidString + ".c3-reply.json")
-    try JSONEncoder().encode(C3OwnedChildRequest(root: fixture.root, recordingID: id, operationID: operationID ?? fixture.registration.operationID)).write(to: request, options: .withoutOverwriting)
-    let child = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
-    child.executableURL = fixture.executable
-    child.arguments = ["--store-test-v1", fixture.sandbox.path, request.path, response.path]
-    child.standardOutput = output; child.standardError = errors
-    child.terminationHandler = { _ in ended.signal() }
-    try child.run()
-    try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close()
-    guard ended.wait(timeout: .now() + 5) == .success else {
-        if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }
-        child.waitUntilExit()
-        throw C3OwnedSetup.childDeadline
-    }
-    _ = output.fileHandleForReading.readDataToEndOfFile()
-    _ = errors.fileHandleForReading.readDataToEndOfFile()
+    let launch = C3ChildLaunch(executable: fixture.executable, sandbox: fixture.sandbox, request: request, response: response,
+        requestData: try JSONEncoder().encode(C3OwnedChildRequest(root: fixture.root, recordingID: id, operationID: operationID ?? fixture.registration.operationID)))
+    let child: C3ChildObservation
+    do { child = try await StoreTestBlocking.run { try C3ChildProcessSupport.runBlocking(launch) } }
+    catch C3ChildProcessIssue.deadline(ready: _, ending: _) { throw C3OwnedSetup.childDeadline }
     #expect(child.terminationReason == .exit && child.terminationStatus == 0)
-    let reply = try JSONDecoder().decode(C3OwnedChildReply.self, from: Data(contentsOf: response))
+    let reply = try JSONDecoder().decode(C3OwnedChildReply.self, from: child.response)
     #expect(reply.status == "found" && reply.issue == nil)
     return reply
 }
@@ -152,7 +144,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
         #expect(try await c3OwnedAudit(library) == audit)
         _ = try await writer.setTitle("synthetic-final-title", for: old.registration.recordingID)
         await library.close()
-        let reply = try c3OwnedReader(fixture, id: old.registration.recordingID)
+        let reply = try await c3OwnedReader(fixture, id: old.registration.recordingID)
         #expect(reply.record?.registration.title == "synthetic-final-title")
         #expect(reply.record?.registration.recordingID == old.registration.recordingID)
         #expect(try Data(contentsOf: fixture.root.location.appendingPathComponent(old.registration.copy.relativePath.value)) == fixture.bytes)
@@ -193,7 +185,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
             #expect(try await library.recording(fixture.registration.recordingID)?.registration.title == "synthetic-title-during-commit")
             #expect(try await c3OwnedAudit(library).counts == [1, 1, 1, 2])
             await queue.shutdown(); await library.close()
-            #expect(try c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: receipt.intent.operationID).record?.registration.title == "synthetic-title-during-commit")
+            #expect(try await c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: receipt.intent.operationID).record?.registration.title == "synthetic-title-during-commit")
         } catch { gate.open(); await queue.shutdown(); await library.close(); throw error }
     }
 }
@@ -229,7 +221,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
         let names = try FileManager.default.contentsOfDirectory(atPath: LibraryLayout(root: fixture.root).audioDirectory.path)
         #expect(names.filter { $0.hasSuffix(".ogg") }.count == 1)
         await library.close()
-        let reply = try c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: OperationID(try #require(report.registration?.operationID)))
+        let reply = try await c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: OperationID(try #require(report.registration?.operationID)))
         #expect(reply.record?.registration.title == "synthetic-kept-title")
         #expect(reply.record?.registration.copy.id == fixture.registration.copy.id)
     }
@@ -258,7 +250,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
         if let selected = projected.value, case .candidate(let copy) = selected.candidate { #expect(copy.state == .verified) }
         else { Issue.record("Replaced bad history must not remain an ambiguous active candidate") }
         await library.close()
-        let reply = try c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: OperationID(try #require(report.registration?.operationID)))
+        let reply = try await c3OwnedReader(fixture, id: fixture.registration.recordingID, operationID: OperationID(try #require(report.registration?.operationID)))
         #expect(reply.record?.registration.title == "synthetic-title-before-external-change")
         #expect(reply.record?.registration.copy.id != fixture.registration.copy.id)
         let path = try #require(reply.record?.registration.copy.relativePath.value)
@@ -280,7 +272,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
         #expect(try await library.recording(fixture.registration.recordingID)?.registration.title == fixture.registration.title)
         let newID = try #require(report.registration?.recordingID)
         await library.close()
-        #expect(try c3OwnedReader(fixture, id: RecordingID(newID), operationID: OperationID(try #require(report.registration?.operationID))).record?.registration.source.verifiedSerial == source.verifiedSerial)
+        #expect(try await c3OwnedReader(fixture, id: RecordingID(newID), operationID: OperationID(try #require(report.registration?.operationID))).record?.registration.source.verifiedSerial == source.verifiedSerial)
     }
 
     @Test func sameMetadataDifferentContentIsPreservedAsAnotherRecording() async throws {
