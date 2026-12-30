@@ -1,5 +1,21 @@
 # #38 · 持久候选与标题保留
 
+## 当前 R7：标题最小实现与真实库存闭环 RED 请求
+
+基线为 `6573c31520607600f89663183c50bfa334a7efdc`。Root 已在该阶段实际验证原 C3 8 方法及 Listing/P1/C2 72 控制，0 failure/error/skip；平台为 OS27.0.1 / Xcode27.3 / Swift6.4.4，不是目标26。下方 R1/R2 的 NOT_RUN 是当时记录，不覆盖这一已发生的最小 GREEN。
+
+本轮新增字段级 `KoeLibrary.setTitle`，实现已编译声明 `LibraryTitleUpdating`：通过现有 actor / writer lease / validatedWrite，只更新既有 title 列，不覆盖 operation request、来源、副本或关联记录；nil 只清空标题。不增加迁移、schema、依赖、健康缓存或其他保存/取消权威。当前实现尚未由 Root 编译/执行，不能宣称标题行为通过。
+
+新增 C3OwnedCoreTests 的 11 方法（其中1方法2参数，共12次方法调用）准备如下真实链路：标题更新及清空→子进程重开；C2 receipt持久后确定窗口改名→提交；public持久库存→P1正常/强制选择→C2合成下载→关闭→既有KoeCLI子进程查询。覆盖同源同内容保ID/标题、缺失/损坏替代及审计保留、异来源/异内容不合并、多有效版本明确歧义、未知链接替换明确阻断、完整未发布part保留待核对。只有标题交错的独立控制使用显式 supplied inventory，其余闭环使用真实 LibraryCandidateInventory。
+
+本轮刻意保留库存当前“有记录就明确阻断”的实现，先交可编译行为 RED 请求；健康目标本应在严格重验后成为可选 verified，当前会被 inventoryFailure 阻断。尚未运行，不能把静态预期记为真实 RED，也不能把被阻断后的 C2 / 子进程断言计为通过。初次编译失败、缺 helper、零发现或超时都不是有效行为 RED。
+
+原8方法及全部旧断言/fixture不变；本轮未使用用户允许的单个阶段断言迁移例外。Root 实际跑出行为 RED 后，再在后续冻结轮次落实目标严格重验/有效投影，并按批准边界把该阶段断言迁移为真实重验见证、保留真 pending/坏件不变 none 的独立负控。不会用弱 stat 缓存宣称有效，不对千条全量摘要，不占用 C4 sequence4，不因等待未来迁移阻塞普通重验/标题。
+
+本轮 native / 新测试 / 后置路径 / 目标26 / 双审均 NOT_RUN；构建执行人为 delegator，整票未完成。离线合成验证不替代 H1 / #17；最终 PR 直接 master，合入与关票另行决定。
+
+## R1 / R2 历史记录（以下状态仅对应原阶段）
+
 阶段：C3 最小 GREEN 接线待 Root 实跑；整票未完成。工作名 Spec11，父票 #35。本轮源码基线 `fe5feed207c267bb20caa68b38e10eb4a45f8e9e`，由实际 RED 检查点 `2506026cf1bf5cdfb6aca3aea64e2fc2cf4f4493` 重放到 Root 已读回的默认分支提交 `dd5b099313718e24570665585e107ae7fd746b69`。原登记/RED 回执保留，不覆盖历史。规格中的早期“未授权”段落不作为本次明确派工的阻塞。
 
 Root 已在实际工程编译契约并构建既有 KoeCLI helper：OS27.0.1 / Xcode27.3 / Swift6.4.4；8 方法中 2 失败方法、6 断言 issue，6 个正确对照通过，errors=0、skips=0，测试退出 1。独立进程读取对照通过。失败是 P1 未调用目标库存入口的有效行为 RED，不是编译、缺 helper 或超时。
