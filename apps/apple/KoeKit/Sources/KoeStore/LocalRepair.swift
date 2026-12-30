@@ -51,13 +51,13 @@ public struct LocalRepairCleanupResult: Codable, Equatable, Sendable {
     public let directorySynced: Bool
     public let formalCopyVerifiedAfterwards: Bool
 }
-enum LocalRepairBoundary: Equatable, Sendable { case beforeTemporaryUnlink, afterTemporaryUnlink }
+package enum LocalRepairBoundary: Equatable, Sendable { case beforeTemporaryUnlink, afterTemporaryUnlink }
 
 public struct LocalRepair: Sendable {
     private let library: KoeLibrary
     private let observer: (@Sendable (LocalRepairBoundary) -> Void)?
     public init(library: KoeLibrary) { self.init(library: library, observer: nil) }
-    init(library: KoeLibrary, observer: (@Sendable (LocalRepairBoundary) -> Void)?) { self.library = library; self.observer = observer }
+    package init(library: KoeLibrary, observer: (@Sendable (LocalRepairBoundary) -> Void)?) { self.library = library; self.observer = observer }
 
     // Reads only: no database write, no rename, no removal.
     public func inspect() async throws -> LocalRepairReport {

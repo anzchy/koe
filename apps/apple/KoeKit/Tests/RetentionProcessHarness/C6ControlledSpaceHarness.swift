@@ -88,6 +88,7 @@ enum C6ControlledSpaceHarness {
             switch (command, arguments.count) {
             case ("--c6-controlled-space-v2", 4): return try await experiment(volume: arguments[1], source: arguments[2], output: arguments[3])
             case ("--c6-controlled-space-selfcheck-v1", 3): return try await C6SafetySelfCheck.run(sandbox: arguments[1], output: arguments[2])
+            case ("--c6-cleanup-child-v1", 5): return try await C6CleanupChild.run(Array(arguments.dropFirst()))
             default: throw C6Refusal.arguments
             }
         } catch let refusal as C6Refusal { say("C6_REFUSED " + refusal.rawValue, to: .standardError); return 78 }
