@@ -24,6 +24,9 @@ public actor DownloadManualClock: DownloadClock {
             }
         } onCancel: { Task { await self.cancelSleeper(id) } }
     }
+    // Read-only view of registered, not yet resumed sleepers. It never resumes,
+    // removes or reorders one, so existing callers keep their exact behaviour.
+    public func sleepingDeadlines() -> [Duration] { sleepers.values.map { $0.0 }.sorted() }
     private func cancelSleeper(_ id: UUID) { sleepers.removeValue(forKey: id)?.1.resume(throwing: CancellationError()) }
 }
 
