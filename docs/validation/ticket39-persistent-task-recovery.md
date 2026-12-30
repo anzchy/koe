@@ -32,10 +32,26 @@
 
 启动对账和已查明未发布 part 的新尝试仍只消费 C2 事实。现有 `pendingReview` 并不独自证明未发布，跨进程也不能恢复旧 permit；所需只读事实接入另附共享请求，未编译前不消费。
 
-## 当前验证状态
+## 首轮交付时验证状态（历史）
 
 Swift 编译、契约测试、真实 SQLite 探针、真实子进程、完整回归、目标平台 CI 和硬件均为 **NOT_RUN**。Root 为本轮 build executor；本机已知非目标平台信息来自 Root，不替代目标 26 证据。
 
 本阶段未产生可声称的行为 RED／GREEN。Root 应先在实际工程编译契约和 DDL，再运行探针对照；编译、导入、零匹配或超时错误不得当作行为 RED。通过后由新续轮接公开存储、nil-default 队列 journal 及七阶段恢复矩阵。
 
 所有测试材料须隔离合成；不使用私人库、录音或设备。H1／真实中断与 #17 的设备范围仍需独立授权。
+
+## Root 合同回执补记
+
+Root 已在真实工程编译 KoeDownload／KoeStore，并实际运行 5 个合同方法、4 个真实 SQLite 探针方法，全部通过。另有 9 个既有 nil 兼容方法通过，其中一个参数化方法实际执行两个 case；失败、错误、跳过均为零，锁文件不变。
+
+实际平台为 OS27.0.1／Xcode27.3／Swift6.4.4；目标26验收仍未运行。这些回执只证明合同／隔离 SQL 探针与所选旧兼容控制，中央 schema 未激活、公开持久历史尚未接入，不能称 C4 完成。
+
+## Queue 行为 RED 检查点 R2
+
+本轮只给真实 `DownloadQueue` 增加默认 nil 的 `lifecycleJournal` 注入与持有字段，尚不调用 recorder，也不实现日志屏障。`DownloadInterfaces.swift`、合同／DDL、旧测试和共享文件均不改。
+
+新增四个 Queue 方法：确认先于 adapter verify／begin；journal 挂起时取消；journal 失败不请求／不保存／不继续批次；nil 正常严格保存字节控制。三项新行为预期在当前未接线实现上失败，nil 正控预期通过；本轮实际 RED 构建仍为 **NOT_RUN**，失败方法和断言事件以 Root 后续真实回执为准。
+
+同步使用受控 Continuation／AsyncStream。测试等待 journal 或 adapter 的首个真实边界，因此未接线会到达 adapter 并产生断言，不靠等待一个永不触发的 journal 超时。取消通过既有同步观察点确认已进入队列 actor；失败用真实队列的 settled 观察点固定清理顺序，不用 sleep／轮询猜测。缺少报告、零匹配或执行 watchdog 超时仍是无效测试／执行错误，不能算行为 RED。
+
+Recorder 是内存 acknowledgement gate，只证明 Queue 调用边界。后续仍须真实公开 Store、实际登记迁移和独立进程恢复。Root 已记录的 catalog 激活、C5 精确断言兼容与 C2 只读事实请求仍待唯一作者检查点，不在本轮插写或另造 receipt／取消解释器。

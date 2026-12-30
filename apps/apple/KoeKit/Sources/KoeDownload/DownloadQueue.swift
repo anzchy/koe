@@ -19,6 +19,9 @@ public actor DownloadQueue: DownloadProviding {
     private var preparedObservation: DownloadPreparedPublication?
     private var experimentalPublicationOwner: UUID?
     private let managedPolicy: (any ManagedDownloadPolicy)?
+    // RED checkpoint: injection only. The acknowledged-journal barrier is
+    // deliberately not implemented until the real Queue behavior RED is run.
+    private let lifecycleJournal: (any DownloadLifecycleJournal)?
     private var managedContext: ManagedDownloadContext?
     private var managedPermit: ManagedDownloadPermit?
     private var managedPlan: ManagedPublicationPlan?
@@ -81,9 +84,10 @@ public actor DownloadQueue: DownloadProviding {
     private var control: ControlLease?
     private var controlEpoch = UUID()
 
-    public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming(), publicationProbe: DownloadPublicationProbe? = nil, managedPolicy: (any ManagedDownloadPolicy)? = nil) {
+    public init(source: any DownloadSource, directory: DownloadDirectory, clock: any DownloadClock = MonotonicDownloadClock(), timing: DownloadTiming = DownloadTiming(), publicationProbe: DownloadPublicationProbe? = nil, managedPolicy: (any ManagedDownloadPolicy)? = nil, lifecycleJournal: (any DownloadLifecycleJournal)? = nil) {
         self.source = source; self.directory = directory.forExperiment(publicationProbe?.experiment); self.clock = clock; self.timing = timing
         self.publicationProbe = publicationProbe; self.managedPolicy = managedPolicy
+        self.lifecycleJournal = lifecycleJournal
     }
     private func observePublicationProbe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
         guard let publicationProbe else { return }
