@@ -8,6 +8,39 @@ import KoeDownload
 final class LibraryDatabase: @unchecked Sendable {
     private let queue: DatabaseQueue
     private let root: LibraryRootLease
+    private let damageLock = NSLock()
+    private var damageFound = false
+
+    // One sticky flag belongs to this live database instance. A new open builds
+    // a new instance and verifies it again; close/release is always permitted.
+    func requireUsable() throws {
+        damageLock.lock(); let stopped = damageFound; damageLock.unlock()
+        guard !stopped else { throw StoreIssue.storageUnavailable }
+    }
+    func recordFailure(_ error: any Error) {
+        guard LibraryIntegrity.isDamage(error) else { return }
+        damageLock.lock(); damageFound = true; damageLock.unlock()
+    }
+    private func checked<Value>(_ body: () throws -> Value) throws -> Value {
+        try requireUsable()
+        do { return try body() }
+        catch { recordFailure(error); throw error }
+    }
+    private func read<Value>(_ body: (Database) throws -> Value) throws -> Value {
+        try checked { try root.validate(); return try queue.read(body) }
+    }
+    private func write<Value>(requireIdentity: Bool = true, _ body: (Database) throws -> Value) throws -> Value {
+        try checked {
+            try queue.write { db in
+                try root.validate(requireIdentity: requireIdentity)
+                // Detect even damage in a table the intended write won't touch.
+                // Run before the body's first mutation, not midway through its
+                // deferred-constraint updates. Preserve the existing transaction.
+                try LibraryIntegrity.requireIntact(db)
+                return try body(db)
+            }
+        }
+    }
     init(root: LibraryRootLease, create: Bool) throws {
         self.root = root
         var configuration = Configuration()
@@ -15,23 +48,37 @@ final class LibraryDatabase: @unchecked Sendable {
         configuration.prepareDatabase { _ in try root.validate(requireIdentity: !create) }
         queue = try DatabaseQueue(path: root.databasePath, configuration: configuration)
         do {
-            if !create { try queue.read { try Self.checkHeader($0, libraryID: root.reference.libraryID) } }
-            try queue.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA journal_mode = DELETE")
-                try db.execute(sql: "PRAGMA synchronous = FULL")
+            if !create {
+                try read { db in
+                    try Self.checkHeader(db, libraryID: root.reference.libraryID)
+                    try LibraryIntegrity.requireIntact(db)
+                }
             }
-            if create { try queue.write { try Self.createV1($0, libraryID: root.reference.libraryID) } }
+            try checked {
+                try queue.writeWithoutTransaction { db in
+                    try root.validate(requireIdentity: !create)
+                    try LibraryIntegrity.requireIntact(db)
+                    try db.execute(sql: "PRAGMA journal_mode = DELETE")
+                    try db.execute(sql: "PRAGMA synchronous = FULL")
+                }
+            }
+            if create {
+                try write(requireIdentity: false) { db in
+                    try root.validate(requireIdentity: false)
+                    try Self.createV1(db, libraryID: root.reference.libraryID)
+                }
+            }
         } catch { try? queue.close(); throw error }
     }
     func close() { try? queue.close() }
     func validatedRead<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try body(db)
         }
     }
     func validatedWrite<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
-        try queue.write { db in
+        try write { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let value = try body(db)
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
@@ -39,7 +86,10 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
     func validate() throws {
-        try queue.read { db in try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID) }
+        try read { db in
+            try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+            try LibraryIntegrity.requireIntact(db)
+        }
     }
     static func key<D: StoreIDDomain>(_ id: StoreID<D>) -> String { id.rawValue.uuidString.lowercased() }
     private static func uuid(_ value: String) throws -> UUID {
@@ -67,6 +117,28 @@ final class LibraryDatabase: @unchecked Sendable {
         try db.execute(sql: "INSERT INTO library_header VALUES(1, ?, 1)", arguments: [key(libraryID)])
         try db.execute(sql: "INSERT INTO migration_registrations VALUES('c1.initial.v1', 'C1', 1)")
     }
+    // Read-only reuse point for C7's classifier. Its caller holds the library
+    // lease (or the verified backup handle within that lease); never export db.
+    static func validateRecoveryHeader(_ db: Database, libraryID: LibraryID) throws {
+        try checkHeader(db, libraryID: libraryID)
+    }
+    // Metadata must keep its SQLite storage class. Typed Row subscripts use
+    // try! and even String? may trap or coerce a non-TEXT value. Missing columns
+    // and invalid storage are controlled metadata refusal, not physical damage.
+    private static func headerText(_ row: Row, _ column: String) throws -> String {
+        guard row.hasColumn(column),
+              case .string(let value) = try row.decode(DatabaseValue.self, forColumn: column).storage else {
+            throw StoreIssue.storageUnavailable
+        }
+        return value
+    }
+    private static func headerInteger(_ row: Row, _ column: String) throws -> Int64 {
+        guard row.hasColumn(column),
+              case .int64(let value) = try row.decode(DatabaseValue.self, forColumn: column).storage else {
+            throw StoreIssue.storageUnavailable
+        }
+        return value
+    }
     private static func checkHeader(_ db: Database, libraryID: LibraryID, catalog: [LibraryBusinessMigration]? = nil) throws {
         guard try Int.fetchOne(db, sql: "PRAGMA user_version") == 1 else { throw StoreIssue.unsupportedVersion }
         let tables = try Int.fetchOne(db, sql: """
@@ -75,11 +147,11 @@ final class LibraryDatabase: @unchecked Sendable {
             """)
         guard tables == 6 else { throw StoreIssue.storageUnavailable }
         guard let row = try Row.fetchOne(db, sql: "SELECT library_id, schema_version FROM library_header WHERE singleton=1") else { throw StoreIssue.storageUnavailable }
-        let stored: String = row["library_id"], version: Int = row["schema_version"]
+        let stored = try headerText(row, "library_id"), version = try headerInteger(row, "schema_version")
         guard stored == key(libraryID) else { throw StoreIssue.rootIdentityMismatch }
         guard version == 1 else { throw StoreIssue.unsupportedVersion }
         guard let initial = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier='c1.initial.v1'") else { throw StoreIssue.storageUnavailable }
-        let owner: String = initial["owner"], sequence: Int64 = initial["sequence"]
+        let owner = try headerText(initial, "owner"), sequence = try headerInteger(initial, "sequence")
         guard owner == "C1", sequence == 1 else { throw StoreIssue.storageUnavailable }
         try checkBusinessHeader(db, catalog: catalog ?? knownBusinessMigrations)
     }
@@ -107,13 +179,13 @@ final class LibraryDatabase: @unchecked Sendable {
         return RegisteredRecording(libraryID: root.reference.libraryID, registration: registration)
     }
     func recording(_ id: RecordingID) throws -> RegisteredRecording? {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try load(db, predicate: "o.recording_id=?", arguments: [Self.key(id)])
         }
     }
     func registration(_ id: OperationID) throws -> RegisteredRecording? {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try load(db, predicate: "o.operation_id=?", arguments: [Self.key(id)])
         }
@@ -192,7 +264,7 @@ final class LibraryDatabase: @unchecked Sendable {
         try root.inspectExistingDownloadCopy(copy)
     }
     func candidates(_ source: RecordingSource) throws -> [LibraryCandidate] {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.recording_id, c.copy_id, max(o.rowid) AS last_operation
@@ -212,12 +284,12 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
     func registerMigrations(_ registrations: [LibraryMigrationRegistration]) throws {
-        try queue.write { db in
+        try write { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             for registration in registrations {
                 guard !registration.identifier.isEmpty, !registration.owner.isEmpty, registration.sequence > 0 else { throw StoreIssue.invalidRequest }
                 if let row = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier=?", arguments: [registration.identifier]) {
-                    let owner: String = row["owner"], sequence: Int64 = row["sequence"]
+                    let owner = try Self.headerText(row, "owner"), sequence = try Self.headerInteger(row, "sequence")
                     guard owner == registration.owner, sequence == Int64(registration.sequence) else { throw StoreIssue.operationConflict }
                     continue
                 }
@@ -246,11 +318,11 @@ extension LibraryDatabase {
     static var knownBusinessMigrations: [LibraryBusinessMigration] {
         businessMigrations + [.taskJournal(sequence: 4)]
     }
-    func ensureBusinessMigrations() throws { try applyBusinessMigrations(Self.businessMigrations) }
+    func ensureBusinessMigrations() throws { try upgradeBusinessMigrations(Self.businessMigrations) }
     // Called explicitly by C4's Store-owned prepare, never by library open/C5.
-    func ensureTaskJournalMigrations() throws { try applyBusinessMigrations(Self.knownBusinessMigrations) }
+    func ensureTaskJournalMigrations() throws { try upgradeBusinessMigrations(Self.knownBusinessMigrations) }
     func applyBusinessMigrations(_ catalog: [LibraryBusinessMigration]) throws {
-        try queue.write { db in
+        try write { db in
             try root.validate()
             try Self.checkHeader(db, libraryID: root.reference.libraryID, catalog: catalog)
             try Self.validateCatalog(catalog)
@@ -274,7 +346,7 @@ extension LibraryDatabase {
                 guard Int64(value.sequence) == last + 1 else { throw StoreIssue.operationConflict }
                 if let declared = try Row.fetchOne(db, sql: "SELECT identifier, owner, sequence FROM migration_registrations WHERE sequence=? OR identifier=?",
                                                     arguments: [Int64(value.sequence), value.identifier]) {
-                    let identifier: String = declared["identifier"], owner: String = declared["owner"], sequence: Int64 = declared["sequence"]
+                    let identifier = try Self.headerText(declared, "identifier"), owner = try Self.headerText(declared, "owner"), sequence = try Self.headerInteger(declared, "sequence")
                     guard identifier == value.identifier, owner == value.owner, sequence == Int64(value.sequence) else { throw StoreIssue.operationConflict }
                 } else {
                     try db.execute(sql: "INSERT INTO migration_registrations VALUES(?,?,?)", arguments: [value.identifier, value.owner, Int64(value.sequence)])
@@ -301,7 +373,8 @@ extension LibraryDatabase {
         }
     }
     private static func matchMigration(_ row: Row, registration: LibraryMigrationRegistration, checksum: String) throws {
-        let identifier: String = row["identifier"], owner: String = row["owner"], sequence: Int64 = row["sequence"], stored: String = row["checksum"]
+        let identifier = try headerText(row, "identifier"), owner = try headerText(row, "owner")
+        let sequence = try headerInteger(row, "sequence"), stored = try headerText(row, "checksum")
         guard identifier == registration.identifier, owner == registration.owner, sequence == Int64(registration.sequence), stored == checksum else {
             throw StoreIssue.operationConflict
         }
@@ -325,17 +398,15 @@ extension LibraryDatabase {
         let rows = try Row.fetchAll(db, sql: "SELECT * FROM business_migrations ORDER BY sequence")
         guard !rows.isEmpty else { throw StoreIssue.storageUnavailable }
         if rows.count > max(catalog.count, known.count) + 1 { throw StoreIssue.unsupportedVersion }
-        if !rows.contains(where: { (row: Row) in
-            let identifier: String = row["identifier"]
-            return identifier == C4TaskJournalSchema.identifier
-        }) { try checkUninstalledTaskJournal(db) }
+        let identifiers = try rows.map { try headerText($0, "identifier") }
+        if !identifiers.contains(C4TaskJournalSchema.identifier) { try checkUninstalledTaskJournal(db) }
         for (index, row) in rows.enumerated() {
-            let sequence: Int64 = row["sequence"]
+            let sequence = try headerInteger(row, "sequence")
             guard sequence == Int64(index + 1) else { throw StoreIssue.storageUnavailable }
             if index == 0 {
                 try matchMigration(row, registration: .init(identifier: "c1.initial.v1", owner: "C1", sequence: 1), checksum: initialBusinessChecksum)
             } else {
-                let identifier: String = row["identifier"]
+                let identifier = try headerText(row, "identifier")
                 // A shorter feature installation cannot stop validation of an
                 // already-installed known successor. Explicit internal catalogs
                 // may still exercise synthetic migrations, as before; they cannot
@@ -349,13 +420,13 @@ extension LibraryDatabase {
             }
             // Applied metadata must agree with its declaration as well. Unapplied
             // declarations remain declarations, not installed future versions.
-            let identifier: String = row["identifier"], owner: String = row["owner"]
+            let identifier = try headerText(row, "identifier"), owner = try headerText(row, "owner")
             let declared = try Row.fetchAll(db,
                 sql: "SELECT identifier, owner, sequence FROM migration_registrations WHERE identifier=? OR sequence=?",
                 arguments: [identifier, sequence])
             guard declared.count == 1 else { throw StoreIssue.operationConflict }
-            let declaredID: String = declared[0]["identifier"], declaredOwner: String = declared[0]["owner"]
-            let declaredSequence: Int64 = declared[0]["sequence"]
+            let declaredID = try headerText(declared[0], "identifier"), declaredOwner = try headerText(declared[0], "owner")
+            let declaredSequence = try headerInteger(declared[0], "sequence")
             guard declaredID == identifier, declaredOwner == owner, declaredSequence == sequence else {
                 throw StoreIssue.operationConflict
             }
