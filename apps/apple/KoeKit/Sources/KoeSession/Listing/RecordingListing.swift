@@ -187,7 +187,16 @@ public actor RecordingListing: ListProviding {
         guard matches.count == 1, let current = matches.first else { throw ListingFailure.selectionChanged }
         let inventory = self.inventory
         let copies: [CandidateCopy]
-        do { copies = try await listingDeadline(configuration.responseTimeout, timer: configuration.deadline, kind: .inventory) { try await inventory.copies() } }
+        do {
+            copies = try await listingDeadline(configuration.responseTimeout, timer: configuration.deadline, kind: .inventory) {
+                if let targeted = inventory as? any TargetedCandidateInventory {
+                    // Current comes from the freshly revalidated complete list;
+                    // the verified session remains checked on both sides of IO.
+                    return try await targeted.copies(for: current, source: session.identity)
+                }
+                return try await inventory.copies()
+            }
+        }
         catch is CancellationError { throw ListingFailure.invalidated }
         catch ProtocolFailure.timeout { throw ListingFailure.inventoryTimeout }
         catch { throw ListingFailure.inventoryFailure }
