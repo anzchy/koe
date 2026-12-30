@@ -46,7 +46,7 @@ Root 已在真实工程编译 KoeDownload／KoeStore，并实际运行 5 个合�
 
 实际平台为 OS27.0.1／Xcode27.3／Swift6.4.4；目标26验收仍未运行。这些回执只证明合同／隔离 SQL 探针与所选旧兼容控制，中央 schema 未激活、公开持久历史尚未接入，不能称 C4 完成。
 
-## Queue 行为 RED 检查点 R2
+## Queue 行为 RED 检查点 R2（交付时历史）
 
 本轮只给真实 `DownloadQueue` 增加默认 nil 的 `lifecycleJournal` 注入与持有字段，尚不调用 recorder，也不实现日志屏障。`DownloadInterfaces.swift`、合同／DDL、旧测试和共享文件均不改。
 
@@ -55,3 +55,19 @@ Root 已在真实工程编译 KoeDownload／KoeStore，并实际运行 5 个合�
 同步使用受控 Continuation／AsyncStream。测试等待 journal 或 adapter 的首个真实边界，因此未接线会到达 adapter 并产生断言，不靠等待一个永不触发的 journal 超时。取消通过既有同步观察点确认已进入队列 actor；失败用真实队列的 settled 观察点固定清理顺序，不用 sleep／轮询猜测。缺少报告、零匹配或执行 watchdog 超时仍是无效测试／执行错误，不能算行为 RED。
 
 Recorder 是内存 acknowledgement gate，只证明 Queue 调用边界。后续仍须真实公开 Store、实际登记迁移和独立进程恢复。Root 已记录的 catalog 激活、C5 精确断言兼容与 C2 只读事实请求仍待唯一作者检查点，不在本轮插写或另造 receipt／取消解释器。
+
+## Root 真实 Queue RED 回执
+
+Root 已在实际 Queue 编译成功后执行 R2：4 个新方法中，3 个预期行为失败、1 个 nil 严格保存正控通过，共 14 个断言 issue，错误／跳过均零，无执行 watchdog 超时。失败事实为请求早于 journal 确认、取消前已经 verify、journal 失败仍保存并计划继续，不是 missing API、缺表或配置错误。
+
+18 个冻结合同／SQL／nil 控制全部通过，既有参数化方法实际两个 case，锁不变。实际 OS27.0.1／Xcode27.3／Swift6.4.4；仍不是目标26验收。
+
+## R3 最小 GREEN 候选（未实际运行）
+
+仅修改 Queue 生产代码。在 C2 begin 和 source 请求之前，为真实 item／attempt 构造初始 checkpoint 并等待 journal 确认；初始字节为零，观察 epoch 是队列局部身份，不是时钟或重试授权。
+
+journal 挂起前后以及后续起步 await 返回时，重新核对 active／attempt／starting、控制 epoch／lease、原请求和取消／失效状态。迟到回调不能清除替代 owner 的起步标志或触发发送。journal 创建／写入异常映射到原受控 storageFailure 失败路径；C2 保存、未知提交、取消和释放权威不另造，也不改旧事实。
+
+nil 分支不生成观察 epoch、不调用 journal、不增加 await；旧 P1／C2 分支的状态、时序和资源释放流程保留。原 R2 四方法及 18 控制代码逐字冻结。本轮实际 GREEN 编译／运行均为 **NOT_RUN**，等待 Root 在固定源码上构建和反馈。
+
+本候选只接初始确认屏障。完整阶段历史、SQLite 提交／公开 Store、真实重开、新授权和 managed C2 组合仍是后续必验；内存 recorder 通过不能代替它们。共享 artifact 待 Root 在本轮冻结后协调唯一作者接入，未在本树提前应用。

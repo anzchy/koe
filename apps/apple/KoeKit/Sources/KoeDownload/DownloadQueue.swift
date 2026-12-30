@@ -19,9 +19,10 @@ public actor DownloadQueue: DownloadProviding {
     private var preparedObservation: DownloadPreparedPublication?
     private var experimentalPublicationOwner: UUID?
     private let managedPolicy: (any ManagedDownloadPolicy)?
-    // RED checkpoint: injection only. The acknowledged-journal barrier is
-    // deliberately not implemented until the real Queue behavior RED is run.
     private let lifecycleJournal: (any DownloadLifecycleJournal)?
+    // Queue-local observation identity only: no clock origin or retry grant.
+    // Legacy nil callers allocate no epoch and take no additional suspension.
+    private let lifecycleEpoch: UUID?
     private var managedContext: ManagedDownloadContext?
     private var managedPermit: ManagedDownloadPermit?
     private var managedPlan: ManagedPublicationPlan?
@@ -88,6 +89,7 @@ public actor DownloadQueue: DownloadProviding {
         self.source = source; self.directory = directory.forExperiment(publicationProbe?.experiment); self.clock = clock; self.timing = timing
         self.publicationProbe = publicationProbe; self.managedPolicy = managedPolicy
         self.lifecycleJournal = lifecycleJournal
+        self.lifecycleEpoch = lifecycleJournal.map { _ in UUID() }
     }
     private func observePublicationProbe(_ phase: DownloadPublicationProbePhase, _ context: DownloadPublicationProbeContext) async {
         guard let publicationProbe else { return }
@@ -110,9 +112,16 @@ public actor DownloadQueue: DownloadProviding {
         paused = true // never an automatic resume or restoration of authorization
     }
     public func managedRegistration(for id: UUID) -> ManagedRegistrationAcknowledgement? { managedResults[id] }
-    private func startingOwner(_ id: UUID, _ token: UUID) throws {
+    private func startingOwner(_ id: UUID, _ token: UUID, controlGeneration: UUID? = nil,
+                               controlLease: UUID? = nil, request: DownloadRequest? = nil) throws {
         guard active == id, attempt == token, starting, !ending, !terminalStarted,
               !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
+        if let controlGeneration {
+            guard controlEpoch == controlGeneration, control?.id == controlLease,
+                  let item = ledger.items.first(where: { $0.id == id }), item.state == .connecting,
+                  item.request == request else { throw DownloadIssue.cancelled }
+            guard !selectionsInvalid else { throw DownloadIssue.reselectRequired }
+        }
     }
     private func publicationOwner(_ id: UUID, _ token: UUID, _ permit: ManagedDownloadPermit) throws {
         guard active == id, attempt == token, managedOwner == token, managedPermit?.id == permit.id, managedPermit?.operationID == permit.operationID,
@@ -317,16 +326,29 @@ public actor DownloadQueue: DownloadProviding {
         guard !paused, !selectionsInvalid, active == nil, !ending, ledger.snapshot.unresolvedFailures == 0,
               let item = ledger.items.first(where: { $0.state == .waiting }) else { return }
         let token = UUID()
+        let journalControlEpoch = lifecycleJournal.map { _ in controlEpoch }
         active = item.id; attempt = token; starting = true; cancellationRequested = false; terminalStarted = false; managedSourceTouched = false
         state(item.id, .connecting)
         await publishProgress()
         do {
             let context = ManagedDownloadContext(itemID: item.id, attemptID: token, request: item.request, directory: directory.root)
+            if let journal = lifecycleJournal, let epoch = lifecycleEpoch {
+                try startingOwner(item.id, token, controlGeneration: journalControlEpoch,
+                                  controlLease: lease, request: item.request)
+                do {
+                    let checkpoint = try DownloadLifecycleCheckpoint(itemID: item.id, attemptID: token,
+                        processEpoch: epoch, sequence: 1, phase: .connecting,
+                        effectiveBytes: 0, targetBytes: item.request.entry.byteCount)
+                    try await journal.record(checkpoint)
+                } catch { throw DownloadIssue.storageFailure }
+                try startingOwner(item.id, token, controlGeneration: journalControlEpoch,
+                                  controlLease: lease, request: item.request)
+            }
             if let policy = managedPolicy {
                 managedContext = context
                 do {
                     let permit = try await policy.begin(context)
-                    try startingOwner(item.id, token)
+                    try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
                     guard permit.itemID == item.id, permit.attemptID == token, permit.directory.matches(directory.root) else { throw DownloadIssue.staleAttempt }
                     managedPermit = permit
                 } catch {
@@ -337,20 +359,24 @@ public actor DownloadQueue: DownloadProviding {
             try managedPermit?.directory.validateNow()
             if managedPolicy != nil { managedSourceTouched = true }
             try await verify(item.request)
-            try startingOwner(item.id, token)
+            try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
             if publicationProbe != nil {
                 await observePublicationProbe(.beforeRequest, .init(itemID: item.id, attemptID: token, request: item.request, directory: directory.root))
-                try startingOwner(item.id, token)
+                try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
             }
             if let policy = managedPolicy, let permit = managedPermit {
-                try await policy.validateRequest(context, permit: permit); try startingOwner(item.id, token)
+                try await policy.validateRequest(context, permit: permit); try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request)
                 try permit.directory.validateNow()
             }
             let transfer = try await source.begin(item.request, attempt: token)
+            if journalControlEpoch != nil {
+                try startingOwner(item.id, token, controlGeneration: journalControlEpoch,
+                                  controlLease: lease, request: item.request)
+            }
             guard !cancellationRequested, !Task.isCancelled else { throw DownloadIssue.cancelled }
             guard transfer.outcome == .sent else { throw DownloadIssue.sendUnconfirmed }
             let now = await clock.elapsed()
-            if managedPolicy != nil { try startingOwner(item.id, token) }
+            if managedPolicy != nil || journalControlEpoch != nil { try startingOwner(item.id, token, controlGeneration: journalControlEpoch, controlLease: lease, request: item.request) }
             guard !cancellationRequested else { throw DownloadIssue.cancelled }
             let actualDirectory = try managedPermit.map { try directory.forManaged($0.directory) } ?? directory
             reception = try DownloadReception(request: item.request, directory: actualDirectory, at: now, timing: timing)
@@ -364,6 +390,9 @@ public actor DownloadQueue: DownloadProviding {
                 } catch { await self?.streamFailed(token, error: error) }
             }
         } catch {
+            // A late journal/C2 callback must not clear a replacement owner's
+            // starting flag or close its resources. Nil keeps the old path.
+            if lifecycleJournal != nil, active != item.id || attempt != token { return }
             starting = false
             let issue = cancellationRequested || Task.isCancelled ? DownloadIssue.cancelled : (error as? DownloadIssue ?? .sendUnconfirmed)
             await fail(token, issue: issue)
