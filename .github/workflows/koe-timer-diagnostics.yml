@@ -58,7 +58,10 @@
           "id": "safe",
           "name": "Check the report is safe to publish",
           "if": "${{ always() }}",
-          "run": "python -B tools/ci/run_timer_diagnostics.py validate --output .koe-evidence/ci60-safe"
+          "env": {
+            "SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
+          },
+          "run": "python -B tools/ci/run_timer_diagnostics.py validate --output .koe-evidence/ci60-safe --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
         },
         {
           "name": "Upload only the checked report",

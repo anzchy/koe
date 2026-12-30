@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / 'tools/ci'))
 import run_timer_diagnostics as runner
 
 HEAD = 'a' * 40
+PREPARED = dict(checkoutHead=HEAD, macOS='26.7.3', xcode='26.6', swift='6.3.3')
 CANARY = 'synthetic-private-canary'
 METHOD = 'retryAndSkipAreMutuallyExclusiveBeforeSuspending'
 CONTROL_FILE = ROOT / 'apps/apple/KoeKit/Tests/KoeKitTests/DownloadR1ControlTests.swift'
@@ -131,6 +132,114 @@ class RoundTests(RoundCase):
         row = self.read(output().encode() + b'\xff' + CANARY.encode())
         self.assertFalse(row['passed'])
         self.assertFalse(self.read(output().encode().replace(b'"slowestMs": 12', b'"slowestMs": "\xff"'))['passed'])
+
+
+class HeadBindingTests(RoundCase):
+    SOURCE = 'd' * 40
+    OTHER = 'b' * 40
+
+    def passed(self, **changes):
+        value = self.document(*(dict(self.read(), round=n) for n in (1, 2, 3)), status='ALL_ROUNDS_PASSED')
+        return dict(value, **dict(dict(sourceHead=self.SOURCE), **changes))
+
+    def started(self, **changes):
+        value = self.document(dict(self.read(output(failed=True), exit_code=1)))
+        return dict(value, **dict(dict(sourceHead=self.SOURCE, status='ROUND_FAILED'), **changes))
+
+    def setup_failed(self, reason, **changes):
+        value = self.document()
+        value.update(status='SETUP_FAILED', setupReason=reason, checkoutHead=None, sourceHead=self.SOURCE, macOS=None, xcode=None, swift=None,
+                     prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0, inventory=0)
+        return dict(value, **changes)
+
+    def cli(self, value, *flags):
+        """The real command, as the workflow calls it. Returns its exit code."""
+        with tempfile.TemporaryDirectory() as temp, contextlib.chdir(ROOT), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            (Path(temp) / runner.REPORT_NAME).write_text(json.dumps(value, sort_keys=True, indent=1) + '\n')
+            code = runner.main(['validate', '--output', temp, *(flags or ('--expected-head', HEAD, '--source-head', self.SOURCE))])
+        self.assertEqual('"safe": true' in out.getvalue(), code == 0)
+        return code
+
+    def rejected(self, value):
+        with self.assertRaises(runner.Unsafe):
+            runner.check_report(value, METHODS, FILES)
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / runner.REPORT_NAME).write_text(json.dumps(value, sort_keys=True, indent=1) + '\n')
+            with self.assertRaises(runner.Unsafe):
+                runner.validate(ROOT, Path(temp))
+        self.assertEqual(self.cli(value), 1)
+
+    def test_matching_reports_are_accepted(self):
+        self.assertEqual(self.cli(self.passed()), 0)
+        self.assertEqual(self.cli(self.started()), 0)
+
+    def test_report_of_another_checkout_or_source_is_rejected(self):
+        for name, value in (('passed', self.passed()), ('started', self.started())):
+            for change in (dict(checkoutHead=self.OTHER), dict(sourceHead=self.OTHER), dict(sourceHead=None),
+                           dict(checkoutHead=self.OTHER, sourceHead='c' * 40)):
+                with self.subTest(report=name, change=change):
+                    self.assertEqual(self.cli(dict(value, **change)), 1)
+
+    def test_either_flag_is_checked_alone(self):
+        value = self.passed(checkoutHead=self.OTHER)
+        self.assertEqual(self.cli(value, '--expected-head', HEAD), 1)
+        self.assertEqual(self.cli(value, '--source-head', self.SOURCE), 0)
+        self.assertEqual(self.cli(value, '--source-head', self.OTHER), 1)
+
+    def test_malformed_head_is_a_usage_error(self):
+        for bad in ('', 'a' * 39, 'A' * 40, HEAD + '\n', 'refs/heads/master'):
+            for flag in ('--expected-head', '--source-head'):
+                with self.assertRaises(SystemExit) as stopped:
+                    self.cli(self.passed(), flag, bad)
+                self.assertEqual(stopped.exception.code, 2)
+
+    def test_early_setup_failure_without_a_checkout_is_kept(self):
+        for reason in ('PLATFORM', 'CHECKOUT', 'INTERNAL', 'INTERRUPTED'):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.cli(self.setup_failed(reason)), 0)
+
+    def test_only_a_checkout_failure_may_show_another_checkout(self):
+        self.assertEqual(self.cli(self.setup_failed('CHECKOUT', checkoutHead=self.OTHER)), 0)
+        for reason in ('PLATFORM', 'INTERNAL', 'INTERRUPTED', 'KOEKIT_BUILD'):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.cli(self.setup_failed(reason, checkoutHead=self.OTHER)), 1)
+
+    def test_later_setup_failure_must_be_bound(self):
+        for reason in ('LOCKS', 'RESOLVE', 'KOEKIT_BUILD', 'INVENTORY', 'CLEANUP_UNVERIFIED'):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.cli(self.setup_failed(reason)), 1)
+                self.assertEqual(self.cli(self.setup_failed(reason, checkoutHead=HEAD)), 0)
+        self.assertEqual(self.cli(self.setup_failed('INTERNAL', prepareSteps=1, prepareStepsCleaned=1)), 1)
+        self.assertEqual(self.cli(self.document() | dict(sourceHead=self.SOURCE, checkoutHead=None)), 1)
+
+    def test_setup_failure_must_still_name_the_right_source(self):
+        for reason in ('PLATFORM', 'CHECKOUT', 'KOEKIT_BUILD'):
+            self.assertEqual(self.cli(self.setup_failed(reason, checkoutHead=HEAD, sourceHead=self.OTHER)), 1)
+
+    def test_executed_reports_need_real_preparation_facts(self):
+        for name, build in (('passed', self.passed), ('started', self.started)):
+            for change in (dict(checkoutHead=None), dict(macOS=None), dict(xcode=None), dict(swift=None), dict(inventory=0),
+                           dict(prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0)):
+                with self.subTest(report=name, change=change):
+                    self.rejected(build(**change))
+
+    def test_executed_count_must_agree_with_the_inventory(self):
+        for build in (self.passed, self.started):
+            self.rejected(build(inventory=len(INVENTORY) + 1))
+        value = self.passed()
+        value['rounds'][1]['executed'] -= 1
+        self.rejected(value)
+        partial = self.document(self.read(report=xml(sorted(INVENTORY)[1:])))  # a truthful mismatch stays reportable
+        self.assertEqual(self.cli(dict(partial, status='EVIDENCE_INCOMPLETE', sourceHead=self.SOURCE)), 0)
+
+    def test_failure_labels_cannot_excuse_executed_rounds(self):
+        for reason in ('CHECKOUT', 'PLATFORM', 'KOEKIT_BUILD'):
+            with self.subTest(reason=reason):
+                self.rejected(self.started(status='SETUP_FAILED', setupReason=reason))
+        self.assertEqual(self.cli(self.setup_failed('NONE')), 1)
+        self.rejected(self.setup_failed('CHECKOUT', status='ALL_ROUNDS_PASSED'))
+        self.assertEqual(self.cli(self.started(status='SETUP_FAILED', setupReason='INTERRUPTED')), 0)
 
 
 class CleanupReportTests(RoundCase):
@@ -281,7 +390,7 @@ class SessionTests(RoundCase):
         def prepare(session):
             if setup:
                 raise runner.SetupFailure(setup)
-            session.report['checkoutHead'] = HEAD
+            session.report.update(PREPARED, prepareSteps=7, prepareStepsCleaned=7, inventory=len(INVENTORY))
 
         def one(session, row):
             calls.append(row['round'])
@@ -431,7 +540,7 @@ class CleanupGateTests(RoundCase):
     def session(self, mode='clean', code=0):
         made = runner.Session(ROOT, self.root / 'safe', target=False, expected_head=None, source_head=None)
         made.scratch, made.env, made.inventory = self.root / 'scratch', dict(PATH=os.environ['PATH']), INVENTORY
-        made.report.update(checkoutHead=HEAD, inventory=len(INVENTORY))
+        made.report.update(PREPARED, inventory=len(INVENTORY))
         made.test = [sys.executable, self.suite, mode, str(code)]
         return made
 
@@ -546,6 +655,10 @@ class SourceTests(unittest.TestCase):
         self.assertEqual([s.get('id') for s in steps if 'if' in s], ['safe', None])
         collect = next(s for s in steps if ' run --output' in s.get('run', ''))
         self.assertNotIn('--local', collect['run'])
+        safe = next(s for s in steps if s.get('id') == 'safe')
+        for step in (collect, safe):
+            self.assertEqual(step.get('env'), {'SOURCE_HEAD': '${{ github.event.pull_request.head.sha || github.sha }}'})
+            self.assertTrue(step['run'].endswith(' --expected-head "$GITHUB_SHA" --source-head "$SOURCE_HEAD"'))
         self.assertNotIn('HOLD', json.dumps(workflow))
 
 

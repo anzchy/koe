@@ -190,6 +190,15 @@ def check_report(report, methods, files):
         raise Unsafe()
     if report['prepareStepsCleaned'] > report['prepareSteps']:
         raise Unsafe()
+    # A round can only have run on a known checkout and platform, after a finished
+    # preparation. Of the setup failures, only these two can still follow a round.
+    if (executed_a_round(report) or report['status'] == 'ALL_ROUNDS_PASSED') and (
+            None in (report['checkoutHead'], report['macOS'], report['xcode'], report['swift'])
+            or not report['prepareSteps'] or not report['inventory']
+            or report['setupReason'] not in ('NONE', 'INTERNAL', 'INTERRUPTED')):
+        raise Unsafe()
+    if any(row['inventoryMatches'] and not (row['started'] and row['executed'] == report['inventory']) for row in report['rounds']):
+        raise Unsafe()
     blocked = report['prepareStepsCleaned'] != report['prepareSteps']
     for row in report['rounds']:
         # Verified means exactly "looked again and found none"; an unknown count
@@ -203,6 +212,24 @@ def check_report(report, methods, files):
     if len(data) > REPORT_LIMIT:
         raise Unsafe()
     return data
+
+
+def executed_a_round(report):
+    return any(row['started'] for row in report['rounds'])
+
+
+def check_heads(report, expected_head, source_head):
+    """The report must be about the commits this job was asked to test."""
+    if source_head is not None and report['sourceHead'] != source_head:
+        raise Unsafe()
+    if expected_head is None or report['checkoutHead'] == expected_head:
+        return
+    # Failure evidence only: preparation stopped before the checkout was read, or
+    # because it was the wrong one. Neither can carry a step or a round.
+    early = report['status'] == 'SETUP_FAILED' and not report['prepareSteps'] and not executed_a_round(report)
+    unread = report['checkoutHead'] is None and report['setupReason'] in ('PLATFORM', 'CHECKOUT', 'INTERNAL', 'INTERRUPTED')
+    if not early or not (unread or report['setupReason'] == 'CHECKOUT'):
+        raise Unsafe()
 
 
 def row_passed(row):
@@ -691,7 +718,7 @@ def conclude(report):
     return 'EVIDENCE_INCOMPLETE'
 
 
-def validate(repo, output):
+def validate(repo, output, expected_head=None, source_head=None):
     """Upload gate: exactly one regular file, and it satisfies the closed schema."""
     if [path.name for path in output.iterdir()] != [REPORT_NAME]:
         raise Unsafe()
@@ -702,6 +729,7 @@ def validate(repo, output):
     value = strict_json(data, REPORT_LIMIT)
     if check_report(value, *source_index(repo)) != data:
         raise Unsafe()
+    check_heads(value, expected_head, source_head)
     return value
 
 
@@ -722,7 +750,7 @@ def main(argv=None):
     repo, output = Path.cwd().resolve(), Path(os.path.abspath(args.output))
     try:
         if args.action == 'validate':
-            value = validate(repo, output)
+            value = validate(repo, output, args.expected_head, args.source_head)
             print(json.dumps(dict(check='timer-diagnostics-report', safe=True, status=value['status'], rootCause='UNKNOWN')))
             return 0
         if not (repo / KIT / 'Package.swift').is_file():
