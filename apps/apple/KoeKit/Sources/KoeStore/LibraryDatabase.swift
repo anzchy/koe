@@ -8,6 +8,39 @@ import KoeDownload
 final class LibraryDatabase: @unchecked Sendable {
     private let queue: DatabaseQueue
     private let root: LibraryRootLease
+    private let damageLock = NSLock()
+    private var damageFound = false
+
+    // One sticky flag belongs to this live database instance. A new open builds
+    // a new instance and verifies it again; close/release is always permitted.
+    func requireUsable() throws {
+        damageLock.lock(); let stopped = damageFound; damageLock.unlock()
+        guard !stopped else { throw StoreIssue.storageUnavailable }
+    }
+    func recordFailure(_ error: any Error) {
+        guard LibraryIntegrity.isDamage(error) else { return }
+        damageLock.lock(); damageFound = true; damageLock.unlock()
+    }
+    private func checked<Value>(_ body: () throws -> Value) throws -> Value {
+        try requireUsable()
+        do { return try body() }
+        catch { recordFailure(error); throw error }
+    }
+    private func read<Value>(_ body: (Database) throws -> Value) throws -> Value {
+        try checked { try root.validate(); return try queue.read(body) }
+    }
+    private func write<Value>(requireIdentity: Bool = true, _ body: (Database) throws -> Value) throws -> Value {
+        try checked {
+            try queue.write { db in
+                try root.validate(requireIdentity: requireIdentity)
+                // Detect even damage in a table the intended write won't touch.
+                // Run before the body's first mutation, not midway through its
+                // deferred-constraint updates. Preserve the existing transaction.
+                try LibraryIntegrity.requireIntact(db)
+                return try body(db)
+            }
+        }
+    }
     init(root: LibraryRootLease, create: Bool) throws {
         self.root = root
         var configuration = Configuration()
@@ -15,23 +48,37 @@ final class LibraryDatabase: @unchecked Sendable {
         configuration.prepareDatabase { _ in try root.validate(requireIdentity: !create) }
         queue = try DatabaseQueue(path: root.databasePath, configuration: configuration)
         do {
-            if !create { try queue.read { try Self.checkHeader($0, libraryID: root.reference.libraryID) } }
-            try queue.writeWithoutTransaction { db in
-                try db.execute(sql: "PRAGMA journal_mode = DELETE")
-                try db.execute(sql: "PRAGMA synchronous = FULL")
+            if !create {
+                try read { db in
+                    try Self.checkHeader(db, libraryID: root.reference.libraryID)
+                    try LibraryIntegrity.requireIntact(db)
+                }
             }
-            if create { try queue.write { try Self.createV1($0, libraryID: root.reference.libraryID) } }
+            try checked {
+                try queue.writeWithoutTransaction { db in
+                    try root.validate(requireIdentity: !create)
+                    try LibraryIntegrity.requireIntact(db)
+                    try db.execute(sql: "PRAGMA journal_mode = DELETE")
+                    try db.execute(sql: "PRAGMA synchronous = FULL")
+                }
+            }
+            if create {
+                try write(requireIdentity: false) { db in
+                    try root.validate(requireIdentity: false)
+                    try Self.createV1(db, libraryID: root.reference.libraryID)
+                }
+            }
         } catch { try? queue.close(); throw error }
     }
     func close() { try? queue.close() }
     func validatedRead<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try body(db)
         }
     }
     func validatedWrite<Value: Sendable>(_ body: (Database) throws -> Value) throws -> Value {
-        try queue.write { db in
+        try write { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let value = try body(db)
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
@@ -39,7 +86,10 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
     func validate() throws {
-        try queue.read { db in try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID) }
+        try read { db in
+            try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
+            try LibraryIntegrity.requireIntact(db)
+        }
     }
     static func key<D: StoreIDDomain>(_ id: StoreID<D>) -> String { id.rawValue.uuidString.lowercased() }
     private static func uuid(_ value: String) throws -> UUID {
@@ -66,6 +116,11 @@ final class LibraryDatabase: @unchecked Sendable {
             """)
         try db.execute(sql: "INSERT INTO library_header VALUES(1, ?, 1)", arguments: [key(libraryID)])
         try db.execute(sql: "INSERT INTO migration_registrations VALUES('c1.initial.v1', 'C1', 1)")
+    }
+    // Read-only reuse point for C7's classifier. Its caller holds the library
+    // lease (or the verified backup handle within that lease); never export db.
+    static func validateRecoveryHeader(_ db: Database, libraryID: LibraryID) throws {
+        try checkHeader(db, libraryID: libraryID)
     }
     private static func checkHeader(_ db: Database, libraryID: LibraryID, catalog: [LibraryBusinessMigration]? = nil) throws {
         guard try Int.fetchOne(db, sql: "PRAGMA user_version") == 1 else { throw StoreIssue.unsupportedVersion }
@@ -107,13 +162,13 @@ final class LibraryDatabase: @unchecked Sendable {
         return RegisteredRecording(libraryID: root.reference.libraryID, registration: registration)
     }
     func recording(_ id: RecordingID) throws -> RegisteredRecording? {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try load(db, predicate: "o.recording_id=?", arguments: [Self.key(id)])
         }
     }
     func registration(_ id: OperationID) throws -> RegisteredRecording? {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try load(db, predicate: "o.operation_id=?", arguments: [Self.key(id)])
         }
@@ -192,7 +247,7 @@ final class LibraryDatabase: @unchecked Sendable {
         try root.inspectExistingDownloadCopy(copy)
     }
     func candidates(_ source: RecordingSource) throws -> [LibraryCandidate] {
-        try queue.read { db in
+        try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.recording_id, c.copy_id, max(o.rowid) AS last_operation
@@ -212,7 +267,7 @@ final class LibraryDatabase: @unchecked Sendable {
         }
     }
     func registerMigrations(_ registrations: [LibraryMigrationRegistration]) throws {
-        try queue.write { db in
+        try write { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             for registration in registrations {
                 guard !registration.identifier.isEmpty, !registration.owner.isEmpty, registration.sequence > 0 else { throw StoreIssue.invalidRequest }
@@ -240,9 +295,9 @@ struct LibraryBusinessMigration: Sendable {
 }
 extension LibraryDatabase {
     static var businessMigrations: [LibraryBusinessMigration] { [.downloadRegistration, .retentionObservations] }
-    func ensureBusinessMigrations() throws { try applyBusinessMigrations(Self.businessMigrations) }
+    func ensureBusinessMigrations() throws { try upgradeBusinessMigrations(Self.businessMigrations) }
     func applyBusinessMigrations(_ catalog: [LibraryBusinessMigration]) throws {
-        try queue.write { db in
+        try write { db in
             try root.validate()
             try Self.checkHeader(db, libraryID: root.reference.libraryID, catalog: catalog)
             try Self.validateCatalog(catalog)
