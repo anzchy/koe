@@ -177,3 +177,17 @@ Root 在 R7 实际树编译 Store 与既有 helper 成功，但测试目标编�
 R8 仅修该安全测试的类型适配：stream 保留原 `Bool?`；消费端先要求事件存在，再要求 optional 字段有值，最后原样断言必须为 false。缺事件／缺字段均失败，不用默认 false 代替见证。登记断言只显式写出实际 `ManagedRegistrationState.registered` 类型，不改变所需状态。其余安全场景、旧测试／fixture、Queue／Store／adapter／reader、Package 与锁保持冻结。
 
 R8 原生编译及测试均为 **NOT_RUN**。Root 必须先 build-tests 成功，再按原 77 方法执行；若编译仍失败，实际方法数仍为零，不将多组 frontend 重复诊断记作行为执行。没有扩大本轮实现范围或放松超时／断言／skip。
+
+## R11 当前 producer 消费与真实进程候选
+
+Root 在实际 68e 检查点核验：C2 receiptObservation 7 个 producer 控制、10 个 localReview/activation 控制通过；原10 retry中 managed-partial 仍在 issue==nil 处真实RED，后续保存尾部未到达。已有C7分类器1方法2issues由独立唯一owner修复，本轮不修改DB/Recovery，也不处理timer #60。
+
+owned消费者现仅接受 `receiptObservation == noReceiptForBoundIntent` 的managed普通残缺分支，保留operation/attempt/current pointer/epoch/sequence、真实terminal custody和same-library-actor-turn首次checkpoint重新查询。未以raw intended或nil retained推断absence，未改原10断言。
+
+新增adapter的nil-default writeObserver，waitingCommitted仅在真实startAttempt事务返回后触发，随后才写connecting。pending Queue checkpoint与实际persistedSequence明确区分；observer不发授权。进程候选重新绑定当前API，waiting已移除测试替代Store调用，改由真实adapter回调hold/kill；所有阶段均通过实际Queue/Store/C2路径。
+
+导入并修改两份正式C4ProcessRecovery候选，旧输入SHA变化不算通过。父进程native等待在一个串行专用队列上执行，child 30秒、child alarm 40秒、kill/reap 5秒，ready/输出上限保留；未reap时毒化预算，禁止继续spawn。仅杀所持Process，未达/超时是setup失败。子进程只执行限定suite的一个请求并退出，不递归全suite。七阶段另含commit-return-lost，共8场景；两次新进程公开history与独立SQL/FS/source log互证，SQLite不是公开history替代。
+
+新增Cold控制仅区分两类事实：真实writer lease在时其他进程拒绝；即使数据库重新打开也不证明旧Queue已经退休。它们不构成冷retry正向验收。当前canonical close会释放writer lock，而journal/pub ack可能仍活跃；不能从epoch不同、history或调用方bool制造冷授权。需要唯一owner提供真实库lease与runtime activity的不可伪造pin/quiescence reservation，以及C2按attempt的正向查询以处理operation尚未写入journal的崩溃窗口。精确请求在私有交接；本轮没有新造FS锁/DDL/receipt解析器或假cold许可。
+
+唯一一次开发build-tests在SwiftPM manifest被sandbox拒绝，测试目标未编译、行为执行0，三份锁前后验证通过；未调整安全配置、权限或重试。当前所有新候选 **NOT_RUN**，未获GREEN。Root应在冻结点集成G1/Opus2共享artifact、重核绑定后实际构建和执行；冷重试入口与跨进程新授权/新attempt0字节仍BLOCKED，未完成#39或Ready/Draft门禁。

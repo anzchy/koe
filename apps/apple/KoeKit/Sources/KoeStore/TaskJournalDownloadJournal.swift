@@ -3,6 +3,20 @@ import KoeDownload
 import KoeProtocol
 import KoeSession
 
+public enum TaskJournalWriteBoundary: Equatable, Sendable {
+    case waitingCommitted, checkpointCommitted
+}
+/// Actual adapter transaction boundary, never an authorization or a simulated
+/// Queue phase. Observer return occurs before the adapter continues its work.
+public struct TaskJournalWriteObservation: Sendable {
+    public let boundary: TaskJournalWriteBoundary
+    public let stableItemID: ItemID
+    // Pending Queue input. At waitingCommitted its connecting row has NOT
+    // committed yet; persistedSequence 1 identifies the actual waiting row.
+    public let checkpoint: DownloadLifecycleCheckpoint
+    public let persistedSequence: UInt64
+}
+
 /// Explicit approval mapping from an actual Queue snapshot and a verified list
 /// selection. Neither this value nor historicalMode is a transport permission.
 public struct TaskJournalQueueApproval: Sendable {
@@ -31,6 +45,7 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
         var last: DownloadLifecycleCheckpoint?
     }
     private let store: TaskJournalStore
+    private let writeObserver: (@Sendable (TaskJournalWriteObservation) async throws -> Void)?
     public let batchID: BatchID
     private var approvals: [UUID: TaskJournalQueueApproval]?
     private var preparing = false
@@ -38,8 +53,9 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
     private var busy: Set<UUID> = []
     private var retryContexts: [UUID: DownloadTerminalRetryContext] = [:]
 
-    public init(store: TaskJournalStore, batchID: BatchID = BatchID()) {
-        self.store = store; self.batchID = batchID
+    public init(store: TaskJournalStore, batchID: BatchID = BatchID(),
+                writeObserver: (@Sendable (TaskJournalWriteObservation) async throws -> Void)? = nil) {
+        self.store = store; self.batchID = batchID; self.writeObserver = writeObserver
     }
 
     /// Explicit task-boundary action. Ordinary open/history never calls this.
@@ -102,6 +118,10 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
             // Retain a committed attempt even when the following SQL write fails.
             // Never blindly mint another attempt or retry an uncertain commit.
             entries[checkpoint.itemID] = entry
+            if let writeObserver {
+                try await writeObserver(.init(boundary: .waitingCommitted, stableItemID: approved.item.id,
+                    checkpoint: checkpoint, persistedSequence: 1))
+            }
         }
         if let previous = entry.last {
             if previous == checkpoint {
@@ -117,6 +137,10 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal {
         try await store.record(persisted, for: entry.binding)
         entry.last = checkpoint
         entries[checkpoint.itemID] = entry
+        if let writeObserver {
+            try await writeObserver(.init(boundary: .checkpointCommitted, stableItemID: approved.item.id,
+                checkpoint: checkpoint, persistedSequence: persisted.sequence))
+        }
     }
 
     private func verifyDurableEcho(_ value: DownloadLifecycleCheckpoint, binding: TaskJournalAttemptBinding) async throws {

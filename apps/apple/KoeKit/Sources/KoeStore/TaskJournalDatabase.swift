@@ -60,9 +60,9 @@ extension LibraryDatabase {
             if previous.preparedComplete {
                 guard review.retainedUnpublished != nil else { throw StoreIssue.operationConflict }
             } else {
-                // Missing positive producer fact: nil retainedUnpublished is NOT
-                // proof of no receipt. Root must assign the C2 owner this seam.
-                throw StoreIssue.operationConflict
+                guard review.receiptObservation == .noReceiptForBoundIntent else {
+                    throw StoreIssue.operationConflict
+                }
             }
         } else {
             // Positive Queue custody proves that C2 was never entered and no
