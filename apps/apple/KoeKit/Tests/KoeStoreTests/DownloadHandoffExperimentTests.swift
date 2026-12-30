@@ -7,8 +7,8 @@ import KoeStore
 import KoeDownload
 
 private enum ExperimentChildFailure: Error { case helperNotBuilt, launchFailure, watchdog }
-private struct ExperimentChildResult: Decodable {
-    struct Interval: Decodable { let phase: String; let started: Double; let ended: Double; let synchronousBlockedSeconds: Double? }
+private struct ExperimentChildResult: Decodable, Sendable {
+    struct Interval: Decodable, Sendable { let phase: String; let started: Double; let ended: Double; let synchronousBlockedSeconds: Double? }
     let libraryID: LibraryID
     let outcome: String
     let candidate: String
@@ -27,6 +27,7 @@ private struct ExperimentChildResult: Decodable {
     let allObservedFilesIntact: Bool
     let failures: [String]
 }
+private struct ExperimentExit: Sendable { let terminationStatus: Int32 }
 private final class ExperimentChildFixture {
     let root: URL
     private let scenario: String
@@ -42,24 +43,18 @@ private final class ExperimentChildFixture {
         }
     }
     deinit { try? FileManager.default.removeItem(at: root) }
-    func run() throws -> ExperimentChildResult {
+    func run(isolation: isolated (any Actor)? = #isolation) async throws -> ExperimentChildResult {
         var apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<3 { apple.deleteLastPathComponent() }
         let executable = apple.appendingPathComponent("KoeCLI/.build/debug/KoeCLI")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw ExperimentChildFailure.helperNotBuilt }
-        let child = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
-        child.executableURL = executable; child.arguments = ["--c2-publication-test-v1",root.path]
-        child.standardOutput = output; child.standardError = errors
-        child.terminationHandler = { _ in ended.signal() }
-        do { try child.run(); try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close() }
-        catch { throw ExperimentChildFailure.launchFailure }
-        // A hung sync bridge is isolated in THIS child. Watchdog is a setup/
-        // experiment failure, never converted into passing RED or safety proof.
-        guard ended.wait(timeout: .now() + 10) == .success else {
-            if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }
-            throw ExperimentChildFailure.watchdog
-        }
-        let stdout = output.fileHandleForReading.readDataToEndOfFile(), stderr = errors.fileHandleForReading.readDataToEndOfFile()
+        let launch = StoreParentLaunch(executable: executable,
+            arguments: ["--c2-publication-test-v1",root.path], sandbox: root, seconds: 10)
+        defer { withExtendedLifetime(self) {} }
+        let observation = try await StoreParentProcessSupport.run(launch)
+        let stdout = observation.stdout, stderr = observation.stderr
+        // child is a closed Sendable observation, never a Process on this task.
+        let child = ExperimentExit(terminationStatus: observation.status)
         #expect(child.terminationStatus == 0 && stderr.isEmpty)
         #expect(stdout == Data(((scenario == "getterReentry" ? "C2_REENTRY_SUBMITTED\n" : "") + "C2_PUBLICATION outcome=observed\n").utf8))
         return try JSONDecoder().decode(ExperimentChildResult.self, from: Data(contentsOf: root.appendingPathComponent("result.json")))
@@ -69,7 +64,7 @@ private final class ExperimentChildFixture {
     @Test(arguments: ["synchronousThreadBridge","asyncCriticalSection"])
     func ordinaryCandidatesReallyPublishAndRegisterTheSameTwoSyntheticInputs(mode: String) async throws {
         let fixture = try ExperimentChildFixture(mode: mode, scenario: "ordinary")
-        let result = try fixture.run()
+        let result = try await fixture.run()
         #expect(result.candidate == mode && result.outcome == "observed" && result.failures.isEmpty)
         #expect(result.sourceStarts == 2 && result.registeredAtEnd == 2)
         #expect(result.physicalCopies == 2 && result.completeParts == 2 && result.allObservedFilesIntact)
@@ -88,18 +83,18 @@ private final class ExperimentChildFixture {
         #expect(records == 2)
         await library.close()
     }
-    @Test func asyncActualQueueGetterReentersTheRealReceiptCallback() throws {
+    @Test func asyncActualQueueGetterReentersTheRealReceiptCallback() async throws {
         let fixture = try ExperimentChildFixture(mode: "asyncCriticalSection", scenario: "getterReentry")
-        let result = try fixture.run()
+        let result = try await fixture.run()
         #expect(result.outcome == "observed" && result.allObservedFilesIntact)
         #expect(result.getterReturnedBeforeRelease == true)
         // The sync cycle is run by the explicit measurement driver, outside the
         // passing suite. A killed/hung child is NOT accepted as a control PASS.
     }
     @Test(arguments: ["cancelReceipt","cancelRegistration"])
-    func optInAsyncQueueBarrierJoinsCancellationUntilTheRealBoundaryOwnerFinishes(scenario: String) throws {
+    func optInAsyncQueueBarrierJoinsCancellationUntilTheRealBoundaryOwnerFinishes(scenario: String) async throws {
         let fixture = try ExperimentChildFixture(mode: "asyncCriticalSection", scenario: scenario)
-        let result = try fixture.run()
+        let result = try await fixture.run()
         #expect(result.outcome == "observed" && result.failures.isEmpty)
         #expect(result.sourceStarts == 1 && !result.nextSendAfterCancelRequest)
         #expect(result.cancelObservedBeforeRelease == true && result.cancelReturnedBeforeRelease == false && result.cancelReturned)

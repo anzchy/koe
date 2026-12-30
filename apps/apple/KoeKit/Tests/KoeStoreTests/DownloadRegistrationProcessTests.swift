@@ -14,12 +14,12 @@ private struct C2ReaderRequest: Encodable {
     let recordingID: RecordingID
     let operationID: OperationID
 }
-private struct C2ReaderReply: Decodable {
+private struct C2ReaderReply: Decodable, Sendable {
     let status: String
     let issue: StoreIssue?
     let record: RegisteredRecording?
 }
-private struct C2ReaderResult {
+private struct C2ReaderResult: Sendable {
     let exit: Int32
     let reply: C2ReaderReply?
     let output: Data
@@ -27,27 +27,21 @@ private struct C2ReaderResult {
 }
 // Uses the existing prebuilt, real C1 public library helper, not a shell fake or
 // nested compiler. A missing helper is a setup failure, NEVER a behavioral RED.
-private func c2ReadInNewProcess(_ fixture: C1Fixture) throws -> C2ReaderResult {
+private func c2ReadInNewProcess(_ fixture: C1Fixture, isolation: isolated (any Actor)? = #isolation) async throws -> C2ReaderResult {
     guard FileManager.default.isExecutableFile(atPath: fixture.executable.path) else { throw C2ProcessSetupIssue.helperNotBuilt }
     let input = fixture.sandbox.appendingPathComponent(UUID().uuidString + ".query.json")
     let response = fixture.sandbox.appendingPathComponent(UUID().uuidString + ".reply.json")
     let registration = fixture.registration
     try JSONEncoder().encode(C2ReaderRequest(root: fixture.root, registration: registration,
         recordingID: registration.recordingID, operationID: registration.operationID)).write(to: input, options: .withoutOverwriting)
-    let child = Process(), output = Pipe(), errors = Pipe(), done = DispatchSemaphore(value: 0)
-    child.executableURL = fixture.executable
-    child.arguments = ["--store-test-v1", fixture.sandbox.path, input.path, response.path]
-    child.standardOutput = output; child.standardError = errors
-    child.terminationHandler = { _ in done.signal() }
-    try child.run()
-    try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close()
-    guard done.wait(timeout: .now() + 5) == .success else {
-        if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }
-        throw C2ProcessSetupIssue.processDeadline
-    }
+    let launch = StoreParentLaunch(executable: fixture.executable,
+        arguments: ["--store-test-v1", fixture.sandbox.path, input.path, response.path],
+        sandbox: fixture.sandbox, seconds: 5)
+    defer { withExtendedLifetime(fixture) {} }
+    let observed = try await StoreParentProcessSupport.run(launch)
     let reply = try? JSONDecoder().decode(C2ReaderReply.self, from: Data(contentsOf: response))
-    return C2ReaderResult(exit: child.terminationStatus, reply: reply,
-        output: output.fileHandleForReading.readDataToEndOfFile(), diagnostic: errors.fileHandleForReading.readDataToEndOfFile())
+    return C2ReaderResult(exit: observed.status, reply: reply,
+        output: observed.stdout, diagnostic: observed.stderr)
 }
 
 @Suite struct DownloadRegistrationProcessTests {
@@ -89,7 +83,7 @@ private func c2ReadInNewProcess(_ fixture: C1Fixture) throws -> C2ReaderResult {
             #expect(try await reopened.candidates(matching: fixture.registration.source).count == 1)
         } catch { Issue.record("published receipt reconciliation unavailable") }
         await reopened.close()
-        let reader = try c2ReadInNewProcess(fixture)
+        let reader = try await c2ReadInNewProcess(fixture)
         #expect(reader.exit == 0 && reader.reply?.status == "found")
         #expect(reader.reply?.record == RegisteredRecording(libraryID: fixture.root.libraryID, registration: fixture.registration))
         #expect(reader.output.isEmpty && reader.diagnostic.isEmpty)
@@ -104,7 +98,7 @@ private func c2ReadInNewProcess(_ fixture: C1Fixture) throws -> C2ReaderResult {
         try fixture.bytes.write(to: path, options: .withoutOverwriting)
         #expect(try await library.recording(fixture.registration.recordingID) == nil)
         await library.close()
-        let reader = try c2ReadInNewProcess(fixture)
+        let reader = try await c2ReadInNewProcess(fixture)
         #expect(reader.exit != 0 && reader.reply?.issue == .notFound)
         #expect(reader.output.isEmpty)
         let diagnostic = try JSONDecoder().decode(StoreDiagnostic.self, from: reader.diagnostic)

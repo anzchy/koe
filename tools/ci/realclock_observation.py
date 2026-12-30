@@ -9,6 +9,9 @@ import stat
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
+import time
 import subprocess
 
 PREFIX = b'KOE_REALCLOCK_WINDOW '
@@ -235,6 +238,137 @@ def read_snapshot(repo, summary, head, source):
         managed.close()
 
 
+# Local object inspection only. Header and metadata limits are independent of
+# message size. No author, signature, message or stderr reaches the projection.
+_COMMIT_HEADER_LIMIT = 64 * 1024
+_COMMIT_META_LIMIT = 128
+_COMMIT_TIMEOUT = 10
+_COMMIT_REAP_TIMEOUT = 2
+
+
+def _parse_commit_header(header):
+    if (type(header) is not bytes or len(header) > _COMMIT_HEADER_LIMIT
+            or not header.endswith(b'\n\n') or b'\0' in header):
+        raise Invalid()
+    lines = header[:-2].split(b'\n')
+    if not lines or re.fullmatch(rb'tree [a-f0-9]{40}', lines[0]) is None:
+        raise Invalid()
+    parents = []
+    metadata = False
+    previous = b'tree'
+    identities = set()
+    for line in lines[1:]:
+        if line.startswith(b' '):
+            # Folded signature/mergetag data is opaque, even if it says parent.
+            if previous in (b'tree', b'parent'):
+                raise Invalid()
+            continue
+        key, separator, value = line.partition(b' ')
+        if not separator or re.fullmatch(rb'[a-z][a-z0-9-]{0,63}', key) is None:
+            raise Invalid()
+        if key == b'parent':
+            if metadata or re.fullmatch(rb'[a-f0-9]{40}', value) is None:
+                raise Invalid()
+            parents.append(value.decode('ascii'))
+            if len(parents) > 2:
+                raise Invalid()
+        else:
+            metadata = True
+            if key == b'tree':
+                raise Invalid()
+            if key in (b'author', b'committer'):
+                if key in identities or not value:
+                    raise Invalid()
+                identities.add(key)
+        previous = key
+    if len(parents) != 2 or len(set(parents)) != 2 or identities != {b'author', b'committer'}:
+        raise Invalid()
+    return parents
+
+
+def _commit_parents(repo, head):
+    """Read exactly the requested original commit's raw header. --batch exposes
+    object ID/type/size without tag peeling; --no-replace-objects bypasses replace
+    refs. It does not traverse parents, so a depth-1 object works identically.
+    """
+    sha(head)
+    process = None
+    try:
+        process = subprocess.Popen(['git', '--no-replace-objects', '--no-optional-locks', '-C', str(repo),
+                                    'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        process.stdin.write((head + '\n').encode('ascii'))
+        process.stdin.close()  # one bounded request, no more batch commands
+        deadline = time.monotonic() + _COMMIT_TIMEOUT
+        budget = _COMMIT_HEADER_LIMIT + _COMMIT_META_LIMIT + 1
+        data = bytearray()
+        metadata = None
+        object_size = None
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise Invalid()
+                block = os.read(process.stdout.fileno(), min(4096, budget - len(data)))
+                if not block:
+                    raise Invalid()
+                data.extend(block)
+                if metadata is None:
+                    cut = data.find(b'\n')
+                    if cut < 0:
+                        if len(data) > _COMMIT_META_LIMIT:
+                            raise Invalid()
+                    else:
+                        if cut + 1 > _COMMIT_META_LIMIT:
+                            raise Invalid()
+                        metadata = bytes(data[:cut])
+                        match = re.fullmatch(rb'([a-f0-9]{40}) commit ([1-9][0-9]{0,11})', metadata)
+                        if match is None or match[1].decode('ascii') != head:
+                            raise Invalid()
+                        object_size = int(match[2])
+                        if object_size > 1024 * 1024 * 1024:
+                            raise Invalid()
+                        del data[:cut + 1]
+                        budget = _COMMIT_HEADER_LIMIT + 1
+                if metadata is not None:
+                    cut = data.find(b'\n\n')
+                    if cut >= 0:
+                        header = bytes(data[:cut + 2])
+                        if len(header) > object_size:
+                            raise Invalid()
+                        return _parse_commit_header(header)
+                    if len(data) > _COMMIT_HEADER_LIMIT:
+                        raise Invalid()
+                if len(data) >= budget:
+                    raise Invalid()
+    except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError):
+        raise Invalid() from None
+    finally:
+        if process is not None:
+            # Git may still be writing the unused message. End only this owned
+            # local cat-file PID, then reap it; no global process matching/signals.
+            cleanup_failed = False
+            try:
+                before_cleanup = process.poll()
+                if before_cleanup is None:
+                    process.kill()
+                code = process.wait(timeout=_COMMIT_REAP_TIMEOUT)
+                if code != 0 and not (before_cleanup is None and code == -signal.SIGKILL):
+                    cleanup_failed = True
+            except (OSError, subprocess.SubprocessError):
+                cleanup_failed = True
+            finally:
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            cleanup_failed = True
+            if cleanup_failed:
+                raise Invalid() from None
+
+
 def cli_binding(repo, head):
     """Ordinary CI: bind checkout and source to the actual checked Git object and
     the trusted Actions event. An absent/unsupported context never guesses a SHA.
@@ -242,11 +376,14 @@ def cli_binding(repo, head):
     """
     sha(head)
     def git(*args):
-        done = subprocess.run(['git', '--no-optional-locks', '-C', str(repo), *args],
-                              capture_output=True, timeout=10, check=False)
-        if done.returncode or len(done.stdout) > 256:
-            raise Invalid()
-        return done.stdout.decode('ascii', errors='strict').strip()
+        try:
+            done = subprocess.run(['git', '--no-replace-objects', '--no-optional-locks', '-C', str(repo), *args],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            if done.returncode or type(done.stdout) is not bytes or len(done.stdout) > 256:
+                raise Invalid()
+            return done.stdout.decode('ascii', errors='strict').strip()
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+            raise Invalid() from None
     if git('rev-parse', 'HEAD') != head or os.environ.get('GITHUB_SHA') != head:
         raise Invalid()
     event = os.environ.get('GITHUB_EVENT_NAME')
@@ -256,7 +393,5 @@ def cli_binding(repo, head):
         raise Invalid()
     # Do not read the event payload or arbitrary paths: a normal PR checkout is
     # the two-parent merge object. Its second parent is the source being tested.
-    parents = git('show', '-s', '--format=%P', head).split()
-    if len(parents) != 2:
-        raise Invalid()
+    parents = _commit_parents(repo, head)
     return sha(parents[1])

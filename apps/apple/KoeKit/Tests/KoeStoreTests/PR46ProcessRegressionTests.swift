@@ -6,7 +6,7 @@ import Testing
 import KoeStore
 
 private enum PR46HostSetup: Error { case helperNotBuilt, deadline }
-struct PR46HostResponse: Decodable {
+struct PR46HostResponse: Decodable, Sendable {
     let survived: Bool
     let sourceStarts: Int
     let incompleteParts: Int
@@ -25,9 +25,9 @@ struct PR46HostResponse: Decodable {
     let closedRootRejected: Bool?
     let ownedAudioSlotReused: Bool?
 }
-struct PR46HostExit {
+struct PR46HostExit: Sendable {
     let status: Int32
-    let reason: Process.TerminationReason
+    let reason: StoreParentReason
     let response: PR46HostResponse?
     let fixedSuccessOutput: Bool
     let emptyError: Bool
@@ -43,20 +43,16 @@ final class PR46HostFixture {
     }
     // Keep the newly owned child root as private RED evidence (including a
     // fatal Foundation diagnostic). Delegator may clean it explicitly later.
-    func run(_ scenario:String) throws -> PR46HostExit {
+    func run(_ scenario:String, isolation: isolated (any Actor)? = #isolation) async throws -> PR46HostExit {
         var repo=URL(fileURLWithPath:#filePath).deletingLastPathComponent()
         for _ in 0..<5 { repo.deleteLastPathComponent() }
         let executable=repo.appendingPathComponent(".koe-evidence/c2-pr46-r1-red/host/.build/debug/PR46Host")
         guard FileManager.default.isExecutableFile(atPath:executable.path) else { throw PR46HostSetup.helperNotBuilt }
-        let child=Process(),output=Pipe(),errors=Pipe(),ended=DispatchSemaphore(value:0)
-        child.executableURL=executable;child.arguments=[scenario,root.path]
-        child.standardOutput=output;child.standardError=errors
-        child.terminationHandler={ _ in ended.signal() }
-        try child.run();try output.fileHandleForWriting.close();try errors.fileHandleForWriting.close()
-        guard ended.wait(timeout:.now()+30) == .success else {
-            if child.isRunning { Darwin.kill(child.processIdentifier,SIGKILL) };throw PR46HostSetup.deadline
-        }
-        let stdout=output.fileHandleForReading.readDataToEndOfFile(),stderr=errors.fileHandleForReading.readDataToEndOfFile()
+        let launch = StoreParentLaunch(executable: executable,
+            arguments: [scenario,root.path], sandbox: root, seconds: 30)
+        defer { withExtendedLifetime(self) {} }
+        let observation = try await StoreParentProcessSupport.run(launch)
+        let stdout = observation.stdout, stderr = observation.stderr
         // Full raw failure diagnostics stay only in the owned synthetic root,
         // never rendered in assertion values/replies. A signal is actual product
         // failure; timeout/missing binary is separately a setup failure.
@@ -65,19 +61,19 @@ final class PR46HostFixture {
         let response=(try? Data(contentsOf:root.appendingPathComponent("result.json"))).flatMap { try? JSONDecoder().decode(PR46HostResponse.self,from:$0) }
         let receiptDirectory=repo.appendingPathComponent(".koe-evidence/c2-pr46-r1-red/root-child-receipts",isDirectory:true)
         try FileManager.default.createDirectory(at:receiptDirectory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        var receipt:[String:Any] = ["scenario":scenario,"fixture_root":root.path,"owned_child_pid":child.processIdentifier,"exit":child.terminationStatus,"termination_reason":child.terminationReason.rawValue]
+        var receipt:[String:Any] = ["scenario":scenario,"fixture_root":root.path,"owned_child_pid":observation.pid,"exit":observation.status,"termination_reason":(observation.reason == .exit ? Process.TerminationReason.exit.rawValue : Process.TerminationReason.uncaughtSignal.rawValue)]
         if let data=try? Data(contentsOf:root.appendingPathComponent("result.json")),let object=try? JSONSerialization.jsonObject(with:data) { receipt["facts"]=object }
         let receiptPath=receiptDirectory.appendingPathComponent(UUID().uuidString+".json")
         try JSONSerialization.data(withJSONObject:receipt,options:[.sortedKeys]).write(to:receiptPath,options:.withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:receiptPath.path)
-        return .init(status:child.terminationStatus,reason:child.terminationReason,response:response,
+        return .init(status:observation.status,reason:observation.reason,response:response,
             fixedSuccessOutput:stdout == Data("PR46_HOST_RESULT\n".utf8),emptyError:stderr.isEmpty)
     }
 }
 @Suite(.serialized) struct PR46ProcessRegressionTests {
     @Test(arguments:["managedCancel","managedBadFrame","managedStall","managedDisconnect"])
-    func F1ManagedPartialFailureSurvivesCleansIncompletePartAndSendsNoNextRequest(scenario:String) throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run(scenario)
+    func F1ManagedPartialFailureSurvivesCleansIncompletePartAndSendsNoNextRequest(scenario:String) async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run(scenario)
         let normalExit=result.status == 0 && result.reason == .exit
         #expect(normalExit)
         #expect(result.fixedSuccessOutput && result.emptyError)
@@ -87,21 +83,21 @@ final class PR46HostFixture {
         } else { Issue.record("F1 child did not survive to its fact report") }
     }
     @Test(arguments:["nilCancel","nilBadFrame","nilStall","nilDisconnect"])
-    func F1NilPersistencePartialFailureRemainsAPositiveControl(scenario:String) throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run(scenario)
+    func F1NilPersistencePartialFailureRemainsAPositiveControl(scenario:String) async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run(scenario)
         #expect(result.status == 0 && result.reason == .exit && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response)
         #expect(data.survived && data.incompleteParts == 0 && data.formalFiles == 0 && data.sourceStarts == 1)
     }
-    @Test func F1CompleteManagedTransferStillSurvivesTheSameHostHarness() throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run("complete")
+    @Test func F1CompleteManagedTransferStillSurvivesTheSameHostHarness() async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run("complete")
         #expect(result.status == 0 && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response)
         #expect(data.survived && data.registered && data.formalFiles == 1)
     }
     @Test(arguments:["fdPublish","fdReuse"])
-    func F4_M3TerminalOwnedDescriptorAndPermitLifetimesRemainBoundedIncludingShutdown(scenario:String) throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run(scenario)
+    func F4_M3TerminalOwnedDescriptorAndPermitLifetimesRemainBoundedIncludingShutdown(scenario:String) async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run(scenario)
         #expect(result.status == 0 && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response),base=try #require(data.directoryBaseline)
         #expect(data.sourceStarts == 12 && data.directorySamples.count == 12)
@@ -118,16 +114,16 @@ final class PR46HostFixture {
             #expect((data.originalAfterShutdown ?? Int.max) <= old+2)
         }
     }
-    @Test func F4_M3OwnedCounterAndWeakLifetimeMeasurementHaveAnIndependentARCControl() throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run("lifetimeControl")
+    @Test func F4_M3OwnedCounterAndWeakLifetimeMeasurementHaveAnIndependentARCControl() async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run("lifetimeControl")
         #expect(result.status == 0 && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response),base=try #require(data.directoryBaseline)
         #expect(data.directorySamples.count == 12 && data.directorySamples.allSatisfy { $0 == base+1 })
         #expect(data.liveDirectorySamples.allSatisfy { $0 == 0 })
         #expect(data.directoryAfterShutdown == base && data.liveAfterShutdown == 0)
     }
-    @Test func M2ClosedLeaseRejectsInspectionEvenAfterItsAudioFDNumberIsSafelyReused() throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run("closedReusedRoot")
+    @Test func M2ClosedLeaseRejectsInspectionEvenAfterItsAudioFDNumberIsSafelyReused() async throws {
+        let fixture=try PR46HostFixture(),result=try await fixture.run("closedReusedRoot")
         #expect(result.status == 0 && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response)
         #expect(data.closedRootRejected == true && data.ownedAudioSlotReused == true)
@@ -135,7 +131,7 @@ final class PR46HostFixture {
         // in-flight validate-return/fstatat gap. That exact gap needs a seam.
     }
     @Test func F5_M1ActualIndependentReopenRecoveryIsMarkedRecovered() async throws {
-        let fixture=try PR46HostFixture(),result=try fixture.run("publishWithoutCommit")
+        let fixture=try PR46HostFixture(),result=try await fixture.run("publishWithoutCommit")
         #expect(result.status == 0 && result.fixedSuccessOutput && result.emptyError)
         let data=try #require(result.response),id=try #require(data.libraryID),operation=try #require(data.operationID)
         #expect(data.formalFiles == 1 && !data.registered && data.sourceStarts == 1)

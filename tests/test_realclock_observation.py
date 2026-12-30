@@ -173,7 +173,16 @@ class RealClockStandardEntryTests(unittest.TestCase):
             def result(argv, **kwargs):
                 value = HEAD if 'rev-parse' in argv else 'b'*40 + ' ' + SOURCE
                 return subprocess.CompletedProcess(argv, 0, (value + '\n').encode(), b'')
-            with mock.patch.object(observation.subprocess, 'run', side_effect=result):
+            actual_popen = subprocess.Popen
+            def raw_commit(argv, **kwargs):
+                header = ('tree ' + 'c'*40 + '\nparent ' + 'b'*40 + '\nparent ' + SOURCE +
+                          '\nauthor Synthetic <synthetic@example.invalid> 1 +0000\n' +
+                          'committer Synthetic <synthetic@example.invalid> 1 +0000\n\nfixture\n').encode()
+                payload = (HEAD + ' commit ' + str(len(header)) + '\n').encode() + header + b'\n'
+                return actual_popen([sys.executable, '-c',
+                    'import sys;sys.stdin.buffer.read();sys.stdout.buffer.write(' + repr(payload) + ')'], **kwargs)
+            with mock.patch.object(observation.subprocess, 'run', side_effect=result), \
+                    mock.patch.object(observation.subprocess, 'Popen', side_effect=raw_commit):
                 self.assertEqual(observation.cli_binding(Path(temp), HEAD), SOURCE)
                 with self.assertRaises(observation.Invalid): observation.cli_binding(Path(temp), SOURCE)
 
