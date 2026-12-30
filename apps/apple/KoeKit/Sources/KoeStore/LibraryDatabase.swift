@@ -81,7 +81,7 @@ final class LibraryDatabase: @unchecked Sendable {
         guard let initial = try Row.fetchOne(db, sql: "SELECT owner, sequence FROM migration_registrations WHERE identifier='c1.initial.v1'") else { throw StoreIssue.storageUnavailable }
         let owner: String = initial["owner"], sequence: Int64 = initial["sequence"]
         guard owner == "C1", sequence == 1 else { throw StoreIssue.storageUnavailable }
-        try checkBusinessHeader(db, catalog: catalog ?? businessMigrations)
+        try checkBusinessHeader(db, catalog: catalog ?? knownBusinessMigrations)
     }
     private func load(_ db: Database, predicate: String, arguments: StatementArguments) throws -> RegisteredRecording? {
         guard let row = try Row.fetchOne(db, sql: """
@@ -239,8 +239,16 @@ struct LibraryBusinessMigration: Sendable {
     let validate: @Sendable (Database) throws -> Void
 }
 extension LibraryDatabase {
+    // Preserve the installed prefix of the existing C2/C5 feature entry points.
     static var businessMigrations: [LibraryBusinessMigration] { [.downloadRegistration, .retentionObservations] }
+    // Known is validation authority, NOT an instruction to install every feature.
+    // The real, compiled C4 DDL follows C1/C2/C5 at this integration checkpoint.
+    static var knownBusinessMigrations: [LibraryBusinessMigration] {
+        businessMigrations + [.taskJournal(sequence: 4)]
+    }
     func ensureBusinessMigrations() throws { try applyBusinessMigrations(Self.businessMigrations) }
+    // Called explicitly by C4's Store-owned prepare, never by library open/C5.
+    func ensureTaskJournalMigrations() throws { try applyBusinessMigrations(Self.knownBusinessMigrations) }
     func applyBusinessMigrations(_ catalog: [LibraryBusinessMigration]) throws {
         try queue.write { db in
             try root.validate()
@@ -298,21 +306,58 @@ extension LibraryDatabase {
             throw StoreIssue.operationConflict
         }
     }
+    // Tables without an applied entry are not an enabled feature. Reject that
+    // drift rather than silently recreating/misclassifying a deleted ledger.
+    private static func checkUninstalledTaskJournal(_ db: Database) throws {
+        for table in C4TaskJournalSchema.tables {
+            guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?",
+                                   arguments: [table.name]) == 0 else { throw StoreIssue.storageUnavailable }
+        }
+    }
     private static func checkBusinessHeader(_ db: Database, catalog: [LibraryBusinessMigration]) throws {
-        guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='business_migrations'") == 1 else { return }
+        guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='business_migrations'") == 1 else {
+            try checkUninstalledTaskJournal(db)
+            return
+        }
         try validateCatalog(catalog)
+        let known = knownBusinessMigrations
+        try validateCatalog(known)
         let rows = try Row.fetchAll(db, sql: "SELECT * FROM business_migrations ORDER BY sequence")
         guard !rows.isEmpty else { throw StoreIssue.storageUnavailable }
-        if rows.count > catalog.count + 1 { throw StoreIssue.unsupportedVersion }
+        if rows.count > max(catalog.count, known.count) + 1 { throw StoreIssue.unsupportedVersion }
+        if !rows.contains(where: { (row: Row) in
+            let identifier: String = row["identifier"]
+            return identifier == C4TaskJournalSchema.identifier
+        }) { try checkUninstalledTaskJournal(db) }
         for (index, row) in rows.enumerated() {
             let sequence: Int64 = row["sequence"]
             guard sequence == Int64(index + 1) else { throw StoreIssue.storageUnavailable }
             if index == 0 {
                 try matchMigration(row, registration: .init(identifier: "c1.initial.v1", owner: "C1", sequence: 1), checksum: initialBusinessChecksum)
             } else {
-                let entry = catalog[index - 1]
+                let identifier: String = row["identifier"]
+                // A shorter feature installation cannot stop validation of an
+                // already-installed known successor. Explicit internal catalogs
+                // may still exercise synthetic migrations, as before; they cannot
+                // override validation of a production identifier.
+                guard let entry = known.first(where: { $0.registration.identifier == identifier })
+                        ?? catalog.first(where: { $0.registration.identifier == identifier }) else {
+                    throw StoreIssue.unsupportedVersion
+                }
                 try matchMigration(row, registration: entry.registration, checksum: entry.checksum)
                 try entry.validate(db)
+            }
+            // Applied metadata must agree with its declaration as well. Unapplied
+            // declarations remain declarations, not installed future versions.
+            let identifier: String = row["identifier"], owner: String = row["owner"]
+            let declared = try Row.fetchAll(db,
+                sql: "SELECT identifier, owner, sequence FROM migration_registrations WHERE identifier=? OR sequence=?",
+                arguments: [identifier, sequence])
+            guard declared.count == 1 else { throw StoreIssue.operationConflict }
+            let declaredID: String = declared[0]["identifier"], declaredOwner: String = declared[0]["owner"]
+            let declaredSequence: Int64 = declared[0]["sequence"]
+            guard declaredID == identifier, declaredOwner == owner, declaredSequence == sequence else {
+                throw StoreIssue.operationConflict
             }
         }
     }

@@ -4,6 +4,18 @@ import GRDB
 import KoeProtocol
 import KoeDownload
 
+// A point-in-time local observation, never a publication/retry/deletion permit.
+// A nil retainedUnpublished means unknown (or already registered), NOT absent or
+// safe to send. These snapshots are not persisted authorization or live handles.
+public struct DownloadRegistrationRetainedUnpublishedPart: Sendable {
+    public let part: ManagedRelativePath
+    public let object: DownloadFileObjectIdentity
+}
+public struct DownloadRegistrationLocalReview: Sendable {
+    public let resolution: DownloadRegistrationResolution?
+    public let retainedUnpublished: DownloadRegistrationRetainedUnpublishedPart?
+}
+
 // Storage operations only: no publication, cleanup, card I/O, queue advancement,
 // or choice of the later transport-side synchronous/asynchronous hook signature.
 public struct DownloadRegistrationHandoff: Sendable {
@@ -31,6 +43,11 @@ public struct DownloadRegistrationHandoff: Sendable {
         try await library.withValidatedDatabase { db in
             return try db.downloadResolution(operation)
         }
+    }
+    // Unlike reconcile(), this never changes state, installs schema, registers,
+    // publishes, deletes, emits completion, or restores an old authorization.
+    public func localReview(for operation: OperationID) async throws -> DownloadRegistrationLocalReview {
+        try await library.withValidatedDatabase { db in try db.downloadLocalReview(operation) }
     }
     // Normal completion is scoped to exactly one bound operation. Only explicit
     // reopen recovery scans historical handoffs and records recovered=true.
@@ -275,6 +292,34 @@ extension LibraryDatabase {
                 default: throw StoreIssue.invalidCompleteFile
                 }
             default: return nil
+            }
+        }
+    }
+    func downloadLocalReview(_ operation: OperationID) throws -> DownloadRegistrationLocalReview {
+        try validatedRead { db in
+            guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1,
+                  let current = try storedDownload(operation, db: db) else {
+                return DownloadRegistrationLocalReview(resolution: nil, retainedUnpublished: nil)
+            }
+            // The existing committed lookup/identity checks remain authoritative.
+            let resolution = try resolutionValue(current, db: db)
+            guard resolution.state != .registered,
+                  current.state == .receiptDurable || current.state == .pendingReview,
+                  let receipt = current.receipt else {
+                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil)
+            }
+            do {
+                // Reuse C2's exact receipt/object/length/digest/Ogg/root checks,
+                // including target absence and sole retained name. No second
+                // receipt decoder or filesystem validation authority is created.
+                let inspected = try inspectDownloadPart(receipt, unpublished: true)
+                try inspected.validate()
+                return DownloadRegistrationLocalReview(resolution: resolution,
+                    retainedUnpublished: .init(part: receipt.part, object: receipt.partObject))
+            } catch {
+                // Missing part, unexpected target/alias, drift or unavailable
+                // evidence cannot become a positive unpublished observation.
+                return DownloadRegistrationLocalReview(resolution: resolution, retainedUnpublished: nil)
             }
         }
     }
