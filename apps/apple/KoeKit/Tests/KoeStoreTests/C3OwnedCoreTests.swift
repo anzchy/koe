@@ -97,7 +97,8 @@ private func c3OwnedRequest(_ selection: ListingSelection) -> DownloadRequest {
 private func c3OwnedDownload(_ context: C3OwnedContext, selection: ListingSelection, bytes: Data) async throws -> DownloadReport {
     let policy = DownloadRegistrationPolicy(library: context.library, selection: selection, sessions: context.sessions, lists: context.listing)
     let source = PR46Source(bytes: bytes, traffic: context.traffic)
-    let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: context.library.root).audioDirectory), managedPolicy: policy)
+    let managedRoot = await context.library.root
+    let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: LibraryLayout(root: managedRoot).audioDirectory), managedPolicy: policy)
     do {
         let item = try await queue.enqueue(c3OwnedRequest(selection)), events = await queue.events(for: item)
         try await queue.start()
