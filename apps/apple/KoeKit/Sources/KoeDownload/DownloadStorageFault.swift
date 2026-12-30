@@ -32,10 +32,11 @@ public enum DownloadStorageFaultCause: String, Codable, Equatable, Sendable {
     }
 }
 // Space to keep free beyond the audio itself for one download's library writes.
-// An engineering allowance, not a capacity guarantee: the first download of a new
-// library was measured at 122,880 allocated bytes (database plus live rollback
-// journal, APFS, 4 KiB pages), and stored evidence may be much larger than that
-// sample. Other writers can still consume the space after any check.
+// An engineering allowance, not a capacity guarantee. For the first download of a
+// new library, 122,880 bytes was the largest growth seen at discrete observation
+// points (state files, APFS, 4 KiB pages): a lower bound of the real peak, which
+// was not measured. Stored evidence may be much larger than that sample, and
+// other writers can still consume the space after any check.
 public enum DownloadStorageAllowance { public static let stateWriteBytes: UInt64 = 1_048_576 }
 
 // Lets another module's closed error type say whether it is about storage at all.
