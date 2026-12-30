@@ -42,6 +42,13 @@ public protocol CandidateInventory: Sendable {
     func copies() async throws -> [CandidateCopy]
 }
 
+// Additive C3 seam: selected metadata and current verified source, not an ID.
+// A pending selected target must throw; omitting it as .none would authorize a
+// new download. Whole-inventory implementations remain source-compatible.
+public protocol TargetedCandidateInventory: CandidateInventory {
+    func copies(for entry: RecordingEntry, source: IdentityEvidence) async throws -> [CandidateCopy]
+}
+
 public struct SuppliedCandidateInventory: CandidateInventory {
     private let values: [CandidateCopy]
     public init(_ values: [CandidateCopy] = []) { self.values = values }

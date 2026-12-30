@@ -257,23 +257,33 @@ final class LibraryDatabase: @unchecked Sendable {
     func inspectDownloadPart(_ receipt: DownloadPublicationReceipt, unpublished: Bool) throws -> LibraryInspectedFile {
         try root.inspectDownloadReceipt(receipt, published: false, requireUnpublished: unpublished)
     }
-    func inspectDownloadPublished(_ receipt: DownloadPublicationReceipt) throws -> LibraryInspectedFile {
-        try root.inspectDownloadReceipt(receipt, published: true, requireUnpublished: false)
+    func inspectDownloadPublished(_ receipt: DownloadPublicationReceipt, cooperateWithCancellation: Bool = false) throws -> LibraryInspectedFile {
+        try root.inspectDownloadReceipt(receipt, published: true, requireUnpublished: false, cooperateWithCancellation: cooperateWithCancellation)
     }
-    func inspectExistingDownloadCopy(_ copy: LibraryCopy) throws -> LibraryCopyInspection {
-        try root.inspectExistingDownloadCopy(copy)
+    func inspectExistingDownloadCopy(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryCopyInspection {
+        try root.inspectExistingDownloadCopy(copy, cooperateWithCancellation: cooperateWithCancellation)
     }
     func candidates(_ source: RecordingSource) throws -> [LibraryCandidate] {
-        try read { db in
+        try candidateRows(serial: source.verifiedSerial, name: source.originalName,
+                          times: (source.recordedTime, source.recordedTime), bytes: source.byteCount,
+                          cooperateWithCancellation: false)
+    }
+    // Internal value-only query seam. Keeping C3's target DTO out of this
+    // central file lets the sole owner integrate independent C4 DDL separately.
+    func candidateRows(serial: String, name: String, times: (String, String), bytes: UInt64,
+                               cooperateWithCancellation: Bool) throws -> [LibraryCandidate] {
+        if cooperateWithCancellation { try Task.checkCancellation() }
+        return try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.recording_id, c.copy_id, max(o.rowid) AS last_operation
                 FROM local_copies c JOIN recording_sources s ON s.source_id=c.source_id
                 JOIN registration_operations o ON o.copy_id=c.copy_id
-                WHERE s.verified_serial=? AND s.original_name=? AND s.recorded_time=? AND s.byte_count=?
+                WHERE s.verified_serial=? AND s.original_name=? AND s.recorded_time IN (?,?) AND s.byte_count=?
                 GROUP BY c.recording_id, c.copy_id ORDER BY c.copy_id
-                """, arguments: [source.verifiedSerial, source.originalName, source.recordedTime, Int64(source.byteCount)])
+                """, arguments: [serial, name, times.0, times.1, Int64(bytes)])
             return try rows.map { row in
+                if cooperateWithCancellation { try Task.checkCancellation() }
                 let operation: Int64 = row["last_operation"]
                 guard let value = try load(db, predicate: "o.rowid=?", arguments: [operation]) else { throw StoreIssue.storageUnavailable }
                 // C1 returns durable attribution, not a C3 full-health recheck.
