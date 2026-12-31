@@ -1,11 +1,14 @@
 import Foundation
 import Testing
 import KoeDownload
-import KoeTestSupport
+@testable import KoeTestSupport
 
 struct DownloadTestTimeout: Error {}
-func downloadEventually(timeout: Duration = .seconds(5), _ condition: @escaping @Sendable () async -> Bool) async throws {
+func downloadEventually(timeout: Duration = .seconds(5), attribution: (@Sendable (UInt64?, UInt64?) -> Void)? = nil, _ condition: @escaping @Sendable () async -> Bool) async throws {
+    let armLo = attribution == nil ? nil : CIAttributionProbe.rawTick()
     let deadline = ContinuousClock.now.advanced(by: timeout)
+    let armHi = attribution == nil ? nil : CIAttributionProbe.rawTick()
+    attribution?(armLo, armHi)
     while !(await condition()) {
         if ContinuousClock.now >= deadline { throw DownloadTestTimeout() }
         try await ContinuousClock().sleep(for: .milliseconds(1))

@@ -34,14 +34,26 @@ public final class TimerDiagnosticRecorder: Sendable {
     private struct State { var events: [TimerDiagnosticEvent] = []; var dropped = 0 }
     private let state = Mutex(State())
     private let start = ContinuousClock.now
-    public init() {}
+    private let attribution: Bool
+    public init() { attribution = false }
+    // Internal test hook; ordinary public callers stay disabled.
+    init(attribution: Bool) { self.attribution = attribution }
     /// The same time base as the events.
     public func now() -> Duration { start.duration(to: .now) }
     public func record(_ stage: TimerDiagnosticStage, logical: Duration? = nil) {
-        state.withLock {
+        let probe = attribution ? CIAttributionProbe.begin(stage == .sleepEntered ? .recorderSleep : .recorderOther, kind: .recorder) : nil
+        let stamps: (UInt64?, UInt64?) = state.withLock {
+            let acquired = probe == nil ? nil : CIAttributionProbe.rawTick()
             // Stamped inside the lock, so order and time always agree.
             let event = TimerDiagnosticEvent(stage: stage, logical: logical, real: start.duration(to: .now))
+            let stamp = probe == nil ? nil : CIAttributionProbe.rawTick()
             if $0.events.count < Self.capacity { $0.events.append(event) } else { $0.dropped += 1 }
+            return (acquired, stamp)
+        }
+        // Sink only after the original Mutex released; inside it only scalar
+        // clock reads were added, never collector locking/encoding/allocation.
+        if probe != nil {
+            CIAttributionProbe.recorderReturned(probe, acquired: stamps.0, stamp: stamps.1, returned: CIAttributionProbe.rawTick())
         }
     }
     public func snapshot(ending boundary: TimerDiagnosticStage) -> TimerDiagnosticSnapshot {

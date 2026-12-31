@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import KoeDownload
-import KoeTestSupport
+@testable import KoeTestSupport
 
 // Controls for issue #60. They describe behaviour that is already correct, so
 // they are expected to pass; none of them is a reproduction of the CI failure.
@@ -186,9 +186,10 @@ import KoeTestSupport
     }
 
     @Test func realClockFiresWithoutAnyManualAdvance() async throws {
+        CIAttributionProbe.prepare() // own cold observer bootstrap before queue/timer/watchdog work
         let root = downloadPrivateRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = DownloadScriptedSource(), recorder = TimerDiagnosticRecorder(), limit = Duration.milliseconds(50)
+        let source = DownloadScriptedSource(), recorder = TimerDiagnosticRecorder(attribution: CIAttributionProbe.isEnabled), limit = Duration.milliseconds(50)
         let queue = DownloadQueue(source: TimerDiagnosticSource(source, recorder: recorder), directory: try DownloadDirectory(root: root),
                                   clock: TimerDiagnosticClock(MonotonicDownloadClock(), recorder: recorder),
                                   timing: DownloadTiming(stalledAfter: limit))
@@ -196,14 +197,35 @@ import KoeTestSupport
         try await queue.start()
         recorder.record(.waitStarted)
         do {
-            try await downloadEventually { await queue.report(for: id) != nil }
+            let attributionHook: (@Sendable (UInt64?, UInt64?) -> Void)?
+            if CIAttributionProbe.isEnabled {
+                attributionHook = { (low: UInt64?, high: UInt64?) in
+                    CIAttributionProbe.arm(low: low, high: high)
+                }
+            } else {
+                attributionHook = nil
+            }
+            try await downloadEventually(attribution: attributionHook) {
+                await queue.report(for: id) != nil
+            }
         } catch {
+            let attributionEdge = CIAttributionProbe.freeze()
             let snapshot = recorder.snapshot(ending: .waitFailed)
-            RealClockObservationWindow(snapshot, outcome: error is DownloadTestTimeout ? .watchdog : .otherError).publish()
+            let window = RealClockObservationWindow(snapshot, outcome: error is DownloadTestTimeout ? .watchdog : .otherError)
+            if let payload = try? window.encoded() {
+                CIAttributionProbe.bind(attributionEdge, payload: payload, outcome: window.outcome.rawValue)
+                window.publish(encoded: payload)
+            }
             throw error
         }
+        let attributionEdge = CIAttributionProbe.freeze()
         let observation = RealClockObservationWindow(recorder.snapshot(ending: .waitPassed), outcome: .passed)
-        if timerDiagnosticSeconds > 0 { observation.publish() }
+        if timerDiagnosticSeconds > 0 || attributionEdge != nil {
+            if let payload = try? observation.encoded() {
+                CIAttributionProbe.bind(attributionEdge, payload: payload, outcome: observation.outcome.rawValue)
+                observation.publish(encoded: payload)
+            }
+        }
         #expect(await queue.failureHistory(for: id) == [.stalled])
         #expect(await source.attempts().count == 1)
         let entered = try #require(recorder.events.first { $0.stage == .sleepEntered })
