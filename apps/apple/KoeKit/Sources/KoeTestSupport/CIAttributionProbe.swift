@@ -174,7 +174,12 @@ fileprivate final class CIAttributionSession: @unchecked Sendable {
     private let lock = NSLock()
     private var slots = [CIAttributionSlot](repeating: .init(), count: CIAttributionSession.capacity)
     private var count = 0
-    private var armLo: UInt64?, armHi: UInt64?
+    // Independent single publication: unset -> publishing -> ready. Freeze
+    // seals any state. Internal zero storage is NEVER exposed as a timestamp.
+    private static let armUnset: UInt8 = 0, armPublishing: UInt8 = 1
+    private static let armReady: UInt8 = 2, armSealed: UInt8 = 3
+    private let armState = Atomic<UInt8>(CIAttributionSession.armUnset)
+    private let armLow = Atomic<UInt64>(0), armHigh = Atomic<UInt64>(0)
     private let labels = CIAttributionLabel.allCases.map { _ in CIAttributionLabelCounter() }
     private let requested = CIAttributionCounter(), finished = CIAttributionCounter()
     private let lockDropped = CIAttributionCounter(), fullDropped = CIAttributionCounter(), finishDropped = CIAttributionCounter()
@@ -267,10 +272,29 @@ fileprivate final class CIAttributionSession: @unchecked Sendable {
     func arm(low: UInt64?, high: UInt64?) {
         guard ownsProcess(), !frozen.load(ordering: .acquiring) else { return }
         active.add(); defer { active.leave() }
-        guard lock.try() else { lockDropped.add(); return }; defer { lock.unlock() }
-        guard !frozen.load(ordering: .acquiring), armLo == nil, armHi == nil,
-              let low, let high, high >= low else { return }
-        armLo = low; armHi = high
+        // Keep the original non-nil ordered-pair acceptance predicate. Later
+        // calls never overwrite the first accepted pair; no duplicate flag or
+        // new loss/clock-counter meaning is introduced. Unsupported zero ticks
+        // are never exposed by the frozen reader below.
+        guard !frozen.load(ordering: .acquiring), let low, let high,
+              high >= low else { return }
+        guard armState.compareExchange(expected: Self.armUnset, desired: Self.armPublishing,
+            ordering: .acquiringAndReleasing).exchanged else { return }
+        guard !frozen.load(ordering: .acquiring) else { return }
+        armLow.store(low, ordering: .relaxed)
+        armHigh.store(high, ordering: .relaxed)
+        // Single attempt: if freeze sealed publishing, no late ready or retry.
+        _ = armState.compareExchange(expected: Self.armPublishing, desired: Self.armReady,
+            ordering: .acquiringAndReleasing)
+    }
+    private func sealArm() -> (low: UInt64?, high: UInt64?) {
+        let prior = armState.exchange(Self.armSealed, ordering: .acquiringAndReleasing)
+        guard prior == Self.armReady else { return (nil, nil) }
+        // Acquire observes release after BOTH relaxed stores. No publisher can
+        // change this pair once sealed; unset/publishing is honest unavailable.
+        let low = armLow.load(ordering: .relaxed), high = armHigh.load(ordering: .relaxed)
+        guard low > 0, low <= high else { return (nil, nil) }
+        return (low, high)
     }
     private func metrics() -> CIAttributionMetrics {
         let counters = [requested, finished, lockDropped, fullDropped, finishDropped, afterFreeze, clockFailures, observerCalls, observerTicks, active]
@@ -285,8 +309,9 @@ fileprivate final class CIAttributionSession: @unchecked Sendable {
     func cut(at tick: UInt64) -> CIAttributionEdge? {
         guard ownsProcess(), frozen.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else { return nil }
         let writers = active.read()
+        let arm = sealArm() // no ring lock and no wait for a publishing arm
         guard lock.try() else { return .init(session: self, snapshot: nil, tick: tick, active: writers, metrics: metrics()) }
-        let snapshot = CIAttributionSnapshot(slots: slots, count: count, armLo: armLo, armHi: armHi)
+        let snapshot = CIAttributionSnapshot(slots: slots, count: count, armLo: arm.low, armHi: arm.high)
         let frozenMetrics = metrics()
         lock.unlock()
         return .init(session: self, snapshot: snapshot, tick: tick, active: writers, metrics: frozenMetrics)
