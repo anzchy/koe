@@ -64,6 +64,23 @@ import KoeStore
         #expect(try fixture.traffic() == traffic)
     }
 
+    @Test func killedPublisherPartAllowsColdRetryThroughThePersistentInventory() async throws {
+        await C4ColdProcessDriver.performIfRequested()
+        let fixture = try C4ProcessFixture()
+        _ = try await C4ProcessChild.produceAndKill(fixture, at: .publishing)
+        let before = try await history(fixture), files = try fixture.audio()
+        let old = try #require(before.items[1].attempts.last)
+        let result = try await C4ColdProcessDriver.run(request(fixture, previous: old.id, action: .persistentRetry), fixture: fixture)
+        #expect(result.issue == nil && result.saved && result.registered)
+        #expect(result.initialBytes == [0] && result.sourceBegins == 1)
+        let after = try #require(result.history)
+        #expect(after.items[0] == before.items[0] && after.items[2] == before.items[2])
+        #expect(after.items[1].attempts.first == old)
+        #expect(after.items[1].attempts.map(\.ordinal) == [1, 2])
+        let currentFiles = try fixture.audio()
+        for (name, value) in files { #expect(currentFiles[name] == value) }
+    }
+
     @Test func noNewAuthorizationReopensOnlyHistoryWithZeroRequests() async throws {
         await C4ColdProcessDriver.performIfRequested()
         let fixture = try C4ProcessFixture()

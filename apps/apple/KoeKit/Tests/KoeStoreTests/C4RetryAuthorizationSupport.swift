@@ -110,7 +110,25 @@ struct C4RetryOld: Sendable {
         guard refreshed.isDownloadReady else { throw PR46SetupFailure.incompleteControl }
         return try await fixture.listing.prepareSelection(refreshed.snapshot.entries[index])
     }
+    func currentAttempt() async throws -> AttemptID {
+        let history = try await TaskJournalStore(library: fixture.library).history(for: batch)
+        guard let id = history?.items.first(where: { $0.id == stable })?.currentAttemptID else { throw PR46SetupFailure.incompleteControl }
+        return id
+    }
+    // The actual persistent C3 inventory, unlike fresh()'s supplied empty list.
+    func persistentListing() async throws -> RecordingListing {
+        let f = fixture
+        let listing = RecordingListing(sessions: f.sessions, adapter: PR46ListWire(entries: f.choices.map(\.entry), traffic: f.traffic),
+            inventory: c4RetryInventory(library: f.library, batch: batch, item: stable, replacing: try await currentAttempt()))
+        guard try await f.listing.refresh().isDownloadReady,
+              try await listing.refresh().isDownloadReady else { throw PR46SetupFailure.incompleteControl }
+        return listing
+    }
     func cleanup() async { await queue.shutdown(); await fixture.cleanup() }
+}
+
+func c4RetryInventory(library: KoeLibrary, batch: BatchID, item: ItemID, replacing: AttemptID) -> LibraryCandidateInventory {
+    LibraryCandidateInventory(library: library, retrying: .init(batchID: batch, itemID: item, replacing: replacing))
 }
 
 struct C4RetryNew: Sendable {
@@ -119,17 +137,20 @@ struct C4RetryNew: Sendable {
     let source: C4RetrySource
     let runtime: UUID
     let approval: TaskJournalQueueApproval
-    static func make(_ old: C4RetryOld, selection: ListingSelection) async throws -> Self {
+    static func make(_ old: C4RetryOld, selection: ListingSelection, stopPublication: Bool = false) async throws -> Self {
         let f = old.fixture
         let source = C4RetrySource(f, selections: [selection], stable: old.stable)
         let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library), batchID: old.batch)
-        let policy = DownloadRegistrationPolicy(library: f.library, selection: selection, sessions: f.sessions, lists: f.listing, batchID: old.batch, mode: .manualRetry)
+        let base = DownloadRegistrationPolicy(library: f.library, selection: selection, sessions: f.sessions, lists: f.listing, batchID: old.batch, mode: .manualRetry)
+        let policy: any ManagedDownloadPolicy
+        if stopPublication { policy = C4RetryPublicationStop(base, name: selection.entry.originalName) } else { policy = base }
         let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: f.audio), clock: PR46Clock(), managedPolicy: policy, lifecycleJournal: journal)
         let request = DownloadRequest(session: selection.session, entry: selection.entry, candidate: selection.candidate, forceDownload: selection.forceDownload)
         let runtime = try await queue.enqueue(request), snapshot = await queue.snapshot()
         let approval = try TaskJournalQueueApproval(queued: snapshot.items[0], selection: selection, stableItemID: old.stable, mode: .manualRetry)
         return .init(queue: queue, journal: journal, source: source, runtime: runtime, approval: approval)
     }
+    func authorize(after previous: C4RetryNew) async throws { try await journal.authorizeRetry(from: previous.queue, item: previous.runtime, approval: approval) }
     func authorize(_ old: C4RetryOld) async throws { try await journal.authorizeRetry(from: old.queue, item: old.runtime, approval: approval) }
     func run() async throws -> DownloadReport {
         let stream = await queue.events(for: runtime)

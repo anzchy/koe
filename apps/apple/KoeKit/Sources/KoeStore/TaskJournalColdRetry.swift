@@ -12,6 +12,16 @@ struct TaskJournalColdReference: Sendable {
     let sequence: UInt64
     let operation: OperationID?
 }
+/// Names the attempt a user asked to replace. It selects what to review again;
+/// it is not evidence, authorization or a permit to send anything.
+public struct TaskJournalRetryScope: Sendable {
+    public let batchID: BatchID
+    public let itemID: ItemID
+    public let replacing: AttemptID
+    public init(batchID: BatchID, itemID: ItemID, replacing: AttemptID) {
+        self.batchID = batchID; self.itemID = itemID; self.replacing = replacing
+    }
+}
 public struct TaskJournalColdCommit: Sendable {
     public let item: ItemID
     public let previous: AttemptID
@@ -20,6 +30,24 @@ public struct TaskJournalColdCommit: Sendable {
 }
 
 extension LibraryDatabase {
+    // This item's attempts whose complete part C2 proves, right now, to be
+    // unpublished. Any mismatch excludes nothing, so C3 keeps blocking.
+    func taskJournalRetainedAttempts(_ scope: TaskJournalRetryScope, target: LibraryCandidateTarget, library: LibraryID) throws -> Set<AttemptID> {
+        guard let item = try taskJournalHistory(scope.batchID, library: library)?.items.first(where: { $0.id == scope.itemID }),
+              item.currentAttemptID == scope.replacing,
+              item.source == TaskJournalSource(verifiedSerial: target.verifiedSerial, originalName: target.originalName,
+                                               recordedTime: target.normalizedRecordedTime, byteCount: target.byteCount) else { return [] }
+        var retained = Set<AttemptID>()
+        for attempt in item.attempts {
+            try Task.checkCancellation()
+            guard case .bound(let intent, let review) = try downloadAttemptReview(attempt.id),
+                  intent.libraryID == library, intent.batchID == scope.batchID, intent.attemptID == attempt.id,
+                  attempt.operationID == nil || attempt.operationID == intent.operationID,
+                  review.retainedUnpublished != nil else { continue }
+            retained.insert(attempt.id)
+        }
+        return retained
+    }
     func taskJournalColdReference(_ batch: BatchID, item: TaskJournalItemSeed, replacing: AttemptID,
                                   library: LibraryID) throws -> TaskJournalColdReference {
         guard let history = try taskJournalHistory(batch, library: library),

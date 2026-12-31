@@ -1,7 +1,10 @@
 #if os(macOS)
 import Foundation
+import Darwin
 import Testing
 import KoeDownload
+import KoeProtocol
+import KoeSession
 import KoeStore
 
 @Suite(.serialized) struct C4RetryAuthorizationTests {
@@ -167,6 +170,99 @@ import KoeStore
             #expect(await next.source.counts().1.isEmpty)
         }
         await next.queue.shutdown(); await old.cleanup()
+    }
+
+    // Expectation fixed by ticket 39: an established unpublished part must not
+    // block a fresh explicit selection when the inventory is the persistent one.
+    private func choose(_ listing: RecordingListing, _ entry: RecordingEntry) async -> (ListingSelection?, ListingFailure?) {
+        do { return (try await listing.prepareSelection(entry), nil) }
+        catch { return (nil, error as? ListingFailure) }
+    }
+    private func partials(_ fixture: PR46Fixture) throws -> [String: Data] {
+        var found: [String: Data] = [:]
+        for file in try FileManager.default.contentsOfDirectory(at: fixture.audio, includingPropertiesForKeys: nil)
+        where file.lastPathComponent.hasPrefix(".partial-") { found[file.lastPathComponent] = try Data(contentsOf: file) }
+        return found
+    }
+
+    @Test func retainedPartAllowsExplicitRetryThroughThePersistentInventory() async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true)
+        let receipt = try await old.receipt(), f = old.fixture, before = try partials(f)
+        #expect(before.count == 1)
+        let (selection, refusal) = await choose(try await old.persistentListing(), f.choices[0].entry)
+        #expect(refusal == nil && selection != nil)
+        if let selection {
+            #expect(selection.candidate == CandidateMatch.none && selection.downloadRequired)
+            let next = try await C4RetryNew.make(old, selection: selection)
+            try await next.authorize(old)
+            let report = try await next.run()
+            guard case .saved(let copy) = report.download else { throw PR46SetupFailure.incompleteControl }
+            #expect(report.registration?.state == ManagedRegistrationState.registered)
+            #expect(try Data(contentsOf: copy.location) == f.bytes)
+            #expect(await next.source.counts().2 == [0])
+            #expect(try await DownloadRegistrationHandoff(library: f.library).localReview(for: receipt.intent.operationID).retainedUnpublished?.object == receipt.partObject)
+            await next.queue.shutdown()
+        }
+        let after = try partials(f)
+        for (name, bytes) in before { #expect(after[name] == bytes) }
+        await old.cleanup()
+    }
+
+    @Test func earlierRetainedPartsOfTheSameItemDoNotBlockALaterExplicitRetry() async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true), f = old.fixture
+        let second = try await C4RetryNew.make(old, selection: try await old.fresh(), stopPublication: true)
+        try await second.authorize(old)
+        guard case .failed = try await second.run().download else { throw PR46SetupFailure.incompleteControl }
+        let before = try partials(f)
+        #expect(before.count == 2)
+        let (selection, refusal) = await choose(try await old.persistentListing(), f.choices[0].entry)
+        #expect(refusal == nil && selection != nil)
+        if let selection {
+            let third = try await C4RetryNew.make(old, selection: selection)
+            try await third.authorize(after: second)
+            guard case .saved = try await third.run().download else { throw PR46SetupFailure.incompleteControl }
+            let item = try #require(try await TaskJournalStore(library: f.library).history(for: old.batch)?.items.first(where: { $0.id == old.stable }))
+            #expect(item.attempts.map(\.ordinal) == [1, 2, 3])
+            await third.queue.shutdown()
+        }
+        let after = try partials(f)
+        for (name, bytes) in before { #expect(after[name] == bytes) }
+        await second.queue.shutdown(); await old.cleanup()
+    }
+
+    @Test func persistentInventoryStillRefusesUnprovenOrForeignUnsettledWork() async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true)
+        let receipt = try await old.receipt(), f = old.fixture, current = try await old.currentAttempt()
+        let entry = f.choices[0].entry, serial = f.choices[0].source
+        func refuses(_ inventory: LibraryCandidateInventory) async -> Bool {
+            do { _ = try await inventory.copies(for: entry, source: serial); return false }
+            catch { return error as? LibraryCandidateIssue == .needsRevalidation }
+        }
+        #expect(await refuses(LibraryCandidateInventory(library: f.library))) // C3 default is unchanged
+        #expect(await refuses(c4RetryInventory(library: f.library, batch: old.batch, item: old.otherStable, replacing: current)))
+        #expect(await refuses(c4RetryInventory(library: f.library, batch: old.batch, item: old.stable, replacing: AttemptID())))
+        #expect(await refuses(c4RetryInventory(library: f.library, batch: BatchID(), item: old.stable, replacing: current)))
+        let part = f.reference.location.appendingPathComponent(receipt.part.value), held = f.parent.appendingPathComponent("retained-inventory-part")
+        try FileManager.default.moveItem(at: part, to: held)
+        #expect(await refuses(c4RetryInventory(library: f.library, batch: old.batch, item: old.stable, replacing: current)))
+        try FileManager.default.moveItem(at: held, to: part)
+
+        // Same target metadata, but a receipt this journal item never owned.
+        let intent = f.intent("pr46-1"), name = UUID().uuidString.lowercased()
+        #expect(intent.source.originalName == entry.originalName)
+        let foreign = f.audio.appendingPathComponent(".partial-" + name)
+        try f.bytes.write(to: foreign, options: .withoutOverwriting)
+        var object = stat()
+        guard lstat(foreign.path, &object) == 0 else { throw PR46SetupFailure.incompleteControl }
+        let copy = LibraryCopy(id: CopyID(), relativePath: try ManagedRelativePath("audio/" + name + ".ogg"), byteCount: receipt.proposedCopy.byteCount,
+                               sha256: receipt.proposedCopy.sha256, evidence: .p1StrictOgg)
+        let handoff = DownloadRegistrationHandoff(library: f.library)
+        try await handoff.persistIntent(intent)
+        try await handoff.persistValidatedReceipt(.init(intent: intent, part: try ManagedRelativePath("audio/.partial-" + name), proposedCopy: copy,
+            partObject: .init(device: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino)), disposition: .publishNew))
+        #expect(await refuses(c4RetryInventory(library: f.library, batch: old.batch, item: old.stable, replacing: current)))
+        #expect(try Data(contentsOf: foreign) == f.bytes && Data(contentsOf: part) == f.bytes)
+        await old.cleanup()
     }
 
     @Test func reopeningHistoryDoesNotRecreateBindingsOrSendRequests() async throws {

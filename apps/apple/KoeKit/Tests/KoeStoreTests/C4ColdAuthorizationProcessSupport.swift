@@ -7,7 +7,7 @@ import KoeSession
 @testable import KoeStore
 
 struct C4ColdProcessRequest: Codable, Sendable {
-    enum Action: String, Codable, Sendable { case retry, noGrant, failedLiveVerification }
+    enum Action: String, Codable, Sendable { case retry, noGrant, failedLiveVerification, persistentRetry }
     let schema: Int
     let action: Action
     let root: ManagedLibraryRoot
@@ -154,7 +154,19 @@ enum C4ColdProcessDriver {
             return .init(pid: getpid(), issue: nil, saved: false, registered: false,
                          initialBytes: [], sourceBegins: 0, history: history)
         }
-        let listing = try await C4ProcessListing.make() // genuinely new full user view/session
+        let listing: C4ProcessListing // genuinely new full user view/session
+        if request.action == .persistentRetry {
+            do {
+                listing = try await C4ProcessListing.make(inventory: c4RetryInventory(library: library, batch: request.batch,
+                    item: request.stable, replacing: request.previous))
+            } catch ListingFailure.inventoryFailure {
+                // An actual selection refusal is an observable reply, not a setup error.
+                let history = try await store.history(for: request.batch).map { C4ProcessHistory($0) }
+                await library.close()
+                return .init(pid: getpid(), issue: .operationConflict, saved: false, registered: false,
+                             initialBytes: [], sourceBegins: 0, history: history)
+            }
+        } else { listing = try await C4ProcessListing.make() }
         let fresh = listing.choices[1]
         let journal = TaskJournalDownloadJournal(store: store, batchID: request.batch)
         let source = C4ColdFreshSource(request, listing: listing, store: store, log: sandbox.appendingPathComponent(C4ProcessFixture.trafficName))

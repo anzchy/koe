@@ -28,14 +28,19 @@ extension KoeLibrary: LibraryCandidateRevalidating {
     // Fresh, selected-target observation only. No persisted health cache or
     // stat-only authorization: C2 still validates again before its own commit.
     public func revalidateCandidates(matching target: LibraryCandidateTarget) async throws -> LibraryCandidateSnapshot {
+        try await revalidateCandidates(matching: target, retrying: nil)
+    }
+    func revalidateCandidates(matching target: LibraryCandidateTarget, retrying scope: TaskJournalRetryScope?) async throws -> LibraryCandidateSnapshot {
+        let libraryID = root.libraryID
         do {
             try Task.checkCancellation()
             let snapshot = try withValidatedDatabase { database in
                 let rows = try database.candidateRows(serial: target.verifiedSerial, name: target.originalName,
                     times: (target.normalizedRecordedTime, target.formattedRecordedTime), bytes: target.byteCount,
                     cooperateWithCancellation: true)
+                let reviewed = try scope.map { try database.taskJournalRetainedAttempts($0, target: target, library: libraryID) } ?? []
                 let pendingOutcome = try database.candidateTargetRequiresReview(serial: target.verifiedSerial, name: target.originalName,
-                    normalizedTime: target.normalizedRecordedTime, bytes: target.byteCount)
+                    normalizedTime: target.normalizedRecordedTime, bytes: target.byteCount, excluding: reviewed)
                 if pendingOutcome { return LibraryCandidateSnapshot(target: target, candidates: rows, hasUnsettledDownload: true) }
                 var observed: [LibraryCandidate] = []
                 var witnesses: [CopyID: LibraryInspectedFile] = [:]
@@ -99,7 +104,11 @@ extension KoeLibrary: LibraryCandidateRevalidating {
 
 public struct LibraryCandidateInventory: TargetedCandidateInventory {
     private let library: KoeLibrary
-    public init(library: KoeLibrary) { self.library = library }
+    private let retryScope: TaskJournalRetryScope?
+    public init(library: KoeLibrary) { self.library = library; retryScope = nil }
+    // Only for a user-requested retry of one journal item. Everything else
+    // unsettled for the target, and every other target, still blocks.
+    public init(library: KoeLibrary, retrying scope: TaskJournalRetryScope) { self.library = library; retryScope = scope }
 
     public func copies() async throws -> [CandidateCopy] {
         try Task.checkCancellation()
@@ -109,7 +118,7 @@ public struct LibraryCandidateInventory: TargetedCandidateInventory {
     public func copies(for entry: RecordingEntry, source: IdentityEvidence) async throws -> [CandidateCopy] {
         try Task.checkCancellation()
         let target = try LibraryCandidateTarget(source: source, entry: entry)
-        let snapshot = try await library.revalidateCandidates(matching: target)
+        let snapshot = try await library.revalidateCandidates(matching: target, retrying: retryScope)
         try Task.checkCancellation()
         guard !snapshot.requiresLocalRevalidation else { throw LibraryCandidateIssue.needsRevalidation }
         let root = await library.root

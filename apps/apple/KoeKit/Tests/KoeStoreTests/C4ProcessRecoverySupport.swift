@@ -169,7 +169,7 @@ struct C4ProcessListing: Sendable {
     let sessions: PR46Sessions
     let listing: RecordingListing
     let choices: [ListingSelection]
-    static func make() async throws -> C4ProcessListing {
+    static func make(inventory: any CandidateInventory = SuppliedCandidateInventory([])) async throws -> C4ProcessListing {
         let traffic = PR46Traffic()
         let context = SessionContext(generation: UUID(), identity: .verifiedSerial("SYNTHETIC-C4-PROCESS"),
             firmware: .init(advertisementVersion: "0.2.5", deviceInformationVersion: "0.2.5"))
@@ -180,7 +180,7 @@ struct C4ProcessListing: Sendable {
                                           byteCount: UInt64(try c4ProcessPayload(index).count)))
         }
         let listing = RecordingListing(sessions: sessions, adapter: PR46ListWire(entries: entries, traffic: traffic),
-                                       inventory: SuppliedCandidateInventory([]))
+                                       inventory: inventory)
         guard try await listing.refresh().isDownloadReady else { throw C4ProcessSetup.fixture }
         var choices: [ListingSelection] = []
         for entry in entries { choices.append(try await listing.prepareSelection(entry)) }

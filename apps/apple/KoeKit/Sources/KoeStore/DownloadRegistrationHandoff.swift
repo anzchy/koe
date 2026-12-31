@@ -593,7 +593,9 @@ extension LibraryDatabase {
     // Outstanding receipt-backed/unknown local outcomes must be reconciled by
     // C2, not hidden as an empty C3 inventory that invites another card request.
     // Only small intent/receipt metadata is read; no file or state is changed.
-    func candidateTargetRequiresReview(serial: String, name: String, normalizedTime: String, bytes: UInt64) throws -> Bool {
+    // Excluded attempts were positively reviewed by the caller in this same turn.
+    func candidateTargetRequiresReview(serial: String, name: String, normalizedTime: String, bytes: UInt64,
+                                       excluding reviewed: Set<AttemptID> = []) throws -> Bool {
         try validatedRead { db in
             guard try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1 else { return false }
             let operations = try String.fetchAll(db, sql: """
@@ -606,6 +608,7 @@ extension LibraryDatabase {
                 let source = stored.intent.source
                 guard source.verifiedSerial == serial, source.originalName == name, source.byteCount == bytes,
                       try ListResponse.normalizedRecordingTime(source.recordedTime) == normalizedTime else { continue }
+                if reviewed.contains(stored.intent.attemptID) { continue }
                 // Commit-unknown is checked against C2's real registered result;
                 // reading this observation never performs reconciliation itself.
                 if try resolutionValue(stored, db: db).state != .registered { return true }
