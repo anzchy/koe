@@ -61,7 +61,7 @@ private final class ProducerCrashFixture {
         return try JSONDecoder().decode(CrashRecovery.self, from: Data(contentsOf: resultURL))
     }
 }
-@Suite(.serialized) struct DownloadProducerCrashTests {
+@Suite(.serialized, .storeExecutor) struct DownloadProducerCrashTests {
     @Test(arguments: ["crashIntentBefore","crashIntentAfter","crashReceiptBefore","crashReceiptAfter","crashBeforePublication","crashLinkedBeforeUnlink","crashDirectorySynced","crashReuseBeforeDiscard","crashTransactionBeforeCommit","crashTransactionCommitted","crashCompletionBefore","crashCompletionAfter"])
     func actualProducerIsKilledAtTheProductionBoundaryAndTwoNewProcessesConverge(scenario: String) async throws {
         let boundaries = ["crashIntentBefore":"intentBefore","crashIntentAfter":"intentAfter","crashReceiptBefore":"receiptBefore","crashReceiptAfter":"receiptAfter","crashBeforePublication":"beforePublication","crashLinkedBeforeUnlink":"linkedBeforeUnlink","crashDirectorySynced":"directorySynced","crashReuseBeforeDiscard":"reuseBeforeDiscard","crashTransactionBeforeCommit":"transactionBeforeCommit","crashTransactionCommitted":"transactionCommitted","crashCompletionBefore":"beforeCompletion","crashCompletionAfter":"completionAfter"]

@@ -83,7 +83,7 @@ private func c3ReadInIndependentProcess(_ fixture: C1Fixture, isolation: isolate
     return (child.terminationStatus, try JSONDecoder().decode(C3ReaderReply.self, from: child.response))
 }
 
-@Suite struct C3CandidateInventoryTests {
+@Suite(.storeExecutor) struct C3CandidateInventoryTests {
     @Test func emptyPersistentTargetMayProceedThroughPrepareSelection() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let entry = c3Entry(fixture.registration.source), session = c3Session(fixture.registration.source.verifiedSerial)

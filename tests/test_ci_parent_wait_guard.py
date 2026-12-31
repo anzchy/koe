@@ -64,6 +64,16 @@ class ParentWaitGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(GUARD.check_repo(directory), [{"code": "TEST_SOURCE_INVENTORY_EMPTY"}])
 
+    def test_every_store_suite_leaves_the_shared_cooperative_pool(self):
+        # One suite left behind would put its synchronous work back on that pool.
+        suites = []
+        for path in sorted((ROOT / PREFIX).glob("*.swift")):
+            for line in GUARD.mask(path.read_text()).splitlines():
+                if line.lstrip().startswith("@Suite"):
+                    suites.append((path.name, ".storeExecutor" in line))
+        self.assertTrue(suites)
+        self.assertEqual([name for name, moved in suites if not moved], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 import Testing
-@testable import KoeTestSupport
+import KoeTestSupport
 
 // Settings are read only by this suite. Without them it runs one ordinary round.
 //   KOE_TIMER_DIAGNOSTIC_SECONDS  0...180  keep repeating rounds for this long
@@ -25,14 +25,9 @@ private final class TimerDiagnosticExecutorProbe: Sendable {
     func start() {
         let thread = Thread { [self] in
             while !(state.withLock { $0.stopped }) {
-                CIAttributionProbe.point(.samplerPulse)
                 let submitted = ContinuousClock.now, children = timerDiagnosticChildProcesses()
                 state.withLock { $0.summary.submitted += 1; $0.summary.maxChildren = max($0.summary.maxChildren, children) }
-                CIAttributionProbe.point(.canarySubmit)
-                Task.detached {
-                    CIAttributionProbe.point(.canaryBody)
-                    self.began(after: submitted.duration(to: .now))
-                }
+                Task.detached { self.began(after: submitted.duration(to: .now)) }
                 Thread.sleep(forTimeInterval: 0.1)
             }
         }

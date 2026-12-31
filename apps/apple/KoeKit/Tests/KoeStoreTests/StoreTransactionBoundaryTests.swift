@@ -4,7 +4,6 @@ import Dispatch
 import Darwin
 import Testing
 @testable import KoeStore
-@testable import KoeTestSupport
 
 private enum C1SQLHarnessIssue: Error { case sqliteToolUnavailable, launchFailure, deadline }
 private struct C1SQLResult: Sendable { let code: Int32; let output: Data; let busy: Bool; let workerWasMainThread: Bool }
@@ -38,7 +37,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
     }
 }
 
-@Suite struct KoeStoreTransactionBoundaryTests {
+@Suite(.storeExecutor) struct KoeStoreTransactionBoundaryTests {
     @Test func actualGRDBTransactionKeepsSecondProcessBusyBeforeAndAfterValidation() async throws {
         let fixture = try C1Fixture()
         let library = try await KoeLibrary.open(.createNew(fixture.root))
@@ -53,9 +52,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
                 guard event == .transactionBeforeFinalValidation || event == .transactionAfterFinalValidation else { return }
                 // Real KoeStore/GRDB transaction has inserted rows. Raw SQLite
                 // child deliberately does not take the app's writer.lock.
-                let phase = CIAttributionProbe.begin(event == .transactionBeforeFinalValidation ? .txnBefore : .txnAfter)
                 let result = try? c1SQLBlocking(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
-                CIAttributionProbe.finish(phase)
                 observed.append(event, result?.busy == true ? 1 : (result?.code == 0 ? 0 : -999))
             }
             let registered = try await library.registerCompleteCopy(fixture.registration)

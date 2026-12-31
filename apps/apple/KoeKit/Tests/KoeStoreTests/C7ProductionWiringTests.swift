@@ -5,7 +5,7 @@ import Testing
 
 // Behaviour of the existing production entry points. These need the central
 // hooks listed in the shared contract request.
-@Suite struct C7ProductionWiringTests {
+@Suite(.storeExecutor) struct C7ProductionWiringTests {
     @Test func publicPrepareBacksUpAHistoricalLibraryBeforeUpgrading() async throws {
         let fixture = try C5RetentionFixture()
         try await c7OldLibrary(fixture)

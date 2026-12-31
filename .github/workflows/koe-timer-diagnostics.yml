@@ -8,17 +8,7 @@
         "tests/test_timer_diagnostics_ci.py",
         "apps/apple/KoeKit/Sources/KoeTestSupport/TimerDiagnosticSupport.swift",
         "apps/apple/KoeKit/Tests/KoeKitTests/P1TimerDiagnostic*.swift",
-        "apps/apple/KoeKit/Tests/KoeKitTests/DownloadR1ControlTests.swift",
-        "tools/ci/ci_attribution.py",
-        "tests/test_ci_attribution.py",
-        "tests/test_realclock_observation.py",
-        "apps/apple/KoeKit/Sources/KoeTestSupport/CIAttributionProbe.swift",
-        "apps/apple/KoeKit/Tests/KoeKitTests/DownloadQueueTests.swift",
-        "apps/apple/KoeKit/Tests/KoeKitTests/P1RealClockObservationSupport.swift",
-        "apps/apple/KoeKit/Tests/KoeStoreTests/StoreTestBlocking.swift",
-        "apps/apple/KoeKit/Tests/KoeStoreTests/StoreTransactionBoundaryTests.swift",
-        "apps/apple/KoeKit/Package.swift",
-        "tools/ci/realclock_observation.py"
+        "apps/apple/KoeKit/Tests/KoeKitTests/DownloadR1ControlTests.swift"
       ]
     },
     "workflow_dispatch": {}
@@ -58,14 +48,11 @@
           "run": "python -m unittest discover -s tests -p test_timer_diagnostics_ci.py -v"
         },
         {
-          "run": "python -m unittest discover -s tests -p test_ci_attribution.py -v"
-        },
-        {
           "name": "Collect three rounds",
           "env": {
             "SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
           },
-          "run": "python -B tools/ci/run_timer_diagnostics.py run --output .koe-evidence/ci60-safe --attribution --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
+          "run": "python -B tools/ci/run_timer_diagnostics.py run --output .koe-evidence/ci60-safe --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
         },
         {
           "id": "safe",
@@ -74,7 +61,7 @@
           "env": {
             "SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
           },
-          "run": "python -B tools/ci/run_timer_diagnostics.py validate --output .koe-evidence/ci60-safe --require-version 5 --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
+          "run": "python -B tools/ci/run_timer_diagnostics.py validate --output .koe-evidence/ci60-safe --require-version 4 --expected-head \"$GITHUB_SHA\" --source-head \"$SOURCE_HEAD\""
         },
         {
           "name": "Upload only the checked report",

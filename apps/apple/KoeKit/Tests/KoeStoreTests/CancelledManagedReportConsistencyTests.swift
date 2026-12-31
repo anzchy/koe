@@ -83,7 +83,7 @@ private func unchangedCancelledMaterial(_ fixture: PR46Fixture, receipt: Downloa
     #expect(try await DownloadRegistrationHandoff(library: fixture.library).resolution(for: receipt.intent.operationID)?.registered == nil)
 }
 
-@Suite struct CancelledManagedReportConsistencyTests {
+@Suite(.storeExecutor) struct CancelledManagedReportConsistencyTests {
     @Test(arguments: CancelledManagedReportOrder.allCases)
     func M1CancelledFailedReceiptPreservesActualAcknowledgementInPublicReportAndFirstUpdate(order: CancelledManagedReportOrder) async throws {
         let fixture = try await PR46Fixture.make(), base = fixture.policy(), source = fixture.source()

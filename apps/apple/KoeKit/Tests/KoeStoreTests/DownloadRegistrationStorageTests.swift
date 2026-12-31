@@ -35,7 +35,7 @@ private func storageRegisterOriginal(_ fixture: C1Fixture, library: KoeLibrary) 
     _ = try await library.registerCompleteCopy(fixture.registration)
 }
 
-@Suite struct DownloadRegistrationStorageTests {
+@Suite(.storeExecutor) struct DownloadRegistrationStorageTests {
     @Test func unknownOperationQueriesDoNotInventAnIntentOrApplyBusinessDDL() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let handoff = DownloadRegistrationHandoff(library: library)

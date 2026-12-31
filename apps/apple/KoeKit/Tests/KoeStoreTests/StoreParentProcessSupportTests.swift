@@ -40,7 +40,7 @@ private func parentBystander(_ fixture: C1Fixture) throws -> C3ChildLaunch {
         requestData: try JSONEncoder().encode(ParentRequest(action: "hold", root: fixture.root,
             recordingID: fixture.registration.recordingID, operationID: fixture.registration.operationID)), holdInput: true)
 }
-@Suite struct StoreParentProcessSupportTests {
+@Suite(.storeExecutor) struct StoreParentProcessSupportTests {
     @Test func realCLIQueryRetainsIdentityTitleAndBytes() async throws {
         let fixture = try C1Fixture(); defer { withExtendedLifetime(fixture) {} }
         try await parentSeed(fixture)

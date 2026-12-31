@@ -128,7 +128,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
     func lookup(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement { try await base.lookup(c, permit: permit, plan: plan) }
 }
 
-@Suite struct C3TitleMutationTests {
+@Suite(.storeExecutor) struct C3TitleMutationTests {
     @Test func titleUpdateAndClearChangeOnlyTheFieldAndSurviveIndependentReopen() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         try await c3OwnedSeed(fixture, library: library)
@@ -190,7 +190,7 @@ private struct C3OwnedAfterReceiptFailure: ManagedDownloadPolicy {
     }
 }
 
-@Suite struct C3OwnedJourneyTests {
+@Suite(.storeExecutor) struct C3OwnedJourneyTests {
     @Test func healthyPersistentTargetSupportsOrdinaryAndForcedSelection() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         try await c3OwnedSeed(fixture, library: library)

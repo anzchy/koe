@@ -34,7 +34,7 @@ private func seedBoundaryLibrary(_ fixture: C1Fixture) async throws {
     await library.close()
 }
 
-@Suite struct StorePersistentIdentityBoundaryTests {
+@Suite(.storeExecutor) struct StorePersistentIdentityBoundaryTests {
     @Test func nilVolumeCapabilityFailsBeforeCreatingAnyRoot() async throws {
         let fixture = try C1Fixture()
         let hooks = LibraryIdentityTestHooks(volumeUUID: { _ in nil })

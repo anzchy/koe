@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tools/ci'), str(ROOT / 'tests')]
 import realclock_observation as observation
 import run_timer_diagnostics as runner
-import ci_attribution as attribution
 from test_ci_shared_failure_summary import StandardEntryFixture, HEAD
 from test_timer_diagnostics_ci import RoundCase, output, xml, METHODS, FILES, INVENTORY, PREPARED
 
@@ -210,14 +209,6 @@ class RealClockRoundCase(RoundCase):
 
 
 
-    def document5(self, row):
-        document = self.document4(row)
-        document['schema'] = 5
-        for item in document['rounds']:
-            item['attribution'] = attribution.unavailable('MISSING', attribution.original_outcome(item['realclock']))
-        return document
-
-
 class RealClockReportTests(RealClockRoundCase):
     def test_actual_read_round_and_v4_validator_preserve_exact_window_and_dual_heads(self):
         row = self.round4(); document = self.document4(row)
@@ -314,24 +305,20 @@ class RealClockVersionAndInputTests(RealClockRoundCase):
     def test_actual_workflow_cli_gate_rejects_v3_and_accepts_bound_v4(self):
         code, value = self.public_cli(self.legacy(), gate=True)
         self.assertEqual((code, value['safe']), (1, False))
-        # Legacy direct version4 acceptance is retained explicitly; workflow
-        # now requires5 and cannot accept a schema4 downgrade.
-        code, value = self.public_cli(self.document4(self.round4()), flags=['--require-version', '4'])
-        self.assertEqual((code, value['safe']), (0, True))
         code, value = self.public_cli(self.document4(self.round4()), gate=True)
-        self.assertEqual((code, value['safe']), (1, False))
+        self.assertEqual((code, value['safe']), (0, True))
 
     def test_actual_workflow_gate_checks_both_heads_and_unknown_fields(self):
         for name in ('checkoutHead', 'sourceHead'):
             with self.subTest(field=name):
-                document = self.document5(self.round4()); document[name] = 'b' * 40
+                document = self.document4(self.round4()); document[name] = 'b' * 40
                 document['rounds'][0]['realclock'][name] = 'b' * 40
                 # Internally consistent wrong identity must reach the actual
                 # workflow's --expected-head / --source-head comparison.
                 runner.check_report(document, METHODS, FILES)
                 code, value = self.public_cli(document, gate=True)
                 self.assertEqual((code, value['safe']), (1, False))
-        document = self.document5(self.round4()); document['raw'] = CANARY
+        document = self.document4(self.round4()); document['raw'] = CANARY
         self.assertEqual(self.public_cli(document, gate=True)[0], 1)
 
     def test_root_types_reject_with_unsafe_and_public_fixed_result(self):

@@ -55,11 +55,4 @@ struct RealClockObservationWindow: Encodable, Sendable {
         // stdout delivery can still perturb scheduling after the observed edge.
         FileHandle.standardOutput.write(line)
     }
-    func publish(encoded data: Data) {
-        guard data.count <= 32768 else { return }
-        var line = Data("\nKOE_REALCLOCK_WINDOW ".utf8)
-        line.append(data); line.append(10)
-        FileHandle.standardOutput.write(line)
-    }
-
 }

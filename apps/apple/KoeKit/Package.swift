@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "KoeStore", dependencies: ["KoeDownload", .product(name: "GRDB", package: "GRDB.swift")]),
         .target(name: "KoeTestSupport", dependencies: ["KoeProtocol", "KoeTransport", "KoeSession", "KoeDownload"]),
         .testTarget(name: "KoeKitTests", dependencies: ["KoeProtocol", "KoeTransport", "KoeSession", "KoeDownload", "KoeTestSupport"], path: "Tests/KoeKitTests"),
-        .testTarget(name: "KoeStoreTests", dependencies: ["KoeStore", "KoeDownload", "KoeTestSupport"], path: "Tests/KoeStoreTests")
+        .testTarget(name: "KoeStoreTests", dependencies: ["KoeStore", "KoeDownload"], path: "Tests/KoeStoreTests")
     ],
     swiftLanguageModes: [.v6]
 )

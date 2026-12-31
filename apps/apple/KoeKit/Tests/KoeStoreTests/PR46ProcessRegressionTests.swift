@@ -70,7 +70,7 @@ final class PR46HostFixture {
             fixedSuccessOutput:stdout == Data("PR46_HOST_RESULT\n".utf8),emptyError:stderr.isEmpty)
     }
 }
-@Suite(.serialized) struct PR46ProcessRegressionTests {
+@Suite(.serialized, .storeExecutor) struct PR46ProcessRegressionTests {
     @Test(arguments:["managedCancel","managedBadFrame","managedStall","managedDisconnect"])
     func F1ManagedPartialFailureSurvivesCleansIncompletePartAndSendsNoNextRequest(scenario:String) async throws {
         let fixture=try PR46HostFixture(),result=try await fixture.run(scenario)

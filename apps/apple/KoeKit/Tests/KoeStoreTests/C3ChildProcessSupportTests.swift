@@ -28,7 +28,7 @@ private func c3SupportSeed(_ fixture: C1Fixture) async throws {
     try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
     _ = try await library.registerCompleteCopy(fixture.registration); await library.close()
 }
-@Suite struct C3ChildProcessSupportTests {
+@Suite(.storeExecutor) struct C3ChildProcessSupportTests {
     @Test func realIndependentQueryPreservesRecordedFacts() async throws {
         let fixture = try C1Fixture(); defer { withExtendedLifetime(fixture) {} }
         try await c3SupportSeed(fixture)

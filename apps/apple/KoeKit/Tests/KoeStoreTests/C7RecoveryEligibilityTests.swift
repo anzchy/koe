@@ -10,7 +10,7 @@ private let c7UnsupportedStates = [
     "INSERT INTO business_migrations VALUES('synthetic.unknown','Synthetic',4,'unknown')"]
 
 // A report may only suggest a restore that restore() will accept.
-@Suite struct C7RecoveryEligibilityTests {
+@Suite(.storeExecutor) struct C7RecoveryEligibilityTests {
     private func inode(_ fixture: C5RetentionFixture) throws -> Int {
         let value = try FileManager.default.attributesOfItem(atPath: fixture.layout.databaseLocation.path)[.systemFileNumber] as? Int
         return try #require(value)

@@ -13,7 +13,6 @@ from pathlib import Path
 import platform
 import re
 import signal
-import secrets
 import stat
 import subprocess
 import sys
@@ -23,7 +22,6 @@ from typing import NamedTuple, Optional
 
 from apple_environment import EnvironmentFailure, tool_environment
 import realclock_observation as realclock
-import ci_attribution as attribution
 from verify_package_locks import PackageLockFailure, _read, swift_summary, verify_lock, verify_production_locks
 from verify_swift_execution import verify_execution
 
@@ -167,10 +165,8 @@ def reporter(methods=None, files=None, version=3):
         summary=summary, probeState=one_of(*DIAGNOSTIC_STATES), probe=optional(PROBE),
         controlState=one_of(*DIAGNOSTIC_STATES), control=rows(CONTROL, 16),
         originalState=one_of(*DIAGNOSTIC_STATES), original=optional(ORIGINAL), executorView=one_of(*EXECUTOR_VIEWS))
-    if version in (4, 5):
+    if version == 4:
         row_fields['realclock'] = optional(realclock.validate_envelope)
-    if version == 5:
-        row_fields['attribution'] = attribution.validate_public
     row = record(row_fields)
     return record(dict(schema=integer(version, version), issue=integer(60, 60), environment=one_of('target', 'local'),
         rootCause=one_of('UNKNOWN'), status=one_of(*STATUSES), setupReason=one_of(*SETUP_REASONS),
@@ -211,11 +207,11 @@ def check_report(report, methods, files):
 
 
 def _check_report(report, methods, files):
-    if type(report.get('schema')) is not int or report['schema'] not in (3, 4, 5):
+    if type(report.get('schema')) is not int or report['schema'] not in (3, 4):
         raise Unsafe()
     try:
         reporter(methods, files, report['schema'])(report)
-        if report['schema'] in (4, 5):
+        if report['schema'] == 4:
             for row in report['rounds']:
                 if not row['started'] and row['realclock'] is not None:
                     raise Unsafe()
@@ -225,13 +221,6 @@ def _check_report(report, methods, files):
                     raise Unsafe()
     except (realclock.Invalid, TypeError, KeyError, RecursionError):
         raise Unsafe() from None
-    if report['schema'] == 5:
-        for row in report['rounds']:
-            expected = attribution.original_outcome(row['realclock'])
-            if row['attribution']['outcome'] != expected:
-                raise Unsafe()
-            if not row['started'] and row['attribution'] != attribution.unavailable():
-                raise Unsafe()
     if [row['round'] for row in report['rounds']] != list(range(1, ROUNDS + 1)):
         raise Unsafe()
     if report['status'] == 'ALL_ROUNDS_PASSED' and conclude(report) != 'ALL_ROUNDS_PASSED':
@@ -442,21 +431,13 @@ def blank_round(number):
         originalState='NOT_RUN', original=None, executorView='NOT_APPLICABLE')
 
 
-def read_round(row, repo, directory, xunit, head, inventory, methods, files, summarise=read_summary, source_head=None, attribution_context=None):
+def read_round(row, repo, directory, xunit, head, inventory, methods, files, summarise=read_summary, source_head=None):
     stdout, stderr = (directory / 'stdout').read_bytes(), (directory / 'stderr').read_bytes()
     log = directory / 'command.log'  # name and private 0700 parent required by the shared summary
     log.write_bytes(stdout + b'\n' + stderr)
     log.chmod(0o600)
     if 'realclock' in row:
         row['realclock'] = realclock.collect(repo, stdout + b'\n' + stderr, head, source_head)
-    if 'attribution' in row:
-        context = attribution_context
-        if context is None:
-            row['attribution'] = attribution.unavailable('MISSING', attribution.original_outcome(row['realclock']))
-        else:
-            row['attribution'] = attribution.read(context['directory'], nonce=context['nonce'],
-                expected_session=context['session'], cleanup_complete=context['cleanup_complete'],
-                raw_window_log=stdout + b'\n' + stderr, original_envelope=row['realclock'])
     row['outputTruncated'] = len(stdout) + len(stderr) > 1024 * 1024 - 1  # the shared readers' limit
     try:
         text = log.read_bytes().decode('utf-8', errors='strict')
@@ -603,17 +584,12 @@ def reaped(process):
         return False
 
 
-def execute(argv, *, cwd, env, directory, deadline, limit=OUTPUT_LIMIT, on_launch=None):
+def execute(argv, *, cwd, env, directory, deadline, limit=OUTPUT_LIMIT):
     """Clean-up is reported beside the exit code and reason and never replaces them."""
     started, reason = time.monotonic(), 'NONE'
     with open(directory / 'stdout', 'xb') as out, open(directory / 'stderr', 'xb') as err:
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
         try:
-            if on_launch is not None:
-                try:
-                    on_launch(process.pid)  # start_new_session=True: this is SID, NOT helper PID
-                except Exception:
-                    pass  # missing binding fails observation only; original command still runs
             while process.poll() is None:
                 if time.monotonic() - started > deadline:
                     reason = 'DEADLINE'
@@ -647,16 +623,8 @@ def base_environment(scratch):
     return out
 
 
-def round_environment(base, scratch, *, attribution_nonce=None):
-    if attribution_nonce is None:
-        return dict(base, TMPDIR=str(scratch), KOE_TIMER_DIAGNOSTIC_SECONDS=str(SECONDS))
-    attribution.hexadecimal(attribution_nonce, 32)
-    allowed = ('PATH', 'DEVELOPER_DIR', 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET',
-               'CLANG_MODULE_CACHE_PATH', 'SWIFTPM_MODULECACHE_OVERRIDE')
-    result = {key: base[key] for key in allowed if key in base}
-    result.update(TMPDIR=str(scratch), KOE_TIMER_DIAGNOSTIC_SECONDS=str(SECONDS))
-    result[attribution.NONCE_KEY] = attribution_nonce
-    return result
+def round_environment(base, scratch):
+    return dict(base, TMPDIR=str(scratch), KOE_TIMER_DIAGNOSTIC_SECONDS=str(SECONDS))
 
 
 def text_of(argv, env):
@@ -689,7 +657,7 @@ def swift_options(swift):
 
 class Session:
     def __init__(self, repo, output, *, target, expected_head, source_head, report_version=3):
-        if type(report_version) is not int or report_version not in (3, 4, 5):
+        if type(report_version) is not int or report_version not in (3, 4):
             raise Unsafe()
         self.repo, self.output, self.target, self.expected_head = repo, output, target, expected_head
         self.methods, self.files = source_index(repo)
@@ -697,19 +665,16 @@ class Session:
             setupReason='NONE', checkoutHead=None, sourceHead=source_head, macOS=None, xcode=None, swift=None, buildSystem='default',
             plannedRounds=ROUNDS, probeSeconds=SECONDS,
             prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0, inventory=0, rounds=[blank_round(n + 1) for n in range(ROUNDS)])
-        if report_version in (4, 5):
+        if report_version == 4:
             for row in self.report['rounds']:
                 row['realclock'] = None
-        if report_version == 5:
-            for row in self.report['rounds']:
-                row['attribution'] = attribution.unavailable()
         self.save()
 
     def _preserve_observations(self):
-        # Only internal v4/v5 collection has the original window field. Legacy schema3 fixtures,
+        # Only internal v4 collection has this field. Legacy schema3 fixtures,
         # direct Sessions and historical validation remain exactly schema3.
         report = self.report
-        if report['schema'] not in (4, 5):
+        if report['schema'] != 4:
             return
         for row in report['rounds']:
             if not row['started']:
@@ -732,17 +697,6 @@ class Session:
                                      'PROCESSES_LEFT_RUNNING' if row['processesToClean'] else 'NOT_VERIFIED')
                 elif row['reason'] == 'NOT_RUN' and report['setupReason'] in ('INTERRUPTED', 'INTERNAL'):
                     row['reason'] = 'INTERRUPTED' if report['setupReason'] == 'INTERRUPTED' else 'NOT_VERIFIED'
-        if report['schema'] == 5:
-            for row in report['rounds']:
-                expected = attribution.original_outcome(row['realclock'])
-                try:
-                    attribution.validate_public(row['attribution'])
-                    if row['attribution']['outcome'] != expected:
-                        raise attribution.Invalid()
-                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-                    row['attribution'] = attribution.unavailable('INVALID_WIRE', expected)
-                if not row['started']:
-                    row['attribution'] = attribution.unavailable()
         if report['status'] == 'ALL_ROUNDS_PASSED' and not all(row_passed(row) for row in report['rounds']):
             report['status'] = conclude(report)
 
@@ -778,7 +732,7 @@ class Session:
         report['checkoutHead'] = version(text_of(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], env), r'\A([a-f0-9]{40})\n\Z')
         if report['checkoutHead'] is None or self.expected_head not in (None, report['checkoutHead']):
             raise SetupFailure('CHECKOUT')
-        if report['schema'] in (4, 5):
+        if report['schema'] == 4:
             try:
                 realclock.sha(report['sourceHead'])
             except realclock.Invalid:
@@ -836,23 +790,11 @@ class Session:
         xunit.mkdir(mode=0o700)
         temporary.mkdir(mode=0o700)
         row['started'] = True
-        context = None
-        options = {}
-        if self.report['schema'] == 5:
-            nonce = secrets.token_hex(16)
-            context = dict(directory=temporary, nonce=nonce, session=None, cleanup_complete=False)
-            options['on_launch'] = lambda sid: context.update(session=sid)
-            env = round_environment(self.env, temporary, attribution_nonce=nonce)
-        else:
-            env = round_environment(self.env, temporary)
         code, row['reason'], row['seconds'], cleanup = execute(
             [*self.test, '--xunit-output', str(xunit / 'execution.xml')], cwd=self.repo,
-            env=env, directory=directory, deadline=ROUND_DEADLINE, **options)
+            env=round_environment(self.env, temporary), directory=directory, deadline=ROUND_DEADLINE)
         row.update(exitCode=code, processesToClean=cleanup.needed, processesSurviving=cleanup.surviving, cleanupVerified=cleanup.verified)
-        if context is not None:
-            context['cleanup_complete'] = (cleanup.verified and cleanup.surviving == 0 and cleanup.needed is not None)
-        read_round(row, self.repo, directory, xunit, self.report['checkoutHead'], self.inventory, self.methods, self.files,
-                   source_head=self.report['sourceHead'], **(dict(attribution_context=context) if context is not None else {}))
+        read_round(row, self.repo, directory, xunit, self.report['checkoutHead'], self.inventory, self.methods, self.files, source_head=self.report['sourceHead'])
 
     def run(self):
         report = self.report
@@ -911,7 +853,7 @@ def validate(repo, output, expected_head=None, source_head=None, require_version
     data = (output / REPORT_NAME).read_bytes()
     value = strict_json(data, REPORT_LIMIT)
     checked = check_report(value, *source_index(repo))
-    if require_version is not None and (type(require_version) is not int or require_version not in (3, 4, 5) or value['schema'] != require_version):
+    if require_version is not None and (type(require_version) is not int or require_version not in (3, 4) or value['schema'] != require_version):
         raise Unsafe()
     if checked != data:
         raise Unsafe()
@@ -920,7 +862,7 @@ def validate(repo, output, expected_head=None, source_head=None, require_version
 
 
 def schema_version(value):
-    if value not in ('3', '4', '5'):
+    if value not in ('3', '4'):
         raise argparse.ArgumentTypeError('schema required')
     return int(value)
 
@@ -935,17 +877,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('run', 'validate'))
     parser.add_argument('--output', type=Path, required=True, help='new folder that will hold only the safe report')
-    parser.add_argument('--attribution', action='store_true', help='explicit frozen private-sidecar experiment/schema5')
     parser.add_argument('--local', action='store_true', help='allow a Mac other than the target; labelled local in the report')
     parser.add_argument('--expected-head', type=commit)
     parser.add_argument('--source-head', type=commit)
-    parser.add_argument('--require-version', type=schema_version, choices=(3, 4, 5), help='explicit validation/publication schema gate')
+    parser.add_argument('--require-version', type=schema_version, choices=(3, 4), help='explicit validation/publication schema gate')
     args = parser.parse_args(argv)
     repo, output = Path.cwd().resolve(), Path(os.path.abspath(args.output))
     try:
         if args.action == 'validate':
-            if args.attribution:
-                raise Unsafe()
             value = validate(repo, output, args.expected_head, args.source_head, require_version=args.require_version)
             print(json.dumps(dict(check='timer-diagnostics-report', safe=True, status=value['status'], rootCause='UNKNOWN')))
             return 0
@@ -956,7 +895,7 @@ def main(argv=None):
         output.parent.mkdir(mode=0o700, exist_ok=True)
         output.mkdir(mode=0o700)  # exclusive: an old report can never be uploaded as new
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        session = Session(repo, output, target=not args.local, expected_head=args.expected_head, source_head=args.source_head, report_version=5 if args.attribution else 4)
+        session = Session(repo, output, target=not args.local, expected_head=args.expected_head, source_head=args.source_head, report_version=4)
         code = session.run()
         print(json.dumps(dict(check='timer-diagnostics', status=session.report['status'], setupReason=session.report['setupReason'],
                               rootCause='UNKNOWN')))

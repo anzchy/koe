@@ -37,7 +37,7 @@ private enum C7Child {
     }
 }
 
-@Suite(.serialized) struct C7ProcessKillTests {
+@Suite(.serialized, .storeExecutor) struct C7ProcessKillTests {
     @Test(arguments: ["copied", "verified", "hotJournal", "committed"])
     func killedUpgradeKeepsTheOriginalFactsAndCanBeRepeated(scenario: String) async throws {
         if let request = C7Child.request {

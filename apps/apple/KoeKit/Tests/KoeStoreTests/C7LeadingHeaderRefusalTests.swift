@@ -42,7 +42,7 @@ private let c7DistinctHeaders: [(C7LeadingFault, StoreIssue?, LibraryCondition)]
     (.numericID, .rootIdentityMismatch, .identityMismatch),
     (.damagedPage, .storageUnavailable, .damaged)]
 
-@Suite(.serialized) struct C7LeadingHeaderRefusalTests {
+@Suite(.serialized, .storeExecutor) struct C7LeadingHeaderRefusalTests {
     private func expect(_ fault: C7LeadingFault, open issue: StoreIssue?, inspect condition: LibraryCondition) async throws {
         let fixture = try await c7UpgradedLibrary()
         try await fault.apply(to: fixture)

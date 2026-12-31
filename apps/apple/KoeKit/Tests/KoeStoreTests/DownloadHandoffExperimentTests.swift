@@ -60,7 +60,7 @@ private final class ExperimentChildFixture {
         return try JSONDecoder().decode(ExperimentChildResult.self, from: Data(contentsOf: root.appendingPathComponent("result.json")))
     }
 }
-@Suite struct DownloadHandoffExperimentTests {
+@Suite(.storeExecutor) struct DownloadHandoffExperimentTests {
     @Test(arguments: ["synchronousThreadBridge","asyncCriticalSection"])
     func ordinaryCandidatesReallyPublishAndRegisterTheSameTwoSyntheticInputs(mode: String) async throws {
         let fixture = try ExperimentChildFixture(mode: mode, scenario: "ordinary")

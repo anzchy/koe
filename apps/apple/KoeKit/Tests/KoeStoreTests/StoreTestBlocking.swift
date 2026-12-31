@@ -1,6 +1,5 @@
 #if os(macOS)
 import Foundation
-@testable import KoeTestSupport
 
 // Test helpers wait for child processes with semaphores and blocking reads.
 // On a cooperative pool thread such a wait stops unrelated tests as well, so
@@ -22,21 +21,8 @@ enum StoreTestBlocking {
     /// calls it replaces, this returns only after the helper has finished.
     /// `work` must not call `run` itself, or it could wait for its own slot.
     static func run<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) async throws -> Value {
-        let resumption = CIAttributionProbe.reserve(.workerResume, kind: .envelope)
-        defer { CIAttributionProbe.finish(resumption) }
-        return try await withCheckedThrowingContinuation { continuation in
-            let access = CIAttributionProbe.begin(.workerQueue)
-            let destination = queue
-            CIAttributionProbe.finish(access)
-            let admission = CIAttributionProbe.begin(.workerAdmission, kind: .envelope)
-            destination.addOperation {
-                CIAttributionProbe.finish(admission)
-                let operation = CIAttributionProbe.begin(.workerWork)
-                let result = Result { try work() }
-                CIAttributionProbe.finish(operation)
-                CIAttributionProbe.start(resumption)
-                continuation.resume(with: result)
-            }
+        try await withCheckedThrowingContinuation { continuation in
+            queue.addOperation { continuation.resume(with: Result { try work() }) }
         }
     }
 }

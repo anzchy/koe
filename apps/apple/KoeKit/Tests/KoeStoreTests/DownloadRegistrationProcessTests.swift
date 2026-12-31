@@ -44,7 +44,7 @@ private func c2ReadInNewProcess(_ fixture: C1Fixture, isolation: isolated (any A
         output: observed.stdout, diagnostic: observed.stderr)
 }
 
-@Suite struct DownloadRegistrationProcessTests {
+@Suite(.storeExecutor) struct DownloadRegistrationProcessTests {
     @Test func publishedReceiptReconcilesTwiceAndIndependentProcessFindsOneOperation() async throws {
         let fixture = try C1Fixture()
         // The writer/helper must be built before the test, even when the C2
