@@ -186,6 +186,31 @@ extension LibraryDatabase {
         }
     }
 
+    // Registration comes from C1's rows, not from the journal. A cancellation only
+    // finishes an item when C2 holds no published or possibly published file for it.
+    func taskJournalBatches(library: LibraryID) throws -> [TaskJournalBatchSummary] {
+        try validatedRead { db in
+            guard try journalEnabled(db) else { return [] }
+            return try Row.fetchAll(db, sql: """
+                SELECT batch_id, library_id, count(*) AS items, sum(registered) AS registered,
+                    sum(cancelled AND NOT registered) AS cancelled
+                FROM (SELECT b.rowid AS batch_order, b.batch_id, b.library_id,
+                        EXISTS(SELECT 1 FROM c4_task_attempts a JOIN registration_operations o ON o.attempt_id=a.attempt_id
+                            WHERE a.item_id=i.item_id) AS registered,
+                        coalesce((SELECT k.phase='settled' AND k.issue_code='cancelled' FROM c4_task_checkpoints k
+                            WHERE k.attempt_id=i.current_attempt_id ORDER BY k.sequence DESC LIMIT 1), 0)
+                        AND NOT EXISTS(SELECT 1 FROM c4_task_attempts a JOIN download_registration_handoffs h ON h.attempt_id=a.attempt_id
+                            WHERE a.item_id=i.item_id AND h.state IN ('receiptDurable','savedPendingRegistration','pendingReview')) AS cancelled
+                    FROM c4_task_batches b JOIN c4_task_items i ON i.batch_id=b.batch_id)
+                GROUP BY batch_order ORDER BY batch_order DESC
+                """).map { row in
+                guard try journalUUID(row, "library_id") == library.rawValue else { throw StoreIssue.operationConflict }
+                return TaskJournalBatchSummary(id: BatchID(try journalUUID(row, "batch_id")), itemCount: row["items"],
+                                               registeredCount: row["registered"], cancelledCount: row["cancelled"])
+            }
+        }
+    }
+
     func taskJournalHistory(_ batch: BatchID, library: LibraryID) throws -> TaskJournalBatchHistory? {
         try validatedRead { db in
             guard try journalEnabled(db) else { return nil }

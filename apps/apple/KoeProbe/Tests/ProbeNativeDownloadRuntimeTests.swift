@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import KoeProtocol
-import KoeSession
+@_spi(CardAccess) import KoeSession
 import KoeTransport
 import KoeDownload
 import KoeTestSupport
