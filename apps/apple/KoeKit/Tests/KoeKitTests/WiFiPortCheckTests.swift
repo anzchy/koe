@@ -24,7 +24,12 @@ private actor PortNetwork: WiFiByteConnecting {
     init(failure: (any Error)? = nil, held: Bool = false) { self.failure = failure; self.held = held }
     func connect(to endpoint: WiFiEndpoint, timeout: Duration) async throws -> any WiFiByteStream {
         connects += 1
-        if held { await withCheckedContinuation { waiting.append($0) } }
+        if held {
+            // Cancelling also ends the stop, so a broken rule fails the test instead of hanging it.
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiting.append($0) }
+            } onCancel: { Task { await self.release() } }
+        }
         if let failure { throw failure }
         return stream
     }
@@ -134,7 +139,7 @@ private final class Confirmations: @unchecked Sendable {
         let source = card.source, attempt = UUID(), check = Task { await source.checkPort() }
         try await downloadEventually { await network.connects == 1 }
         #expect(await source.checkPort() == .busy)
-        await #expect(throws: DownloadIssue.busy) { try await source.begin(card.request, attempt: attempt) }
+        await #expect(throws: DownloadIssue.busy) { _ = try await downloadBounded { try await source.begin(card.request, attempt: attempt) } }
         await network.release()
         #expect(await check.value == .reachable)
         // Same approval, same attempt number: the check used neither.
