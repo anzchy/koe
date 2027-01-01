@@ -1,0 +1,42 @@
+import AppKit
+import SwiftUI
+
+// Turns the generated values into SwiftUI styles. Views use these and
+// KoeTokens; tools/ci/design_tokens.py refuses bare values anywhere else.
+
+struct KoeColorValue: Equatable, Sendable {
+    let light: UInt32
+    let dark: UInt32
+
+    var nsColor: NSColor {
+        NSColor(name: nil) { [self] appearance in
+            let value = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            func channel(_ shift: UInt32) -> CGFloat { CGFloat(value >> shift & 0xFF) / 255 }
+            return NSColor(srgbRed: channel(16), green: channel(8), blue: channel(0), alpha: 1)
+        }
+    }
+    var color: Color { Color(nsColor: nsColor) }
+}
+
+enum KoeFont {
+    static let detailTitle = Font.title2.weight(.semibold)
+    static let body = Font.body
+    static let listTitle = Font.system(size: KoeTokens.FontSize.listTitle, weight: .medium)
+    static let listSubtitle = Font.system(size: KoeTokens.FontSize.listSubtitle).monospacedDigit()
+    static let symbol = Font.system(size: KoeTokens.FontSize.symbol)
+    static let badgeSymbol = Font.system(size: KoeTokens.Size.badgeList * KoeTokens.Size.badgeSymbolRatio)
+}
+
+/// The one filled button a page may have. The system's filled style puts white
+/// text on the lighter dark-mode blue, which the design rules out as unreadable.
+struct KoePrimaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(KoeFont.listTitle)
+            .foregroundStyle(KoeTokens.Palette.accentOn.color)
+            .padding(.horizontal, KoeTokens.Spacing.lg)
+            .padding(.vertical, KoeTokens.Spacing.sm)
+            .background(KoeTokens.Palette.accent.color, in: .rect(cornerRadius: KoeTokens.Radius.control))
+            .opacity(configuration.isPressed ? KoeTokens.Opacity.pressed : 1)
+    }
+}

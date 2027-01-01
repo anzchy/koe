@@ -15,7 +15,7 @@ from ci_timing import input_digest, measured, safe_context
 from apple_environment import tool_environment
 
 NATIVE_CLASSES = ('test_pr7_native.NativeLauncherTests', 'test_pr7_builders.BuilderIntegrationTests')
-SHARED = frozenset(('cli-replay', 'koekit-tests', 'cli-tests', 'ios-shared-build',
+SHARED = frozenset(('cli-replay', 'koekit-tests', 'cli-tests', 'koe-app-tests', 'ios-shared-build',
                     'contracts', 'command-safety', 'credentials', 'swift-credentials', 'python-regressions'))
 SUMMARY_PREFIX = 'koe-ci-execution '
 SUMMARY_KINDS = {'probe-tests': frozenset(('swift',)),
