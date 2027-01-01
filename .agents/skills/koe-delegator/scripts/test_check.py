@@ -419,10 +419,10 @@ class Checks(unittest.TestCase):
             self.assertIn("-disableAutomaticPackageResolution",builds[1])
             self.assertTrue((logs/"project/KoeApp").is_symlink())
 
-    def test_koe_app_failure_wrong_identity_or_demo_content_fails_the_native_build(self):
-        from check import build_native,DEMO_MARKER
-        for case in (dict(failure=True),dict(identifier="synthetic.other"),dict(binary=b"x"+DEMO_MARKER+b"y")):
-            with self.subTest(case=sorted(case)),tempfile.TemporaryDirectory() as temp:
+    def test_koe_app_failure_wrong_identity_or_debug_content_fails_the_native_build(self):
+        from check import build_native,DEMO_MARKER,KEYCHAIN_CHECK_OPTION
+        for case in (dict(failure=True),dict(identifier="synthetic.other"),dict(binary=b"x"+DEMO_MARKER+b"y"),dict(binary=b"x"+KEYCHAIN_CHECK_OPTION+b"y")):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temp:
                 repo=Path(temp);self.koe_app_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True)
                 with self.assertRaises(ValueError):build_native(repo,logs,self.koe_app_run(repo,logs,[],**case))
 
@@ -453,6 +453,13 @@ class Checks(unittest.TestCase):
         from check import DEMO_MARKER
         source=Path(__file__).resolve().parents[4]/"apps/apple/KoeApp/Sources/KoeAppCore/DemoContent.swift"
         self.assertIn('static let marker = "'+DEMO_MARKER.decode()+'"',source.read_text())
+
+    def test_release_check_looks_for_the_real_keychain_check_option(self):
+        from check import KEYCHAIN_CHECK_OPTION
+        source=Path(__file__).resolve().parents[4]/"apps/apple/KoeApp/Sources/KoeAppCore/KeychainCheck.swift"
+        self.assertIn('static let option = "'+KEYCHAIN_CHECK_OPTION.decode()+'"',source.read_text())
+        # Swift keeps literals of up to 15 bytes inside the code, where a search would miss them.
+        self.assertGreater(len(KEYCHAIN_CHECK_OPTION),15)
 
     def test_koe_app_tests_are_planned_and_an_incomplete_app_blocks(self):
         tools={n:n for n in ("swift","xcrun","xcodegen","xcodebuild")}

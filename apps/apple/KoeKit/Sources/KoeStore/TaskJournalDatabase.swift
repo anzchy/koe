@@ -68,10 +68,16 @@ extension LibraryDatabase {
                 }
             }
         } else {
-            // Positive Queue custody proves that C2 was never entered and no
-            // strict complete material/physical copy existed; no nil inference.
-            guard !previous.c2Began, !previous.preparedComplete,
+            // Positive Queue custody proves that no strict complete material or
+            // physical copy existed; no nil inference.
+            guard !previous.preparedComplete,
                   last.phase == .settled || last.phase == .interrupted else { throw StoreIssue.operationConflict }
+            // C2 was entered but gave the Queue no operation: it refused before its
+            // intent, or that return was lost. Only C2's own rows can tell.
+            if previous.c2Began {
+                guard try taskJournalUnpublishedAttempts([attempt], source: stored.source,
+                                                         batch: batch, library: library) != nil else { throw StoreIssue.operationConflict }
+            }
         }
     }
 
