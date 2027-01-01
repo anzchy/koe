@@ -28,7 +28,7 @@ public actor BluetoothCardAccess {
     private let readFailures: CardReadFailureCollector
     private let adapter: BluetoothConnectionAdapter
     private var knownCards: [UUID: AdvertisedCard] = [:]
-    private var selectedCard: AdvertisedCard?
+    private var selectedCard: ConnectedCard?
     private var discovering = false
     private var connecting = false
     private var connectIntent: UUID?
@@ -37,6 +37,12 @@ public actor BluetoothCardAccess {
     private var observing = false
     private var observation: Task<Void, Never>?
 
+    // The card chosen by one successful `connect`. `id` is that connection's generation,
+    // not the card's: connecting to the same card again is a different selection.
+    private struct ConnectedCard {
+        let id: UUID
+        let card: AdvertisedCard
+    }
     private struct Grant {
         let authorization: CardDownloadAuthorization
         let card: AdvertisedCard
@@ -58,8 +64,10 @@ public actor BluetoothCardAccess {
     private var physical: (any BluetoothConnection)?
     private var opening: Task<CardDownloadLease, any Error>?
     private var logicalDrained = false
-    // Internal test seam between the last session check and the decision below it.
-    // It can only delay a real check; nil keeps the production path unchanged.
+    // Internal test seams between the last session check and the decision below it.
+    // They can only delay a real check; nil keeps the production path unchanged.
+    private var connectionChecked: (@Sendable () async -> Void)?
+    func setConnectionCheckedForTesting(_ action: @escaping @Sendable () async -> Void) { connectionChecked = action }
     private var authorizationChecked: (@Sendable () async -> Void)?
     func setAuthorizationCheckedForTesting(_ action: @escaping @Sendable () async -> Void) { authorizationChecked = action }
 
@@ -132,7 +140,10 @@ public actor BluetoothCardAccess {
             try Task.checkCancellation()
             guard connectIntent == intent else { throw ConnectionIssue.cancelled }
             try await sessions.verify(connected)
-            selectedCard = knownCards[id]
+            await connectionChecked?()
+            // No suspension follows: a disconnect during the last check must not leave a selection.
+            guard connectIntent == intent else { throw ConnectionIssue.cancelled }
+            selectedCard = knownCards[id].map { ConnectedCard(id: connected.generation, card: $0) }
             return connected
         } catch { selectedCard = nil; await credentials.clear(); throw error }
     }
@@ -202,11 +213,12 @@ public actor BluetoothCardAccess {
         await authorizationChecked?()
         guard grant == nil, operation == nil else { throw CardDownloadFailure.busy }
         // A disconnect clears the selection before its first suspension. Never let an
-        // authorization that was being checked meanwhile outlive that disconnect.
+        // authorization that was being checked meanwhile outlive that disconnect, also
+        // when the same card has been connected again: `id` names the connection.
         guard selectedCard?.id == card.id else { throw CardDownloadFailure.revoked }
         try Task.checkCancellation()
         connectionAttempt = nil
-        grant = Grant(authorization: authorization, card: card, keys: keys,
+        grant = Grant(authorization: authorization, card: card.card, keys: keys,
                       verifiedViews: [authorization.snapshot.session.generation: authorization.snapshot.session])
         logicalDrained = false // the first acquisition closes the logical session
         return CardDownloadSource(authorization: authorization, connector: GrantConnector(access: self, observer: observer), observer: observer)
@@ -220,21 +232,25 @@ public actor BluetoothCardAccess {
     }
 
     /// Lists the card again. Under a download authorization every request uses a new,
-    /// re-authenticated connection; a changed list stops further downloads.
+    /// re-authenticated connection; a complete list that changed stops further downloads.
     public func snapshot() async throws -> ListSnapshot { try await snapshot(observer: nil) }
     @_spi(CardAccess) public func snapshot(observer: (any CardAccessObserver)?) async throws -> ListSnapshot {
         guard let authorization = grant?.authorization else { return try await listing.snapshot() }
-        return try await relist(authorization, observer: observer)
+        return try await relist(authorization, observer: observer, forReview: false)
     }
     // Reads the whole list on new, re-authenticated connections of this authorization
-    // only. A complete list that differs from the authorized one ends its downloads.
-    fileprivate func relist(_ authorization: CardDownloadAuthorization, observer: (any CardAccessObserver)?) async throws -> ListSnapshot {
+    // only. A complete list that differs from the authorized one ends its downloads. A
+    // review also ends them at the first different count; a plain `snapshot` reads on,
+    // because KoeProbe compares the complete new list to see what the card kept.
+    fileprivate func relist(_ authorization: CardDownloadAuthorization, observer: (any CardAccessObserver)?,
+                            forReview: Bool = true) async throws -> ListSnapshot {
         try validate(authorization)
         guard operation == nil else { throw CardDownloadFailure.busy }
         let adapter = BluetoothListingAdapter { _, command, body in
             try await self.read(authorization, command: command, body: body, observer: observer)
         }
-        let reader = RecordingListing(sessions: GrantSession(access: self, authorization: authorization), adapter: adapter,
+        let reader = RecordingListing(sessions: GrantSession(access: self, authorization: authorization),
+                                      adapter: forReview ? ReviewListing(access: self, authorization: authorization, reader: adapter) : adapter,
                                       configuration: ListingConfiguration(responseTimeout: .seconds(60)))
         let result: ListSnapshot
         do { result = try await reader.snapshot() }
@@ -249,6 +265,12 @@ public actor BluetoothCardAccess {
         if Set(try result.entries.map(CardRecordingKey.init)) != original { grant?.revokedForDownload = true }
         else { grant?.verifiedViews[result.session.generation] = result.session }
         return result
+    }
+
+    // A definite list change. Late news about an earlier authorization changes nothing.
+    fileprivate func endDownloads(_ authorization: CardDownloadAuthorization) {
+        guard grant?.authorization.id == authorization.id else { return }
+        grant?.revokedForDownload = true
     }
 
     // Ends a settled grant without another disconnect: its last transfer already
@@ -405,6 +427,8 @@ public struct CardDownloadReview: SessionProviding, ListProviding {
     /// Reads the whole list again. Returns what the card reported, under the authorized session.
     public func revalidate(_ expected: ListSnapshot) async throws -> ListSnapshot {
         guard expected == authorization.snapshot else { throw ListingFailure.selectionChanged }
+        // An ended authorization is refused here: no connection, and no transport error to mistake it for.
+        do { try await verify(authorization.snapshot.session) } catch { throw ListingFailure.sessionChanged }
         let fresh: ListSnapshot
         do { fresh = try await access.relist(authorization, observer: nil) }
         catch let failure as ListingFailure { throw failure }
@@ -427,6 +451,25 @@ private struct GrantConnector: CardDownloadConnecting {
         try await access.acquire(authorization, attempt: attempt, observer: observer)
     }
     func release(_ authorization: CardDownloadAuthorization, generation: UUID) async { await access.release(authorization, generation: generation) }
+}
+
+// Every count comes from the verified card. One that differs from the authorized count
+// proves a change, whatever happens to the rest of the read, so it is recorded at once.
+private struct ReviewListing: ListingAdapter {
+    let access: BluetoothCardAccess
+    let authorization: CardDownloadAuthorization
+    let reader: BluetoothListingAdapter
+    func independentCount(_ request: ListingRequest) async throws -> ListingCountReply {
+        do {
+            let reply = try await reader.independentCount(request)
+            guard reply.count == authorization.snapshot.independentCount else { throw ListingFailure.countChanged }
+            return reply
+        } catch ListingFailure.countChanged { // also two different counts in one reply
+            await access.endDownloads(authorization)
+            throw ListingFailure.countChanged
+        }
+    }
+    func window(_ request: ListingWindowRequest) async throws -> ListingWindowReply { try await reader.window(request) }
 }
 
 // Stands for the authorized card across the successive physical connections.

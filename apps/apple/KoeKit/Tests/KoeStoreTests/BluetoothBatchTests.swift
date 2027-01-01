@@ -29,6 +29,9 @@ private actor BatchRadio: BluetoothRadio {
     private var reachable = true
     private var onFirstDownload: (@Sendable (isolated BatchRadio) -> Void)?
     private var gate: PR46Gate?
+    private var beforeAnswer: (count: Int, action: @Sendable (isolated BatchRadio) -> Void)?
+    private var contradictory = false
+    private var answerGate: PR46Gate?
     private var traffic = CardTraffic()
     private var open: Set<UUID> = []
     private var mostOpen = 0
@@ -58,6 +61,14 @@ private actor BatchRadio: BluetoothRadio {
     func restore() { entries = original; serial = "SYNTHETIC-BT-01"; version = [2, 5]; reachable = true }
     func loseCard() { reachable = false }
     func holdNextConnection(_ gate: PR46Gate) { self.gate = gate }
+    // Runs just before the card answers its nth count request from now on. One check of
+    // up to five recordings reads the count twice, around its single page.
+    func beforeCount(_ number: Int, _ action: @escaping @Sendable (isolated BatchRadio) -> Void) {
+        beforeAnswer = (traffic.counts + number, action)
+    }
+    func contradictNextCount() { contradictory = true }
+    // The next count is already decided when it is held, as if it were on its way.
+    func holdNextCount(_ gate: PR46Gate) { answerGate = gate }
     func counted() -> CardTraffic { traffic }
     func openConnections() -> Int { open.count }
     func mostConnectionsAtOnce() -> Int { mostOpen }
@@ -81,10 +92,18 @@ private actor BatchRadio: BluetoothRadio {
         return BatchPhysical(generation: generation, radio: self, replies: replies)
     }
     func closed(_ generation: UUID) { open.remove(generation) }
-    func answer(_ command: UInt16, _ body: Data) throws -> [Data] {
+    func answer(_ command: UInt16, _ body: Data) async throws -> [Data] {
+        let reply = try response(command, body)
+        if command == 0x42, let gate = answerGate { answerGate = nil; await gate.hold() }
+        return reply
+    }
+    private func response(_ command: UInt16, _ body: Data) throws -> [Data] {
         guard command == 0x43 else {
             traffic.counts += 1
-            return [try Frame(command: 0x42, body: pr46U32(UInt32(entries.count)) + pr46U32(1) + pr46U32(0)).encoded()]
+            if let next = beforeAnswer, next.count == traffic.counts { beforeAnswer = nil; next.action(self) }
+            var counts = [entries.count]
+            if contradictory { contradictory = false; counts.append(entries.count + 1) }
+            return try counts.map { try Frame(command: 0x42, body: pr46U32(UInt32($0)) + pr46U32(1) + pr46U32(0)).encoded() }
         }
         traffic.windows += 1
         let bytes = Array(body), first = Int(bytes[0]), last = Int(bytes[4]) // synthetic lists stay below 256
@@ -128,6 +147,32 @@ private actor BatchPhysical: BluetoothConnection {
     }
     func notices() -> AsyncStream<BluetoothNotice> { notice.stream }
     func close() async { notice.continuation.finish(); await radio.closed(generation) }
+}
+
+// A change that becomes visible while the second file is being checked. Counts 1 and 2
+// belong to its first check, 3 and 4 to the check directly before the request.
+private enum ChangeDuringCheck: String, CaseIterable, Sendable {
+    case addedBetweenCounts, addedThenLost, contradictoryCounts, renamedBeforeRequest, addedBeforeRequest
+    var intents: Int { self == .renamedBeforeRequest || self == .addedBeforeRequest ? 2 : 1 }
+    func schedule(on radio: isolated BatchRadio) {
+        switch self {
+        case .addedBetweenCounts: radio.beforeCount(2) { $0.apply(.added) }
+        case .addedThenLost: radio.beforeCount(1) { $0.apply(.added); $0.loseCard() }
+        case .contradictoryCounts: radio.beforeCount(2) { $0.contradictNextCount() }
+        case .renamedBeforeRequest: radio.beforeCount(3) { $0.apply(.renamed) }
+        case .addedBeforeRequest: radio.beforeCount(4) { $0.apply(.added) }
+        }
+    }
+}
+private enum Resume: String, CaseIterable, Sendable { case retry, skip }
+
+// The end of an earlier session is noticed in the background and may briefly answer busy.
+private func batchWhenIdle<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) async throws -> T {
+    try await pr46Bounded {
+        while true {
+            do { return try await body() } catch ConnectionIssue.busy { try Task.checkCancellation(); await Task.yield() }
+        }
+    }
 }
 
 private struct BluetoothBatch: Sendable {
@@ -241,6 +286,53 @@ private struct BluetoothBatch: Sendable {
         await batch.cleanup(queue)
     }
 
+    // The change becomes visible in the middle of a check, usually before a complete new
+    // list could be read. Restoring the list must not make the old authorization usable.
+    @Test(arguments: ChangeDuringCheck.allCases, Resume.allCases)
+    private func aChangeSeenDuringACheckStopsTheRestForGood(change: ChangeDuringCheck, resume: Resume) async throws {
+        let batch = try await BluetoothBatch.make()
+        await batch.radio.whenFirstFileIsRequested { change.schedule(on: $0) }
+        let (queue, ids) = try await batch.queue(batch.policy())
+        let first = await queue.events(for: ids[0]), second = await queue.events(for: ids[1])
+        try await queue.start()
+        let saved = try await pr46Report(first), refused = try await pr46Report(second)
+        #expect(refused.download == .failed(.interrupted) && refused.attemptCopyFact == .noneFromThisAttempt)
+        // An intent shows that the first check passed and the one before the request refused.
+        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == change.intents)
+        await batch.radio.restore()
+        let before = await batch.radio.counted()
+        await #expect(throws: DownloadIssue.reselectRequired) {
+            switch resume {
+            case .retry: try await queue.retry(ids[1])
+            case .skip: try await queue.skip(ids[1])
+            }
+        }
+        #expect(await batch.radio.counted() == before)
+        #expect(await queue.snapshot().items.map(\.state) == [.saved, .failed, .failed])
+        try await batch.expectOnlyTheFirstWasDownloaded(saved)
+        await batch.cleanup(queue)
+    }
+
+    // The authorized count was read, then the connection was lost: still no proof of a change.
+    @Test func aLostConnectionAfterTheSameCountAllowsAnExplicitRetry() async throws {
+        let batch = try await BluetoothBatch.make()
+        await batch.radio.whenFirstFileIsRequested { radio in radio.beforeCount(1) { $0.loseCard() } }
+        let (queue, ids) = try await batch.queue(batch.policy()), before = await batch.radio.counted()
+        let first = await queue.events(for: ids[0]), second = await queue.events(for: ids[1])
+        try await queue.start()
+        let saved = try await pr46Report(first)
+        #expect(try await pr46Report(second).download == .failed(.interrupted))
+        try await batch.expectOnlyTheFirstWasDownloaded(saved)
+        #expect(await batch.radio.counted().counts - before.counts == 5) // four for the first file, one here
+        await batch.radio.restore()
+        let third = await queue.events(for: ids[2])
+        try await queue.retry(ids[1])
+        #expect(try await pr46Report(third).attemptCopyFact == .savedRegistered)
+        #expect(await batch.radio.counted().downloads == ["synthetic-bt-1", "synthetic-bt-2", "synthetic-bt-3"])
+        #expect(try await repairRows(batch.fixture.library) == [3, 3, 3])
+        await batch.cleanup(queue)
+    }
+
     enum Stop: String, CaseIterable, Sendable { case disconnected, cancelled }
     @Test(arguments: Stop.allCases)
     func stoppingWhileTheSecondIsCheckedRequestsNothingMore(stop: Stop) async throws {
@@ -312,6 +404,61 @@ private struct BluetoothBatch: Sendable {
         await #expect(throws: CardDownloadFailure.revoked) { _ = try await batch.access.makeDownloadReview(batch.authorization) }
         #expect(await batch.radio.counted() == ended) // refused without touching the card
         #expect(await batch.radio.openConnections() == 0)
+        await batch.fixture.cleanup()
+    }
+
+    @Test func anEndedReviewRefusesWithoutConnecting() async throws {
+        let batch = try await BluetoothBatch.make(), review = try await batch.access.makeDownloadReview(batch.authorization)
+        let selected = batch.authorization.snapshot, before = await batch.radio.counted()
+        await batch.radio.beforeCount(1) { $0.apply(.added) }
+        await #expect(throws: ListingFailure.countChanged) { try await review.revalidate(selected) }
+        #expect(await batch.radio.counted().connections == before.connections + 1) // the rest was not read
+        await batch.radio.restore()
+        let ended = await batch.radio.counted()
+        await #expect(throws: ListingFailure.sessionChanged) { try await review.revalidate(selected) }
+        await #expect(throws: ListingFailure.sessionChanged) { try await review.snapshot() }
+        await #expect(throws: SessionFailure.staleSession) { try await review.currentSession() }
+        #expect(await batch.radio.counted() == ended)
+        // Out of reach, the card would answer with a transport failure if it were asked.
+        await batch.radio.loseCard()
+        await #expect(throws: ListingFailure.sessionChanged) { try await review.revalidate(selected) }
+        await batch.access.disconnect()
+        await batch.fixture.cleanup()
+    }
+
+    // KoeProbe compares the complete new list with the old one to see what the card kept.
+    @Test func aPlainSnapshotStillReadsAChangedList() async throws {
+        let batch = try await BluetoothBatch.make(), review = try await batch.access.makeDownloadReview(batch.authorization)
+        await batch.radio.beforeCount(2) { $0.apply(.added) }
+        await #expect(throws: ListingFailure.countChanged) { try await batch.access.snapshot() }
+        #expect(try await review.currentSession() == batch.authorization.snapshot.session) // as before this rule
+        #expect(try await batch.access.snapshot().entries.count == 4)
+        await #expect(throws: SessionFailure.staleSession) { try await review.currentSession() }
+        #expect(try await batch.access.snapshot().entries.count == 4) // also after the downloads have ended
+        await batch.access.disconnect()
+        await batch.fixture.cleanup()
+    }
+
+    @Test func aLateCountOfAnEarlierAuthorizationDoesNotEndTheCurrentOne() async throws {
+        let batch = try await BluetoothBatch.make(), gate = PR46Gate(), access = batch.access
+        let old = try await access.makeDownloadReview(batch.authorization), selected = batch.authorization.snapshot
+        await batch.radio.apply(.added); await batch.radio.holdNextCount(gate)
+        let late = Task { try await old.revalidate(selected) }
+        try await pr46Bounded { await gate.ready() }
+        await access.disconnect(); await batch.radio.restore()
+        let card = try #require(try await batchWhenIdle { try await access.discover() }.first)
+        _ = try await batchWhenIdle {
+            try await access.connect(card.id, device: String(repeating: "11", count: 16), transport: String(repeating: "22", count: 16))
+        }
+        let snapshot = try await access.refresh().snapshot
+        let authorization = try CardDownloadAuthorization(snapshot: snapshot, targets: snapshot.entries,
+            outputDirectory: batch.fixture.audio, confirmedTargets: true, confirmedOutput: true)
+        _ = try await access.makeDownloadSource(authorization)
+        let current = try await access.makeDownloadReview(authorization)
+        gate.open()
+        await #expect(throws: ListingFailure.countChanged) { try await late.value }
+        #expect(try await current.revalidate(snapshot).entries == snapshot.entries)
+        await access.disconnect()
         await batch.fixture.cleanup()
     }
 }
