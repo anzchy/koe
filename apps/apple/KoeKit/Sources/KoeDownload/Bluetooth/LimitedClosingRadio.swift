@@ -15,16 +15,20 @@ import os
 public final class LimitedClosingRadio: BluetoothRadio {
     private let base: any BluetoothRadio
     private let limit: Duration
-    private let clock: LimitClock
+    private let clock: any CardDeadlineClock
     /// The connections that are closing, and whether the limit of each has passed.
     private let closing = OSAllocatedUnfairLock(initialState: [UUID: Bool]())
 
     /// The limit has to be longer than the 5 s after which `CoreBluetoothRadio` gives up by
-    /// itself, so that it counts only if that did not help either. Tests replace `wait`, which
+    /// itself, so that it counts only if that did not help either. Tests give a `wait`, which
     /// returns when the limit is over.
+    ///
+    /// The real wait is not a closure here: built with Swift 6.3.3, a default argument that
+    /// sleeps on `ContinuousClock` ended the process when it was cancelled.
     public init(_ base: any BluetoothRadio, limit: Duration = .seconds(10),
-                wait: @escaping @Sendable (Duration) async throws -> Void = { try await ContinuousClock().sleep(for: $0) }) {
-        self.base = base; self.limit = limit; clock = LimitClock(sleep: wait)
+                wait: (@Sendable (Duration) async throws -> Void)? = nil) {
+        self.base = base; self.limit = limit
+        clock = wait.map { LimitClock(sleep: $0) } ?? ContinuousCardDeadlineClock()
     }
 
     /// Whether a connection was given up that Bluetooth has not closed yet.
