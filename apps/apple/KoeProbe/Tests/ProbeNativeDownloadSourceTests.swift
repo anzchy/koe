@@ -3,7 +3,7 @@ import Testing
 import KoeProtocol
 import KoeTransport
 import KoeSession
-import KoeDownload
+@_spi(CardAccess) import KoeDownload
 @testable import KoeProbeCore
 
 actor ProbeDownloadPhysical: BluetoothConnection {
