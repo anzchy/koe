@@ -207,6 +207,34 @@ extension CTests {
             with self.subTest(source=source):
                 self.assertEqual(found(source), [('NO_TIME_LIMIT', scope)])
 
+    def test_suites_of_the_same_name_do_not_share_a_limit(self):
+        wait = ' func a() async { await withCheckedContinuation { held = $0 } }'
+        limited, test = '@Suite(.timeLimit(.minutes(1))) ', '{\n    @Test' + wait + '\n}\n'
+        for name, sources, expected in (
+            ('nested in two suites', {'A': 'struct First {\n' + limited + 'struct Cases {}\n}\nstruct Second {\nstruct Cases ' + test + '}\n'}, 1),
+            ('in two files', {'A': 'struct First {\n' + limited + 'struct Cases {}\n}\n', 'B': 'struct Second {\nstruct Cases ' + test + '}\n'}, 1),
+            ('nested and not nested', {'A': limited + 'struct Cases {}\nstruct Second {\nstruct Cases ' + test + '}\n'}, 1),
+            ('extension of the other one', {'A': 'struct First {\n' + limited + 'struct Cases {}\n}\nstruct Second {\nstruct Cases {}\n}\n',
+                                            'B': 'extension Second.Cases ' + test}, 1),
+            ('private in two files', {'A': limited + 'private struct Cases {}\n', 'B': 'private struct Cases ' + test}, 1),
+            ('private beside one for all', {'A': limited + 'struct Cases {}\n', 'B': 'private struct Cases {}\nextension Cases ' + test}, 1),
+            ('in two private extensions', {'A': 'struct First {}\nprivate extension First {\n' + limited + 'struct Cases {}\n}\n',
+                                           'B': 'private extension First {\nstruct Cases ' + test + '}\n'}, 1),
+            ('extension of the limited one', {'A': 'struct First {\n' + limited + 'struct Cases {}\n}\n', 'B': 'extension First.Cases ' + test}, 0),
+            ('extension below a limited one', {'A': limited + 'struct First {\nstruct Cases {}\n}\n', 'B': 'extension First.Cases ' + test}, 0),
+            ('extension of a limited private one', {'A': limited + 'private struct Cases {}\nextension Cases ' + test, 'B': 'struct Cases {}\n'}, 0),
+            ('private one declared in an extension', {'A': 'struct First {}\nextension First.Cases ' + test
+                                                      + 'extension First {\n' + limited + 'private struct Cases {}\n}\n'}, 0),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(found({APP + file + '.swift': text for file, text in sources.items()}), [('NO_TIME_LIMIT', 'Cases')] * expected)
+
+    def test_helpers_come_from_the_suite_itself_not_from_its_namesake(self):
+        helper = 'func ready() async { await withCheckedContinuation { held = $0 } }'
+        source = ('struct First {\nstruct Cases {\n    %s\n}\n}\nstruct Second {\nstruct Cases {\n    %s\n    @Test func a() async { await ready() }\n}\n}\n')
+        self.assertEqual(found(source % (helper, 'func ready() {}')), [])
+        self.assertEqual(found(source % ('func ready() {}', helper)), [('NO_TIME_LIMIT', 'Cases')])
+
     def test_unbalanced_source_is_reported_not_skipped(self):
         for source in ('@Suite struct ATests {', 'struct A {}\n}\n', 'let text = """\nnever closed\n'):
             with self.subTest(source=source):

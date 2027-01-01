@@ -77,7 +77,7 @@ def marker_line(text, marker):
 
 def report_text_ended(text):
     lines = text.strip().splitlines()
-    return bool(lines) and lines[-1].startswith(END)
+    return bool(lines) and lines[-1] == END
 
 
 def report_ended(path):
@@ -138,7 +138,10 @@ class Session:
             raise Stop("SEND_NOT_CONFIRMED", "look at the pane before sending again")
 
     def ready(self):
-        return self.status() in ("idle", "done") and input_ready(self.screen())
+        if self.status() not in ("idle", "done"):
+            return False
+        text = self.screen()
+        return input_ready(text) and not work_goes_on(text)
 
     def stop(self, code, detail=""):
         raise Stop(code, detail + "\n" + self.screen())
@@ -161,7 +164,7 @@ class Session:
             self.stop("NOT_CLEARED", "text of the previous task is still there")
 
     def turn(self, brief, finished, limit):
-        """Send one brief and return when finished() is true and the agent has stopped."""
+        """Send one brief and return when finished() is true and the agent has stopped, also in the background."""
         before = self.screen()
         self.prompt("请完整阅读 %s 并按其执行。" % brief)
         started, seen_working, previous, still = self.clock(), False, None, 0
@@ -175,15 +178,18 @@ class Session:
             if status == "blocked":
                 self.stop("NEEDS_USER", brief.name)
             if not working:
-                if finished():
+                background, written = work_goes_on(text), finished()
+                if written and input_ready(text) and not background:
                     return
                 if new_quota_notice(before, text):
                     self.stop("QUOTA_USED_UP", brief.name)
-                if not seen_working and spent >= 60:
+                if not seen_working and not written and spent >= 60:
                     self.stop("NOT_STARTED", brief.name + ": do not send again before looking")
                 # An unknown dialog has no empty input box, so its text must not be needed here.
-                if not work_goes_on(text) and (spent > 120 and input_ready(text) or still >= STILL):
+                if not background and (spent > 120 and input_ready(text) or still >= STILL):
                     reason = "" if input_ready(text) else ": there is no empty input box; something may be waiting for an answer"
+                    if written:
+                        reason += "; the result is written"
                     if quota_notices(text):
                         reason += ": a quota notice from before this task is on screen; it does not prove the cause"
                     self.stop("STOPPED_WITHOUT_END", brief.name + reason)

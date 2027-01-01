@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import red_controls as r
 
@@ -196,6 +198,26 @@ class RunTests(RepoCase):
         shown = "SyntaxError: shown by a passing check\n"
         self.assertEqual(self.go([(shown, 0), (shown + "1 is wrong\n", 1)], [item])["controls"][0]["status"], "RED")
 
+    def test_raised_or_killed_named_test_is_not_red_whatever_else_failed(self):
+        command = "python3 -B -m unittest discover -s tests -p test_tool.py -v"
+        item = self.item(package=None, command=command, must_fail=["test_refuses"])
+        good = "test_refuses (test_tool.T.test_refuses) ... ok\n\nRan 1 test in 0.001s\n\nOK\n"
+        red = "FAIL: test_refuses (test_tool.T.test_refuses)\nTraceback\nAssertionError: 1\n"
+        ended = "Ran 2 tests in 0.1s\n"
+        raised = "ERROR: test_refuses (test_tool.T.test_refuses)\nTraceback\nKeyError: 'x'\n"
+        other = "FAIL: test_other (test_tool.T.test_other)\nTraceback\nAssertionError: 1\n"
+        set_up = "ERROR: setUpClass (test_tool.U)\nTraceback\nKeyError: 'x'\n"
+        for number, (log, code, status) in enumerate((
+                (raised + other + ended, 1, "RAISED"), (red + set_up + ended, 1, "RAISED"), (red + ended, 1, "RED"),
+                (red, -9, "ENDED_BY_SIGNAL"), (red, 137, "ENDED_BY_SIGNAL"), (red, 143, "ENDED_BY_SIGNAL"))):
+            with self.subTest(number):
+                self.out = self.out.with_name("named%d" % number)
+                result = self.go([(good, 0), (log, code)], [item])
+                self.assertEqual(result["controls"][0]["status"], status)
+                self.assertEqual(result["status"], "ALL_RED" if status == "RED" else "NOT_ALL_RED")
+        self.out = self.out.with_name("swift")
+        self.assertEqual(self.go([(self.PASSED, 0), (self.FAILED, 137)])["controls"][0]["status"], "ENDED_BY_SIGNAL")
+
     def test_real_syntax_error_in_a_plain_command_is_not_red(self):
         self.write("plain.py", "print(1)\n")
         subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
@@ -281,6 +303,51 @@ class RunTests(RepoCase):
             r.execute(r.load([self.item()], self.root)[0], self.root, self.out, run=run, report=lambda *_: None)
         self.assertEqual((self.root / "apps/apple/KoeKit/Sources/Guard.swift").read_text(), GUARD)
 
+    def test_signal_just_before_the_file_is_restored_does_not_leave_it_broken(self):
+        held, ended = r.held_signals, []
+
+        def late():
+            if ended.pop() if ended else False:
+                raise SystemExit(143)  # What the handler does when TERM arrives right here.
+            return held()
+
+        def run(argv, cwd, log, timeout):
+            Path(log).write_text(self.PASSED)
+            if "n >= 0" in (self.root / "apps/apple/KoeKit/Sources/Guard.swift").read_text():
+                ended.append(True)
+            return 0
+        with mock.patch.object(r, "held_signals", late), self.assertRaises(SystemExit):
+            r.execute(r.load([self.item()], self.root)[0], self.root, self.out, run=run, report=lambda *_: None)
+        self.assertEqual((self.root / "apps/apple/KoeKit/Sources/Guard.swift").read_text(), GUARD)
+
+    def test_signal_after_a_failed_restore_does_not_hide_it(self):
+        held, calls = r.held_signals, []
+
+        @contextlib.contextmanager
+        def cut_short():
+            calls.append(1)
+            with held() as received:
+                yield received
+            if len(calls) == 1:
+                raise SystemExit(143)  # TERM arrives as soon as it is no longer held.
+
+        def run(argv, cwd, log, timeout):
+            Path(log).write_text(self.PASSED)
+            return 0
+        with mock.patch.object(r, "held_signals", cut_short), mock.patch.object(r, "put_back", return_value=["Guard.swift: full"]):
+            with self.assertRaises((r.NotRestored, SystemExit)) as caught:
+                r.execute(r.load([self.item()], self.root)[0], self.root, self.out, run=run, report=lambda *_: None)
+        self.assertIsInstance(caught.exception, r.NotRestored)
+        rows = json.loads((self.out / "result.json").read_text())["controls"]
+        self.assertEqual([row["status"] for row in rows], ["NOT_RESTORED"])
+
+    def test_every_file_is_restored_even_when_one_cannot_be(self):
+        first, second = self.root / "first", self.root / "second"
+        second.write_text("broken")
+        failed = r.put_back({first / "absent": b"whole", second: b"whole"})
+        self.assertEqual((len(failed), second.read_text()), (1, "whole"))
+        self.assertIn("absent", failed[0])
+
     def test_only_a_clean_detached_worktree_is_changed(self):
         r.require_disposable(self.root)
         self.write("apps/apple/KoeKit/Sources/Guard.swift", GUARD + "// work\n")
@@ -294,6 +361,28 @@ class RunTests(RepoCase):
     def test_real_process_past_its_limit_is_reported(self):
         log = self.root.parent / "log"
         self.assertIsNone(r.invoke(["sleep", "30"], self.root, log, 0.05))
+
+    def test_process_left_by_a_failing_control_is_stopped_or_reported(self):
+        """The child is the test's own; its number is written down so that it can be ended here."""
+        log, mark = self.root.parent / "log", self.root.parent / "child"
+        code = ("import pathlib, subprocess, sys, time\n"
+                "child = subprocess.Popen(['sleep', '50'], start_new_session=%r)\n"
+                "pathlib.Path(%r).write_text(str(child.pid)); time.sleep(1.5); sys.exit(1)")
+
+        def gone():
+            try:
+                os.kill(int(mark.read_text()), 0)
+            except ProcessLookupError:
+                return True
+            return False
+        self.addCleanup(lambda: gone() or os.kill(int(mark.read_text()), signal.SIGKILL))
+        with mock.patch.object(r, "SETTLE", 0.3), mock.patch.object(r, "GRACE", 0.5):
+            self.assertEqual(r.invoke([sys.executable, "-c", code % (False, str(mark))], self.root, log, 30), 1)
+            self.assertTrue(gone(), "the next control would run beside it")
+            with mock.patch.object(r, "print", create=True), self.assertRaises(r.ProcessesLeft) as caught:
+                r.invoke([sys.executable, "-c", code % (True, str(mark))], self.root, log, 30)
+        self.assertIn(mark.read_text(), str(caught.exception))
+        self.assertFalse(gone(), "a process outside the command's group was signalled")
 
 
 if __name__ == "__main__":

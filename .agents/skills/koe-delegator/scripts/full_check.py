@@ -12,7 +12,7 @@ its build may have left work behind, so a person decides.
 When a run is interrupted, the command gets TERM and time to undo its changes. When the command
 fails, for example because a test reached its limit, what it left behind gets time to end, then
 its process group is stopped. Either way the lock is given back only after everything it started
-has ended; otherwise it stays, with the reason. After exit code 0 nothing is looked for."""
+has ended and red_controls.py has restored its files; otherwise it stays, with the reason. After exit code 0 nothing is looked for."""
 import argparse
 import contextlib
 import fcntl
@@ -200,6 +200,15 @@ def lost_tests(baseline, evidence):
     return sorted(before - executed_tests(evidence))
 
 
+def outcome(output):
+    """What the result file of this run says. check.py also ends with 0 for a plan or a query, and then writes none."""
+    try:
+        value = json.loads(output.read_text(encoding="utf-8"))
+        return "PASS" if value["status"] == "passed" and value["checks"] else "FAIL"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "NOT_RUN"
+
+
 def check(args, lock):
     repo = args.repo.resolve()
     name = args.name or time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -217,8 +226,11 @@ def check(args, lock):
     lost = lost_tests(args.baseline, evidence) if args.baseline else []
     for test in lost:
         print("LOST_TEST " + test)
-    print("FULL_CHECK %s %s" % ("PASS" if code == 0 and not lost else "FAIL", output))
-    return 1 if code or lost else 0
+    result = outcome(output)
+    if result == "PASS" and (code or lost):
+        result = "FAIL"
+    print("FULL_CHECK %s %s" % (result, output))
+    return 0 if result == "PASS" else 1
 
 
 def main():

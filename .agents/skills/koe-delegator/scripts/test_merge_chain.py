@@ -209,6 +209,16 @@ class ChainTests(unittest.TestCase):
         Path(ticket["agy"]).write_text(Path(ticket["opus"]).read_text())
         self.stops("AUDIT_NOT_PASSED", ticket)
 
+    def test_reports_without_the_exact_end_line_are_refused(self):
+        ticket = self.tickets[0]
+        for end in ("AUDIT_REPORT_END not finished", "AUDIT_REPORT_ENDING", "AUDIT_REPORT_END: after the last check"):
+            with self.subTest(end):
+                for who in ("opus", "agy"):
+                    self.report(ticket, who, end=end)
+                read = {key: Path(ticket[key]) for key in ("opus", "agy")}
+                self.assertEqual(m.audit_problems(dict(ticket, **read)), ["opus report has not ended", "agy report has not ended"])
+                self.stops("AUDIT_TIME_LIMIT", ticket)
+
     def test_report_about_another_commit_is_refused_even_if_it_names_this_one(self):
         ticket, other = self.tickets[0], "b" * 40
         for lines in ("- base：`%s`\n- head：`%s`" % (ticket["audited"], other),

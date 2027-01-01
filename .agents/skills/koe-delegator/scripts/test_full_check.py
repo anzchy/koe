@@ -1,3 +1,6 @@
+import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,8 @@ from unittest import mock
 
 import full_check as f
 import processes
+
+REAL_POPEN = subprocess.Popen
 
 
 def plain_signals():
@@ -200,6 +205,47 @@ class InterruptedTests(unittest.TestCase):
         self.assertFalse(self.running(test))
         self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
 
+    def broken_file(self, test_body):
+        """A repository whose test runs `test_body` once the code is broken, and a red_controls.py that cannot write it back."""
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "code.py").write_text("V = 1\n")
+        body = self.script("body.py", test_body)
+        for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"],
+                     ["config", "commit.gpgsign", "false"], ["add", "."], ["commit", "-qm", "base"], ["checkout", "-q", "--detach"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True)
+        spec = self.root / "controls.json"
+        spec.write_text(json.dumps([dict(id="v", file="code.py", old="V = 1", new="V = 2", must_fail=True,
+                                         command="if grep -q 'V = 2' code.py; then exec %s; fi" % " ".join(body))]))
+        code = ("import errno, pathlib, sys; sys.path.insert(0, %r); import red_controls as r\n"
+                "write = pathlib.Path.write_bytes\n"
+                "def full(path, data):\n"
+                "    if data == b'V = 1\\n': raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                "    return write(path, data)\n"
+                "pathlib.Path.write_bytes = full\nsys.exit(r.main())") % str(self.tools)
+        return repo, [sys.executable, "-B", "-c", code, "run", str(spec), "--worktree", str(repo), "--out", str(self.root / "out")]
+
+    def check_kept_for_a_broken_file(self, repo):
+        self.assertEqual((repo / "code.py").read_text(), "V = 2\n")
+        self.assertTrue(self.path.exists(), "the lock was given back while the code is still broken")
+        self.assertIn("could not restore", json.loads(self.path.read_text())["note"])
+        self.assertEqual(json.loads((self.root / "out/result.json").read_text())["status"], "NOT_RESTORED")
+
+    def test_interrupted_control_that_cannot_restore_the_file_keeps_the_lock(self):
+        repo, argv = self.broken_file("mark(os.getpid())\ntime.sleep(50)\n")
+        tool, test = self.start(*argv)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
+        self.assertFalse(self.running(test))
+        self.check_kept_for_a_broken_file(repo)
+        self.assertIn("code.py", tool.stdout.read())
+
+    def test_finished_control_that_cannot_restore_the_file_keeps_the_lock(self):
+        repo, argv = self.broken_file("mark(os.getpid())\nsys.exit(1)\n")
+        tool, _ = self.start(*argv)
+        self.assertEqual(tool.wait(20), processes.NOT_RESTORED)
+        self.check_kept_for_a_broken_file(repo)
+
     def test_command_that_has_to_be_killed_keeps_the_lock_and_says_why(self):
         tool, command = self.start(*self.script("deaf.py", "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nmark(os.getpid())\ntime.sleep(50)\n"), grace=0.5)
         tool.send_signal(signal.SIGTERM)
@@ -319,6 +365,47 @@ class FamilyTests(unittest.TestCase):
             family = processes.Family(7)
             self.assertEqual([family.running() for _ in tables], [[7, 8], [8], [8]])
         self.assertFalse(family.in_group, "the other group would be signalled")
+
+
+class ResultTests(unittest.TestCase):
+    """PASS needs the result file of this run; exit code 0 alone is not enough."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def check(self, repo, *options):
+        args = argparse.Namespace(repo=repo, name="result-test-%d" % os.getpid(), baseline=None, profile="skills", wait=0, options=list(options))
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown):
+            code = f.check(args, f.Lock(self.root / "check.lock", "me", report=lambda *_: None))
+        return code, shown.getvalue().split()[:2]
+
+    def test_plan_or_query_is_not_a_passed_check(self):
+        # The real check.py: both options end with 0 and run no check.
+        repo = Path(f.__file__).resolve().parents[4]
+        for option in ("--plan-only", "--plan", "--requires-retention-helper"):
+            with self.subTest(option), mock.patch.object(f.subprocess, "Popen", side_effect=self.quiet):
+                self.assertEqual(self.check(repo, option), (1, ["FULL_CHECK", "NOT_RUN"]))
+
+    def quiet(self, argv, **options):
+        return REAL_POPEN(argv, **{"stdout": subprocess.DEVNULL, **options})
+
+    def test_only_a_written_and_passed_result_is_a_pass(self):
+        good = dict(status="passed", checks=[dict(name="a", status="passed")])
+        for text, code, word in ((json.dumps(good), 0, "PASS"), (None, 1, "NOT_RUN"), ("{", 1, "NOT_RUN"), ("[]", 1, "NOT_RUN"),
+                                 (json.dumps(dict(good, status="ready")), 1, "FAIL"), (json.dumps(dict(good, status="failed")), 1, "FAIL"),
+                                 (json.dumps(dict(good, checks=[])), 1, "FAIL")):
+            def ran(_lock, _wait, argv, _repo, text=text):
+                output = Path(argv[argv.index("--output") + 1])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.unlink(missing_ok=True)
+                if text is not None:
+                    output.write_text(text)
+                return 0
+            with self.subTest(text), mock.patch.object(f, "run_locked", ran), mock.patch.object(f.Path, "exists", return_value=False):
+                self.assertEqual(self.check(self.root), (code, ["FULL_CHECK", word]))
 
 
 class BaselineTests(unittest.TestCase):

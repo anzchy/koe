@@ -49,6 +49,12 @@ class ScreenTests(unittest.TestCase):
         self.assertFalse(s.report_text_ended("grep AUDIT_REPORT_END\nAUDIT_REPORT_END\nmore"))
         self.assertFalse(s.report_text_ended(""))
 
+    def test_report_marker_must_be_the_whole_last_line(self):
+        for last in ("AUDIT_REPORT_END not finished", "AUDIT_REPORT_ENDING", "AUDIT_REPORT_END.", "AUDIT_REPORT_END: after the checks",
+                     "`AUDIT_REPORT_END`", "- AUDIT_REPORT_END"):
+            with self.subTest(last):
+                self.assertFalse(s.report_text_ended("VERDICT: PASS\n" + last + "\n"))
+
 
 class FakeHerdr:
     """One pane. `turn` is a list of (status, screen, effect) shown one per wait."""
@@ -127,7 +133,7 @@ class QueueTests(unittest.TestCase):
                          ["/clear", "brief", "/clear", "brief"])
 
     def test_report_alone_is_not_enough_while_the_agent_still_works(self):
-        herdr = FakeHerdr([("working", "x", self.write(0))])
+        herdr = FakeHerdr([("working", EMPTY, self.write(0))])
         error = self.stop("TIME_LIMIT", herdr, limit=300)
         self.assertEqual(len(herdr.prompts), 2)
         self.assertIn("A-brief.md", str(error))
@@ -209,6 +215,34 @@ class QueueTests(unittest.TestCase):
             brief.write_text("write %s and %s" % (report, s.END), encoding="utf-8")
         self.stop("STOPPED_WITHOUT_END", herdr)
 
+    BACKGROUND = "✻ Cooked for 11m 15s · done 2:47 AM · 1 shell still running\n" + EMPTY
+
+    def test_written_report_does_not_end_the_turn_while_a_background_command_runs(self):
+        herdr = FakeHerdr([("working", "x", None), ("idle", self.BACKGROUND, self.write(0)), *[("idle", self.BACKGROUND, None)] * 40,
+                           ("working", "x", lambda: seen.append(len(herdr.prompts))), ("idle", EMPTY, None),
+                           ("working", "x", None), ("idle", EMPTY, self.write(1))])
+        seen = []
+        try:
+            s.audit(herdr.session(), self.items, report=lambda *_: None)
+        except s.Stop as error:
+            self.fail("the next item was started beside the running command: %s" % error)
+        self.assertEqual((seen, len(herdr.prompts)), ([2], 4), "the next item was started beside the running command")
+
+    def test_last_report_is_not_called_finished_while_a_background_command_runs(self):
+        self.items = self.items[:1]
+        herdr = FakeHerdr([("working", "x", None), ("idle", self.BACKGROUND, self.write(0))])
+        self.stop("TIME_LIMIT", herdr, limit=600)
+
+    def test_session_with_a_background_command_is_not_cleared(self):
+        herdr = FakeHerdr([], screen=self.BACKGROUND)
+        self.stop("NOT_READY", herdr, ready_limit=60)
+        self.assertEqual(herdr.prompts, [])
+
+    def test_written_report_does_not_hide_an_open_box(self):
+        self.items = self.items[:1]
+        herdr = FakeHerdr([("working", "x", None), ("idle", "Something new\n> Option A\n  Option B\n", self.write(0))])
+        self.assertIn("the result is written", str(self.stop("STOPPED_WITHOUT_END", herdr)))
+
     def test_dialog_is_left_for_the_user(self):
         herdr = FakeHerdr([("working", "x", None), ("blocked", "Do you want to run it?", None)])
         self.stop("NEEDS_USER", herdr)
@@ -263,6 +297,14 @@ class ImplementTests(unittest.TestCase):
         herdr = FakeHerdr([("working", "x", None), ("idle", "⏺ T1_COMPLETE" + EMPTY, self.finish)], kind="claude")
         self.go(herdr)
         self.assertEqual(herdr.prompts[:2], ["/clear", "/cd " + str(self.root)])
+
+    def test_written_handoff_does_not_finish_while_a_background_command_runs(self):
+        shown = "⏺ T1_COMPLETE\n✻ Cooked for 3m · 1 shell still running\n" + EMPTY
+        times = []
+        herdr = FakeHerdr([("working", "x", None), ("idle", shown, self.finish), *[("idle", shown, None)] * 20,
+                           ("working", "x", lambda: times.append(herdr.now)), ("idle", "⏺ T1_COMPLETE\n✻ Cooked for 1m\n" + EMPTY, None)], kind="claude")
+        self.go(herdr)
+        self.assertTrue(times, "the running command was not waited for")
 
     def test_marker_mentioned_in_text_does_not_finish(self):
         text = "I will print T1_COMPLETE at the end" + EMPTY

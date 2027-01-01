@@ -14,11 +14,13 @@ The file is a list, or {"controls": [...]}. One control:
   note               free text
 
 `run` changes files, so it accepts only a clean worktree with a detached HEAD.
-A test run that reaches its limit is stopped. If something of it still runs after that, the file
-is restored and the whole run ends with PROCESSES_LEFT: later results could not be trusted.
+A test run that reaches its limit is stopped, and so is what a failed one leaves behind. If
+something of it still runs after that, the file is restored and the whole run ends with
+PROCESSES_LEFT: later results could not be trusted.
 Exit: 0 all red, 1 some control is not red, 2 bad file or worktree, 3 baseline failed,
-4 processes left."""
+4 processes left, 90 a file could not be restored; full_check.py then keeps its lock."""
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -28,16 +30,21 @@ import subprocess
 import sys
 import time
 
-from processes import Family, catch_stop_signals, held_signals, interrupted, stop_command, watch
+from processes import NOT_RESTORED, Family, catch_stop_signals, held_signals, interrupted, settle, stop_command, watch
 
 APPS = "apps/apple"
 FIELDS = {"id", "file", "old", "new", "count", "edits", "package", "filter", "command", "must_fail", "note"}
 GRACE = 10
+SETTLE = 30  # For helpers that outlive a failed test run for a moment.
 STRICT = ["-Xswiftc", "-swift-version", "-Xswiftc", "6", "-Xswiftc", "-strict-concurrency=complete"]
 
 
 class ProcessesLeft(Exception):
-    """A test run was stopped, but not everything it started has ended."""
+    """A test run ended or was stopped, but not everything it started has ended."""
+
+
+class NotRestored(Exception):
+    """A file that a control broke is still broken."""
 
 
 def git(root, *args):
@@ -243,7 +250,7 @@ def arguments(package, command, pattern):
 def invoke(argv, cwd, log, timeout):
     """Return the exit code, or None when the limit was reached and everything was stopped.
 
-    Raises ProcessesLeft when something still runs after the limit."""
+    Raises ProcessesLeft when something still runs after the limit or after a failure."""
     left = ""
     with open(log, "wb") as stream:
         process = code = family = None
@@ -254,29 +261,31 @@ def invoke(argv, cwd, log, timeout):
             if received:
                 interrupted(received[0])
             code = watch(process, family, timeout)
-            return code
         except subprocess.TimeoutExpired:
             pass
         finally:
-            if process is not None and code is None:
+            if process is not None and code != 0:
                 with held_signals() as received:
+                    if code is not None:
+                        settle(family, SETTLE, received)
                     # The tests have nothing to undo here, so only what still runs matters.
                     left = stop_command(process, GRACE, family)
                     left = left if "still running" in left or "listed" in left else ""
                     if left:
                         print("PROCESSES_LEFT " + left, file=sys.stderr, flush=True)
-    # Only after the limit: an interrupted run has left through its exception.
+    # Only after the limit or a failure: an interrupted run has left through its exception.
     if received:
         interrupted(received[0])
     if left:
         raise ProcessesLeft(left)
-    return None
+    return code
 
 
 def observe(log, swift):
     """What the log proves. Tests count by name, not by exit code."""
     failed = set(re.findall(r"✘ Test (\w+)\(.*(?:failed after|recorded an issue)", log))
-    failed |= set(re.findall(r"^(?:FAIL|ERROR): (test\w*) \((?!unittest\.loader)", log, re.M))
+    failed |= set(re.findall(r"^FAIL: (test\w*) \(", log, re.M))
+    raised = set(re.findall(r"^ERROR: (\w+) \((?!unittest\.loader)", log, re.M))  # Also setUpClass and the like.
     passed = set(re.findall(r"Test (\w+)\(.*\).* passed after", log))
     current = None  # unittest -v may put a description or printed text between the name and "ok"
     for line in log.splitlines():
@@ -291,9 +300,14 @@ def observe(log, swift):
         broken = "BUILD_ERROR"
     elif swift and not ran:
         broken = "NO_TEST_RUN"
-    elif "Traceback" in log and "AssertionError" not in log:
+    elif raised or "Traceback" in log and "AssertionError" not in log:
         broken = "RAISED"
-    return dict(failed=failed, passed=passed, named=ran or bool(passed), broken=broken)
+    return dict(failed=failed, raised=raised, passed=passed, named=ran or bool(passed), broken=broken)
+
+
+def ended_by_signal(code):
+    """A run that was cut short proves nothing, whatever its log already says."""
+    return code is not None and (code < 0 or 128 < code < 160)  # A shell reports the signal of its command as 128 + number.
 
 
 def not_started(code, log, before):
@@ -302,8 +316,6 @@ def not_started(code, log, before):
     `before` is the log of the passing baseline. Text that was already there is not a reason."""
     def new(pattern):
         return len(re.findall(pattern, log, re.M)) > len(re.findall(pattern, before, re.M))
-    if code < 0 or 128 < code < 160:  # A shell reports the signal of its command as 128 + number.
-        return "ENDED_BY_SIGNAL"
     if new(r"^\s*(?:SyntaxError|IndentationError|TabError)\b") or new(r"syntax error near|syntax error:"):
         return "BUILD_ERROR"
     if code in (126, 127) or new(r"can't open file|: No module named "):
@@ -321,6 +333,17 @@ def baselines(controls):
         names = sorted({test for member in members if member["must_fail"] is not True for test in member["must_fail"]})
         pattern = "|".join(sorted({member["filter"] for member in members}))
         yield arguments(value, None, pattern) if kind == "package" else arguments(None, value, None), names, members[0]
+
+
+def put_back(before):
+    """Write every file back, also after one of them failed. Returns what could not be restored."""
+    failed = []
+    for path, data in before.items():
+        try:
+            path.write_bytes(data)
+        except OSError as error:
+            failed.append("%s: %s" % (path, error.strerror or error))
+    return failed
 
 
 def is_swift(control):
@@ -353,15 +376,30 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
         report("PROCESSES_LEFT %s: %s. Nothing more was run" % (name, error))
         return result
 
+    def restore(name, before):
+        with held_signals() as received:
+            failed = put_back(before)
+            if not failed:
+                before.clear()
+            elif result["status"] != "NOT_RESTORED":
+                result["controls"].append(dict(id=name, status="NOT_RESTORED", detail="; ".join(failed)))
+                result["status"] = "NOT_RESTORED"
+                with contextlib.suppress(OSError):  # The disk may be full.
+                    save()
+        if failed:
+            raise NotRestored("; ".join(failed))
+        if received:
+            interrupted(received[0])
+
     for number, (argv, names, first) in enumerate(baselines(controls)):
         try:
             code, seen, seconds = attempt("baseline%d" % number, argv, first)
         except ProcessesLeft as error:
             return stop("baseline%d" % number, result["baseline"], error)
         absent = sorted(set(names) - seen["passed"]) if seen["named"] or is_swift(first) else []
-        state = "PASS" if code == 0 and not absent and not seen["failed"] else (
-            "TIMEOUT" if code is None else seen["broken"] if code and seen["broken"] else "FAILED" if code else "TESTS_NOT_RUN")
-        row = dict(status=state, failed=sorted(seen["failed"]), not_run=absent, seconds=seconds)
+        state = "PASS" if code == 0 and not absent and not seen["failed"] and not seen["raised"] else (
+            "TIMEOUT" if code is None else "ENDED_BY_SIGNAL" if ended_by_signal(code) else seen["broken"] if code and seen["broken"] else "FAILED" if code else "TESTS_NOT_RUN")
+        row = dict(status=state, failed=sorted(seen["failed"] | seen["raised"]), not_run=absent, seconds=seconds)
         result["baseline"].append(row)
         passed_logs[first["command"]] = text("baseline%d" % number)
         report("baseline%d %s failed=%s not_run=%s %ds" % (number, state, row["failed"], absent, seconds))
@@ -372,33 +410,34 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
     for control in controls:
         before, left = {}, None
         try:
-            for edit in control["edits"]:
-                path = root / edit["file"]
-                before.setdefault(path, path.read_bytes())
-                path.write_bytes(path.read_bytes().replace(edit["old"].encode(), edit["new"].encode()))
-            code, seen, seconds = attempt(control["id"], arguments(control["package"], control["command"], control["filter"]), control)
-        except ProcessesLeft as error:
-            left = error
+            try:
+                for edit in control["edits"]:
+                    path = root / edit["file"]
+                    before.setdefault(path, path.read_bytes())
+                    path.write_bytes(path.read_bytes().replace(edit["old"].encode(), edit["new"].encode()))
+                code, seen, seconds = attempt(control["id"], arguments(control["package"], control["command"], control["filter"]), control)
+            except ProcessesLeft as error:
+                left = error
+            finally:
+                restore(control["id"], before)
         finally:
-            with held_signals() as received:
-                for path, data in before.items():
-                    path.write_bytes(data)
-            if received:
-                interrupted(received[0])
+            restore(control["id"], before)  # Again, if a signal cut the first call short. Otherwise there is nothing left to do.
         if left is not None:
             return stop(control["id"], result["controls"], left)
         if git(root, "status", "--porcelain", "--untracked-files=no") != untouched:
             raise ValueError("%s: the command changed tracked files" % control["id"])
         names = control["must_fail"]
         missing = [] if names is True else sorted(set(names) - seen["failed"])
-        if names is True and code and not seen["broken"]:
+        if ended_by_signal(code):
+            seen["broken"] = "ENDED_BY_SIGNAL"
+        elif names is True and code and not seen["broken"]:
             seen["broken"] = not_started(code, text(control["id"]), passed_logs[control["command"]])
         state = ("TIMEOUT" if code is None else "NOT_RED" if code == 0 else seen["broken"]
                  or ("NOT_RED" if missing else "RED"))
-        row = dict(id=control["id"], status=state, failed=sorted(seen["failed"]), missing=missing, seconds=seconds)
+        row = dict(id=control["id"], status=state, failed=sorted(seen["failed"]), raised=sorted(seen["raised"]), missing=missing, seconds=seconds)
         result["controls"].append(row)
         save()
-        report("%s %s failed=%s missing=%s %ds" % (control["id"], state, row["failed"], missing, seconds))
+        report("%s %s failed=%s raised=%s missing=%s %ds" % (control["id"], state, row["failed"], row["raised"], missing, seconds))
     result["status"] = "ALL_RED" if all(row["status"] == "RED" for row in result["controls"]) else "NOT_ALL_RED"
     save()
     report(result["status"])
@@ -441,6 +480,10 @@ def main():
             print("OK %d controls" % len(controls))
             return 0
         result = execute(controls, root, args.out, args.timeout, report=lambda text: print(text, flush=True))
+    except NotRestored as error:
+        with held_signals(), contextlib.suppress(OSError):
+            print("NOT_RESTORED %s. The code is still broken there" % error, file=sys.stderr, flush=True)
+        os._exit(NOT_RESTORED)  # A closed terminal would otherwise turn this into another exit code.
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error)
         return 2

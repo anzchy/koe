@@ -10,6 +10,7 @@ import subprocess
 import time
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+NOT_RESTORED = 90  # Exit code of red_controls.py: a file it broke is still broken. Unusual, so that no other command means it.
 LOOK_EVERY = 1  # Seconds between two looks at the descendants of a running command.
 PS_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
@@ -139,6 +140,8 @@ def stop_command(process, grace, family):
     notes = []
     if killed:
         notes.append("the command was killed and could not undo its changes")
+    if process.returncode == NOT_RESTORED:
+        notes.append("the command could not restore the files it had changed")
     if left is None:
         notes.append("the running processes could not be listed")
     elif left:

@@ -24,7 +24,7 @@ COMMAND = 'python3 tools/ci/swift_test_waits.py update'
 VERSION = 1
 
 Finding = namedtuple('Finding', 'path line code scope test')
-Item = namedtuple('Item', 'kind name attributes private start begin end children')
+Item = namedtuple('Item', 'kind name written attributes private start begin end children')
 
 
 class NotRead(Exception):
@@ -159,10 +159,11 @@ def declarations(code, start, end):
         attributes = code[previous:mark.start()]
         index = previous = body[1] if body else mark.end()
         if body:
-            name = (mark.group('name') or 'init').rsplit('.', 1)[-1]
+            written = mark.group('name') or 'init'
+            name = written.rsplit('.', 1)[-1]
             private = bool(re.search(r'private\b(?!\()', _MODIFIERS.search(attributes).group()))
             children = [] if kind in ('func', 'init') else declarations(code, body[0] + 1, body[1] - 1)
-            items.append(Item(kind, name, attributes, private, mark.start(), body[0], body[1], children))
+            items.append(Item(kind, name, written, attributes, private, mark.start(), body[0], body[1], children))
 
 
 def _attribute(text, name):
@@ -234,6 +235,29 @@ class _File:
                 return '.'.join(names) or '(file)'
             names.append(inside.name)
             items = inside.children
+
+
+def _suites(file):
+    """(identity, item) of every type in a file. The identity is the full name, in which a part
+    that only this file can see also carries the file: another file may use the same name."""
+    hidden, found = set(), []
+
+    def named(outer, names):
+        for name in names:
+            outer += ((name, file.path) if outer + (name,) in hidden else name,)
+        return outer
+
+    def visit(items, outer, all_private):
+        for item in items:
+            if item.kind in _TYPES:
+                if item.kind != 'extension' and (item.private or all_private):
+                    hidden.add(outer + (item.name,))
+                identity = named(outer, item.written.split('.'))
+                found.append((identity, item))
+                visit(item.children, identity, item.kind == 'extension' and item.private)
+    # An extension can name what a shorter one declares, so it is read after that.
+    visit(sorted(file.items, key=lambda item: item.written.count('.') + 1 if item.kind == 'extension' else 0), (), False)
+    return found
 
 
 def _shared_text(file, item):
@@ -311,24 +335,21 @@ class _Target:
 
     def untimed(self):
         members, limited, tests = {}, set(), []
-
-        def visit(file, items, outer, outer_limited):
-            for item in items:
-                if item.kind in _TYPES:
-                    # The suite's own declaration counts for its extensions too.
-                    is_limited = outer_limited or _is_limited(item.attributes, 'Suite')
-                    if is_limited:
-                        limited.add(item.name)
-                    members.setdefault(item.name, []).append((file, item))
-                    visit(file, item.children, item, is_limited)
-                elif item.kind == 'func' and _attribute(item.attributes, 'Test') is not None:
-                    tests.append((file, item, outer))
         for file in self.files:
-            visit(file, file.items, None, False)
-        for file, test, suite in tests:
-            if _is_limited(test.attributes, 'Test') or suite and suite.name in limited:
+            tests += [(file, item, None, ()) for item in file.items]
+            for identity, suite in _suites(file):
+                # The suite's own declaration counts for its extensions too.
+                if _is_limited(suite.attributes, 'Suite'):
+                    limited.add(identity)
+                members.setdefault(identity, []).append((file, suite))
+                tests += [(file, item, suite, identity) for item in suite.children]
+        for file, test, suite, identity in tests:
+            if test.kind != 'func' or _attribute(test.attributes, 'Test') is None or _is_limited(test.attributes, 'Test'):
                 continue
-            if self._waits(file, test, members.get(suite.name, []) if suite else []):
+            # A limit also holds for the suites inside.
+            if any(identity[:length] in limited for length in range(1, len(identity) + 1)):
+                continue
+            if self._waits(file, test, members.get(identity, [])):
                 yield Finding(file.path, file.line(test.start), 'NO_TIME_LIMIT', suite.name if suite else test.name, test.name)
 
     def _waits(self, file, test, parts):
