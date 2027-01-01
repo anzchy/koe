@@ -2,7 +2,7 @@
 
 ## 结论
 
-复审后的版本（`1231063`）已通过全部本机离线检查。**从未真实切换过网络，这部分待验。**
+三轮整改后的版本（`eb10ad5`）已通过全部本机离线检查。**从未真实切换过网络，这部分待验。**
 
 | 项目 | 首轮（`996f549`） | 整改后（`ae46052`） | 复审后（`1231063`） |
 |---|---|---|---|
@@ -14,6 +14,13 @@
 | 环境 | macOS 27.0.1、Swift 6.4.4 | 同左。目标 macOS 26 CI 尚未运行 | 同左 |
 
 首轮的整套检查在 `d821de2`，之后两次小改动都重跑了 App 测试。
+
+第三轮整改（`eb10ad5`）来自第二位审核员的报告，App 327 个测试通过，60 项失败对照全部按预期失败：
+
+- **热点没有确认关闭时，标记保留。** 原来只要 Wi-Fi 回到“关闭”或“未加入”就清除标记，而热点可能还开着；重启后不知道热点状态时也一样。
+- **读取子网掩码时不越界。** macOS 会省掉掩码末尾的 0，原来的读法会多读几个字节。
+- **重新检查正在请卡关闭热点时退出，不再多请一次。**
+- 小改动：恢复时若网关与原来不同，等满时限再下结论；拷贝密码与“保密”标记一次写入；核对期间“我已加入”不可点；提示中的按钮名与界面一致。
 
 会等待信号的三组测试（切换流程、热点密码、演示）都有 1 分钟时限，其余三组没有等待。
 时限到了只会取消测试本身，不会取消模型自己的任务。所以切换流程的测试在被取消时会打开全部闸门，让流程走完；
@@ -31,9 +38,10 @@
 | 切换前记录；成功、失败、取消、强退都有恢复路径 | `markerThatCannotBeWrittenStopsTheSwitch`、`hotspotThatDidNotOpenIsStillClosedAndChecked`、`cancellingAnyStepClosesTheHotspotAndChecks`、`startAfterAnInterruptedSwitchChecksAndAsks` |
 | 三项结果分开，不互相推断 | `resultsAreIndependent`、`leavingTheCardIsNotGuessed`、`originalNetworkWithoutANameIsAtMostLikely` |
 | 失败时提供手动步骤和重新检查，不反复切换 | `failedReturnStopsAndCanBeCheckedAgain`、`manualStepsFitTheResult`、`appNeverNamesJoinsOrSwitchesANetwork` |
+| 热点没有确认关闭时不清除标记 | `unconfirmedClosingKeepsTheMarker`、`restartKeepsTheMarkerUntilTheUserFinishes` |
 | 读不到状态时不下结论，也不清除标记 | `failedReadingIsNotAnAbsence`、`answerThatTheAddressContradictsIsNotBelieved`、`unreadableStateDecidesNothing`、`failedReadingKeepsTheMarker` |
 | 不在用户不知情时联系同网段的其他设备 | `similarNetworkThatDroppedAndCameBackIsNotContacted`、`networkThatMayBeTheUsersOwnIsNotContacted`、`oneRequestAllowsOneCheck`、`unansweredChecksEndByThemselves`、`requestToCheckEndsWithTheNetwork` |
-| 退出说明与实际一致 | `quittingAsksAnUnconfirmedHotspotToCloseAgain`、`quittingAfterAnInterruptedSwitchPromisesNothing`、`quitNoticePromisesOnlyWhatHappens` |
+| 退出说明与实际一致 | `quittingAsksAnUnconfirmedHotspotToCloseAgain`、`quittingDuringARepeatedClosingDoesNotAskOnceMore`、`quittingAfterAnInterruptedSwitchPromisesNothing`、`quitNoticePromisesOnlyWhatHappens` |
 | 离线测试覆盖全部状态 | `everyStepCanBeLookedAt`、`everyResultCanBeLookedAt` |
 
 ## 取舍
@@ -59,7 +67,7 @@
 
 CoreWLAN 出错时也会返回“关闭”或“未加入”。网卡还有普通 IPv4 地址时，koe 能发现矛盾并按“读不到”处理；下面的情况仍分不出来：
 
-- 出错时网卡没有 IPv4 地址，例如只用 IPv6 的网络，或者正在等待分配地址。此时仍可能误判为“已离开”；原来就是关闭或未加入的，还会误清标记。
+- 出错时网卡没有 IPv4 地址，例如只用 IPv6 的网络，或者正在等待分配地址。此时仍可能误判为“已离开”；原来就是关闭或未加入、并且热点已确认关闭的，还会误清标记。
 - 手动设置的固定地址在 Wi-Fi 关闭后是否仍留在网卡上，没有实测。如果会留下，koe 会一直显示“无法判断”，并且不能开始切换。
 
 ## 未验证
