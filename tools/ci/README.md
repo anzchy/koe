@@ -33,6 +33,7 @@ policy must agree to narrow a path; policy changes themselves always run full.
 | Package locks of KoeKit, KoeCLI, KoeProbe and KoeApp | `verify_package_locks.py`, in every Apple lane |
 | Probe and native Apps (KoeProbe Debug, Koe Release) | Delegator `apple-probe`, CI-only `ci_plan.py` |
 | Design values and hard-coded value scan | P1 `python-contracts`, `tests/test_design_tokens.py` |
+| Fixed sleeps and unlimited waits in Swift tests | P1 `python-contracts`, `swift_test_waits.py` |
 | Linux-skipped NativeLauncherTests and BuilderIntegrationTests | CI wrapper, serial explicit class selection on macOS |
 | Swift credential integration fixtures and broad credential gates | Independent P1 `credential-safety` |
 | Destructive-command runtime and report guards | Independent P1 `command-safety` |
@@ -184,3 +185,62 @@ Mac job 显式使用 Python 3.12，真实运行 `test_ci_swift_reports.py` 的�
 - `.env` 若被列入检查名单则直接阻断且不读取。Python/JSON 与本工作流的 JSON 形式均结构化检查；**一般 YAML 不作为 JSON 解析，也不宣称经过凭证字段扫描**，须人工或另配专用 YAML 检查。当前工作流若不再是 JSON 兼容形式仍失败，不静默放宽。
 - 静态规则不是完整跨函数证明；反射、动态代码等仍需审核。源码、编译器及失败测试原文不进安全日志，输出只有固定原因、行号及不含文件名的源编号。无 Python PATH 不等于系统绝对路径没有 Python。
 - Apple 编排 mock 只验控制流，报告小夹具只验机制；符合平台的真实产品构建测试才是放行证据。固定合成报告夹具为嵌套沙箱禁用 SwiftPM 清单子沙箱，产品 CI 不使用该选项。
+
+## Swift 测试等待检查
+
+`swift_test_waits.py` 扫描 `apps/apple/*/Tests/` 和共用的 `KoeKit/Sources/KoeTestSupport/`，不需要 Swift 工具链，约 1 秒。
+
+| 报告 | 含义 | 怎样修 |
+|---|---|---|
+| `FIXED_SLEEP` | `Thread.sleep`、`usleep`、`nanosleep`、`sleep(` | 等事件本身，例如由测试打开的闸门或流 |
+| `NO_TIME_LIMIT` | 测试可能无限等待，自己和所在套件都没有 `.timeLimit` | 在 `@Suite` 或 `@Test` 上加 `.timeLimit(.minutes(1))`，并让等待在被取消时结束 |
+| `SOURCE_NOT_READ` | 括号或引号对不上，文件没有检查 | 修正源码；不能记入基线 |
+
+无限等待指 continuation、`for await`、`await x.next()`、不带时限的 `.wait()` 和 `waitUntilExit()`。
+
+```sh
+python3 tools/ci/swift_test_waits.py check    # 检查
+python3 tools/ci/swift_test_waits.py update   # 命中减少或改名后，更新基线
+```
+
+**基线** `swift_test_waits_baseline.json` 按“文件、套件、报告”记数，只能减少：
+
+- 命中变多：修代码。`update` 会拒绝，不会把它记进去。测试文件或套件改名也算新增，要顺手修好。
+- 命中变少：运行 `update`，和代码一起提交。
+- CI 还会与 PR 的目标提交比较，手改基线变大也会失败。本机不带 `--base` 时不做这项比较，输出会说明。
+- `update --accept-new` 会记入新命中，只用于基线还没进入目标分支，或者规则改严并提高了 `VERSION` 的时候。其他情况下用了，PR 的 CI 仍会失败。
+
+**只写时限还不够。** 时限到了只会取消测试。实测一个不响应取消的闸门：时限 60 秒，进程到 240 秒仍挂着，日志里也没有超时报告。
+所以闸门要用 `withTaskCancellationHandler` 在取消时放行，写法见 `apps/apple/KoeKit/Sources/KoeTestSupport/DownloadSimulation.swift`。检查分不出这一点，要靠审核。
+
+**能查到哪一层：** 测试函数、套件的属性和辅助方法、同一测试目标中被引用的类型和函数，一直追到共用的 `KoeTestSupport`。
+
+**时限算给谁：** 按完整的嵌套名称区分套件，`First.Cases` 的时限不算给 `Second.Cases`；文件私有的类型只在本文件内算同一个。扩展跟随它所扩展的类型，外层套件的时限也管里面的套件。扩展前面写模块名（`extension 模块名.类型名`）的认不出，会误报，也可能漏掉写在那里的辅助方法；现在没有这种写法。
+
+**会误报：** 引用了含等待的类型、却没有真正等待的测试；已有自制超时包装的等待。加 `.timeLimit` 即可。
+
+**会漏报：**
+
+- `await task.value`、`settle()`、`while` 空转，以及全局变量和类型别名背后的等待。
+- 产品代码里的等待，包括 `KoeAppCore` 的模拟录音卡和内存存储。
+- `Task.sleep` 一类挂起式睡眠。多数用于轮询、看门狗或故意挂起，按文字分不开，所以不查；用它判断先后仍是错误，要靠审核。
+- 套件里嵌套的辅助类型与全局的等待类型同名时，同一文件中别处引用的那个全局类型。
+- 字符串插值里的代码、宏和正则字面量。`experiments/` 不在范围内。
+
+两种写法不算问题：`while true { sleep(60) }` 是子进程在等父进程结束它，后面没有代码，不可能用来判断先后；把工作交给队列、只用 continuation 取回结果的，工作结束它就结束。
+
+这里用文本匹配而不是 Swift 语法树：语法树要在 macOS 上现编译，不能在 Linux 任务里运行，也做不到提交前几秒完成。
+
+## 提交前检查（可选）
+
+检查凭据（Python 和 JSON）、设计值和测试等待，约 1 秒。看的是暂存的内容，不是文件夹里的内容。脚本是 `tools/git-hooks/pre-commit`，单独放一个目录，是因为 `core.hooksPath` 指向整个目录，不能混入别的脚本。
+
+```sh
+git config core.hooksPath tools/git-hooks     # 启用，每个克隆做一次
+git config --unset core.hooksPath             # 停用
+git commit --no-verify                        # 只跳过这一次
+```
+
+- 启用后，`.git/hooks/` 里原有的钩子不再运行；同一克隆的所有工作树都会启用。没有这个目录的旧分支不会检查，Git 也不提示。
+- 缺少 `python3`，或该提交不含某个检查脚本时，会逐项列出跳过了什么，并允许提交。
+- 不运行 Swift 凭据检查和任何测试，每次都会提示。它不代替 CI。
