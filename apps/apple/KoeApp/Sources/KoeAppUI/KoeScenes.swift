@@ -25,7 +25,7 @@ public struct KoeScenes: Scene {
             CommandMenu("录音卡") {
                 CardListCommands(list: card.list)
                 Divider()
-                DownloadCommands(downloads: model.downloads, card: card)
+                DownloadCommands(downloads: model.downloads, card: card, network: network)
             }
             CommandMenu("播放") { PlaybackCommands(player: model.player) }
             CommandMenu("前往") { PageCommands(model: model, network: network) }

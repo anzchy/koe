@@ -22,8 +22,9 @@ import Testing
             "not-recorded": .refused(.notRecorded), "preparing": .preparing,
             "joining": .joining(.waiting), "wifi-off": .joining(.wifiOff), "no-address": .joining(.noAddress),
             "similar": .joining(.similarRange), "cannot-tell": .joining(.cannotTell), "checking": .joining(.checking),
-            "not-card": .joining(.notCard), "denied": .joining(.localNetworkDenied), "unreachable": .joining(.unreachable),
-            "connected": .connected, "closing": .closing, "restoring": .restoring
+            "refused": .joining(.refused), "timed-out": .joining(.timedOut), "no-wifi-route": .joining(.notOverWiFi),
+            "denied": .joining(.localNetworkDenied), "unreachable": .joining(.unreachable),
+            "connected": .connected, "card-confirmed": .confirmed, "closing": .closing, "restoring": .restoring
         ]
         for (name, phase) in expected {
             let model = await play(name) { $0 == phase }

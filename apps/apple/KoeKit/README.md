@@ -41,6 +41,10 @@ the stubs are synthetic descriptors; no recording files are opened.
 - `HotspotController` switches the card hotspot over one reserved, authenticated
   Bluetooth connection. `HotspotCommandPolicy` allows only on, off and status; the
   close result is `closed`, `stillOpen`, `unknown` or `notOpened`, never assumed.
+- `BluetoothCardAccess.makeHotspot(_:)` gives the App that controller under a download
+  authorization (#74). It connects only when the controller opens, and holds the card's
+  only connection until `end()`. `approve` refuses it unless the selection comes from the
+  same session; connecting to the same card again is another session.
 - `WiFiDownloadSource` is a `DownloadSource`, so selection, size, Ogg, digest,
   publication, registration and cancellation stay in the existing queue. Call
   `approve` before opening the hotspot; each file then uses its own TCP connection.

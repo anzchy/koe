@@ -37,10 +37,10 @@ import Observation
 
     /// The library at `place` and the downloads into it. Tests replace what belongs to the system.
     convenience init(_ start: AppStart, place: LibraryPlace, controls: (any MediaControls)?, sleep: any IdleSleepBlocking,
-                     storage: DownloadStorage = DownloadStorage()) {
+                     storage: DownloadStorage = DownloadStorage(), wifi: WiFiRoute = WiFiRoute()) {
         let user = LibraryUser()
         let library = LibraryAccess(place: place, beforeClosing: { await user.stop() })
-        let downloads = DownloadModel(library: library, sleep: sleep, storage: storage)
+        let downloads = DownloadModel(library: library, sleep: sleep, storage: storage, wifi: wifi)
         user.downloads = downloads
         self.init(start, library: library, controls: controls, downloads: downloads)
         cardCopies = library

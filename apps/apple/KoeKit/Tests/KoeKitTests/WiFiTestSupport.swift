@@ -56,6 +56,7 @@ actor HotspotLinkStub: HotspotLink {
     }
     func captured() -> [Write] { writes }
     func bodies() -> [Data] { writes.map(\.body) }
+    func submission(_ index: Int) -> UUID { submissions[index] }
     func answer(_ isOn: Bool, write index: Int) { pair.continuation.yield(HotspotReply(submission: submissions[index], isOn: isOn)) }
     func push(_ isOn: Bool) { pair.continuation.yield(HotspotReply(submission: UUID(), isOn: isOn)) }
     func disconnect() { pair.continuation.finish(throwing: BluetoothFailure.disconnected) }

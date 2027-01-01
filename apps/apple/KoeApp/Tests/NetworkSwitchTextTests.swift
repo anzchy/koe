@@ -36,6 +36,19 @@ import Testing
         #expect(report(.unknown, hotspot: nil).manualSteps.first?.contains("录音卡") == true)
     }
 
+    // #95: only a real reply names the card.
+    @Test func onlyAConfirmedReplyIsCalledTheCard() {
+        #expect(SwitchPhase.connected.title == "可能已连上")
+        #expect(SwitchPhase.confirmed.title == "已确认是录音卡")
+        #expect(SwitchPhase.connected.note.contains("才能确认"))
+        #expect(JoinStatus.localNetworkDenied.text.contains("允许后重试"))
+    }
+
+    @Test func expiredCheckIsNotCalledAnInterruption() {
+        #expect(SwitchEnding.expired.title.contains("过期") && SwitchEnding.expired.note?.contains("重新核对") == true)
+        #expect(SwitchEnding.expired.title != SwitchEnding.hotspotLost.title && SwitchEnding.hotspotLost.note != nil)
+    }
+
     @Test func everyStateHasItsOwnWords() {
         #expect(Set(JoinStatus.allCases.map(\.text)).count == JoinStatus.allCases.count)
         #expect(Set(SwitchRefusal.allCases.map(\.note)).count == SwitchRefusal.allCases.count)

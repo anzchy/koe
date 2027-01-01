@@ -115,22 +115,67 @@ import Testing
         await fixture.model.settle()
     }
 
-    @Test(arguments: [CardCheck.notCard, .localNetworkDenied])
-    func refusedCheckIsNotRepeatedByItself(answer: CardCheck) async {
-        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [answer])
+    // An open port proves nothing. Only the first real reply does.
+    @Test func reachablePortIsOnlyPossiblyTheCard() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot()
+        await hotspot.reply.close()
+        await hotspot.gate(.use).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.reply.arrival()
+        #expect(fixture.model.phase == .connected)
+        await hotspot.reply.open()
+        await hotspot.gate(.use).arrival()
+        #expect(fixture.model.phase == .confirmed)
+        await hotspot.gate(.use).open()
+        await fixture.model.settle()
+        #expect(fixture.report?.ending == .done)
+    }
+
+    // The reply may arrive while the user stops the transfer.
+    @Test func lateReplyDoesNotUndoTheCancelling() async {
+        let fixture = SwitchFixture(), hotspot = LateHotspot(fixture.network)
+        fixture.model.offer(hotspot, account: SyntheticHotspot.account)
+        await fixture.model.settle()
+        fixture.model.start()
+        #expect(await hotspot.beforeReply.isReached())
+        fixture.model.cancel()
+        await hotspot.beforeReply.open()
+        #expect(await hotspot.afterReply.isReached())
+        #expect(fixture.model.phase == .closing)
+        await hotspot.afterReply.open()
+        await fixture.model.settle()
+        #expect(fixture.report?.ending == .cancelled)
+    }
+
+    @Test(arguments: [SwitchEnding.expired, .hotspotLost])
+    func checkThatCannotHelpAnyMoreEndsTheSwitch(ending: SwitchEnding) async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.over(ending)])
+        await fixture.run(hotspot)
+        #expect(await hotspot.events == [.open, .check, .close])
+        #expect(fixture.report?.ending == ending)
+        let second = SwitchFixture(), stopped = second.hotspot(refusal: SwitchStopped(ending: ending))
+        await second.run(stopped)
+        #expect(await stopped.events == [.open, .close])
+        #expect(second.report?.ending == ending)
+    }
+
+    @Test func missingPermissionIsNotCheckedAgainByItself() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.localNetworkDenied])
         await fixture.run(hotspot) // until the time for joining is over
         #expect(await hotspot.events == [.open, .check, .close])
         #expect(fixture.report?.ending == .notJoined)
     }
 
-    @Test func cardThatIsNotReadyYetIsAskedAgain() async {
-        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.unreachable, .unreachable, .card])
+    @Test(arguments: [CardCheck.unreachable, .refused, .timedOut, .notOverWiFi])
+    func cardThatIsNotReadyYetIsAskedAgain(answer: CardCheck) async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [answer, answer, .reachable])
         await fixture.run(hotspot)
         #expect(await hotspot.events == [.open, .check, .check, .check, .use, .close])
     }
 
     @Test func userCanAskForAnotherCheck() async {
-        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.localNetworkDenied, .card])
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.localNetworkDenied, .reachable])
         await hotspot.gate(.check).close()
         await fixture.offer(hotspot)
         fixture.model.start()
@@ -191,7 +236,7 @@ import Testing
     // MARK: Failing and cancelling
 
     @Test func hotspotThatDidNotOpenIsStillClosedAndChecked() async {
-        let fixture = SwitchFixture(), hotspot = fixture.hotspot(closures: [.notOpened], refusesToOpen: true)
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(closures: [.notOpened], refusal: StubHotspot.Refused())
         await fixture.run(hotspot)
         #expect(await hotspot.events == [.open, .close])
         #expect(fixture.report == SwitchReport(ending: .notOpened, hotspot: .notOpened, left: .yes, original: .likely, internet: .reported))
@@ -270,6 +315,39 @@ import Testing
         await fixture.ticks.open()
         await fixture.model.settle()
         #expect(fixture.model.phase == .idle)
+    }
+
+    // Whoever offered it has to go on, however early it ended.
+    @Test func everyOfferThatIsNotUsedIsToldSoOnce() async {
+        let fixture = SwitchFixture(), first = UnusedHotspot(), second = UnusedHotspot()
+        #expect(fixture.model.canOffer)
+        fixture.model.offer(first, account: SyntheticHotspot.account)
+        #expect(!fixture.model.canOffer)
+        fixture.model.offer(second, account: SyntheticHotspot.account) // one at a time
+        #expect(second.count == 1 && first.count == 0)
+        fixture.model.cancel() // before anything is shown
+        await fixture.model.settle()
+        #expect(first.count == 1 && fixture.model.phase == .idle && fixture.model.canOffer)
+
+        let asked = UnusedHotspot()
+        fixture.model.offer(asked, account: SyntheticHotspot.account)
+        await fixture.model.settle()
+        #expect(fixture.model.phase == .confirming([]))
+        fixture.model.cancel()
+        #expect(asked.count == 1)
+
+        let quitting = UnusedHotspot()
+        fixture.model.offer(quitting, account: SyntheticHotspot.account)
+        await fixture.model.settle()
+        await fixture.model.endForQuit()
+        #expect(quitting.count == 1 && !fixture.model.canOffer)
+    }
+
+    @Test func earlierSwitchTurnsANewOneAway() async {
+        let fixture = SwitchFixture(marker: MemorySwitchMarker(.joined)), hotspot = UnusedHotspot()
+        fixture.model.offer(hotspot, account: SyntheticHotspot.account)
+        await fixture.model.settle()
+        #expect(hotspot.count == 1 && fixture.report?.ending == .lastTime && !fixture.model.canOffer)
     }
 
     // Stopping the wait is no proof of anything.

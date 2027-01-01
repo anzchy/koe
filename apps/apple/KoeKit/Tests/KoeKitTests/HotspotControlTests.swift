@@ -39,6 +39,11 @@ extension CommandSafety {
     }
 }
 
+private extension HotspotController {
+    /// Without a suspension in between, which the stream alone cannot guarantee.
+    func receiveTogether(_ replies: [HotspotReply]) { for reply in replies { receive(reply) } }
+}
+
 @Suite struct HotspotControlTests {
     private let on = Data([1]), off = Data([0])
 
@@ -111,6 +116,19 @@ extension CommandSafety {
         await link.answer(false, write: 0)
         try await downloadEventually { await !hotspot.isOpen }
         #expect(await hotspot.close() == .closed)
+    }
+    // Both notices are handled before the opening call gets to run again. The later one counts.
+    @Test func offRightAfterOnIsNotAnOpenHotspot() async throws {
+        let link = HotspotLinkStub([.hold, .reply(false)])
+        let hotspot = HotspotController(link: link, timing: steadyHotspot)
+        let opening = Task { try await hotspot.open() }
+        try await downloadEventually { await link.captured().count == 1 }
+        let submission = await link.submission(0)
+        await hotspot.receiveTogether([HotspotReply(submission: submission, isOn: true), HotspotReply(submission: submission, isOn: false)])
+        await #expect(throws: HotspotFailure.refused) { try await opening.value }
+        #expect(await !hotspot.isOpen)
+        #expect(await hotspot.close() == .closed) // still asked to close
+        #expect(await link.bodies() == [on, off])
     }
     @Test func cancellationStillWaitsForAConfirmedClose() async throws {
         let link = HotspotLinkStub([.reply(true), .hold])

@@ -11,6 +11,10 @@ struct DownloadPlan: Sendable {
     /// The attempt to continue from. `nil` for a first one.
     let previous: AttemptID?
     let selection: ListingSelection
+
+    var request: DownloadRequest {
+        DownloadRequest(session: selection.session, entry: selection.entry, candidate: selection.candidate, forceDownload: selection.forceDownload)
+    }
 }
 
 /// A queue for one recording, until it has given the library back.
@@ -78,6 +82,7 @@ struct DownloadBatch: Sendable {
     let card: BluetoothCardAccess
     let plans: [CardRecording.ID: DownloadPlan]
     private let audio: URL
+    private let authorization: CardDownloadAuthorization
     private let source: any DownloadSource
     private let review: CardDownloadReview
     private let storage: DownloadStorage
@@ -105,7 +110,7 @@ struct DownloadBatch: Sendable {
         guard !plans.isEmpty else { throw NothingToDownload() }
 
         audio = LibraryLayout(root: await library.root).audioDirectory
-        let authorization = try CardDownloadAuthorization(
+        authorization = try CardDownloadAuthorization(
             snapshot: choice.snapshot, targets: selections.filter(\.downloadRequired).map(\.entry), outputDirectory: audio,
             confirmedTargets: true, confirmedOutput: true)
         source = try await card.makeDownloadSource(authorization)
@@ -139,24 +144,55 @@ struct DownloadBatch: Sendable {
         }
     }
 
-    /// `repeats` is for a retry. It writes nothing and sends nothing.
-    func queue(for plan: DownloadPlan, repeats: Bool) async throws -> (RecordingQueue, TaskJournalQueueApproval) {
+    enum Check { case approved(ApprovedTransfer), refused(DownloadProblem) }
+
+    /// Reads the card's list once more, for all of `plans`. The hotspot belongs to the same
+    /// authorization and cannot be opened after that has ended. Nothing is switched on here.
+    func approve(_ plans: [DownloadPlan], over route: WiFiRoute) async -> Check {
+        if let refusal = await refusal() { return .refused(refusal) }
+        let session = authorization.snapshot.session
+        guard case .verifiedSerial(let account) = session.identity,
+              let connection = try? await card.makeHotspot(authorization, timing: route.hotspot) else {
+            return .refused(await refusal() ?? .checkFailed)
+        }
+        let reply = CardReply(), requests = plans.map(\.request)
+        let verifier = DownloadSelectionVerifier(sessions: review, lists: review, baseline: authorization.snapshot)
+        let source = WiFiDownloadSource(verifier: verifier, hotspot: connection.controller, hotspotSession: connection.session,
+                                        network: route.network, endpoint: route.endpoint, timing: route.transfer,
+                                        onCardConfirmed: { _ in reply.confirm() })
+        switch await source.approve(requests) {
+        case .unchanged:
+            guard let approval = await source.approvedBatch else { return .refused(.checkFailed) }
+            return .approved(ApprovedTransfer(connection: connection, source: source, approval: approval,
+                                              requests: requests, reply: reply, account: account))
+        case .changed: return .refused(await refusal() ?? .listChanged)
+        case .unknown: return .refused(await refusal() ?? .checkFailed)
+        }
+    }
+
+    /// `repeats` is for a retry. It writes nothing and sends nothing. The transport is the
+    /// only difference between the two: where a file comes from, and what was checked before.
+    func queue(for plan: DownloadPlan, repeats: Bool, over wifi: ApprovedTransfer? = nil) async throws -> (RecordingQueue, TaskJournalQueueApproval) {
         let selection = plan.selection, faults = DownloadStorageFaultRecorder()
         let mode: DownloadRegistrationMode = repeats || plan.previous != nil ? .manualRetry : .ordinary
-        let policy = DownloadRegistrationPolicy(library: library, selections: [selection], sessions: review, lists: review,
-                                                batchID: plan.batch, mode: mode)
+        let source: any DownloadSource = if let wifi { wifi.source } else { self.source }
+        let policy = if let wifi {
+            DownloadRegistrationPolicy(library: library, selections: [selection], approvedBatch: wifi.approval, batchID: plan.batch, mode: mode)
+        } else {
+            DownloadRegistrationPolicy(library: library, selections: [selection], sessions: review, lists: review,
+                                       batchID: plan.batch, mode: mode)
+        }
         let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: library), batchID: plan.batch)
         let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: audio, fault: storage.fault, faultRecorder: faults),
                                   managedPolicy: DownloadStorageFaultPolicy(base: storage.policy(policy), recorder: faults), lifecycleJournal: journal)
-        let id = try await queue.enqueue(DownloadRequest(session: selection.session, entry: selection.entry,
-                                                         candidate: selection.candidate, forceDownload: selection.forceDownload))
+        let id = try await queue.enqueue(plan.request)
         guard let waiting = await queue.snapshot().items.first else { throw DownloadIssue.stateUnknown }
         let approval = try TaskJournalQueueApproval(queued: waiting, selection: selection, stableItemID: plan.item, mode: mode)
         return (RecordingQueue(queue: queue, id: id, journal: journal, policy: policy, faults: faults), approval)
     }
 
     /// Why this recording was not downloaded.
-    func problem(of failed: RecordingQueue, plan: DownloadPlan) async -> DownloadProblem {
+    func problem(of failed: RecordingQueue, plan: DownloadPlan, over wifi: ApprovedTransfer? = nil) async -> DownloadProblem {
         if let refusal = await refusal() { return refusal }
         if !canWrite { return .notWritable } // nothing else helps before this
         if let fault = failed.faults.records().first {
@@ -166,6 +202,15 @@ struct DownloadBatch: Sendable {
             case .ioFailure, .unclassified: // KoeKit does not know the reason; the disk may show it
                 return missingSpace(for: plan.selection.entry).map(DownloadProblem.noSpace) ?? .storage
             }
+        }
+        if let wifi {
+            switch await wifi.source.verify(plan.request) {
+            case .unchanged: break
+            case .changed: return .approvalExpired
+            case .unknown: return .hotspotLost
+            }
+            // After a real reply the same word only means that one file was sent badly.
+            if !wifi.reply.isConfirmed, await failed.queue.failureHistory(for: failed.id).last == .unexpectedReply { return .notTheCard }
         }
         // KoeKit's queue uses one word for "refused by the check" and "sent, no answer".
         // Only the policy knows that the check refused, and then nothing was requested.
@@ -202,9 +247,8 @@ struct DownloadBatch: Sendable {
     /// is stored decides, because that is also what KoeKit compares.
     func observe(_ saved: SavedCopy, isListed: Bool?) async throws -> CardOriginal {
         try await storage.beforeObserving()
+        try await record(saved)
         let store = RetentionObservationStore(library: library)
-        try await store.recordDownload(RetentionDownloadRecord(attemptID: saved.attempt, download: .completeCopySaved,
-                                                               recordingID: saved.recording, copyID: saved.copy))
         let evidence: RetentionObservationEvidence = switch isListed {
         case true?: .completeComparablePresent
         case false?: .completeComparableAbsent
@@ -220,6 +264,12 @@ struct DownloadBatch: Sendable {
         case .downloadSucceededCardAnomalous: return .anomalous
         case .downloadSucceededCardUnconfirmed, .downloadFailed, nil: return .unknown
         }
+    }
+
+    /// Stores that the recording was saved, and nothing about its original.
+    func record(_ saved: SavedCopy) async throws {
+        try await RetentionObservationStore(library: library).recordDownload(
+            RetentionDownloadRecord(attemptID: saved.attempt, download: .completeCopySaved, recordingID: saved.recording, copyID: saved.copy))
     }
 
     // MARK: Ending

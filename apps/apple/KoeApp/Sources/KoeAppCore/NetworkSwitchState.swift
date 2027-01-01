@@ -11,8 +11,10 @@ public enum SwitchPhase: Equatable, Sendable {
     /// Records the original state, then opens the hotspot.
     case preparing
     case joining(JoinStatus)
-    /// The card itself was recognised; the transfer runs.
+    /// The card's port can be reached, so files are requested. That is no proof of the card.
     case connected
+    /// The card itself has answered the first request.
+    case confirmed
     case closing
     case restoring
     case finished(SwitchReport)
@@ -29,11 +31,16 @@ public enum JoinStatus: CaseIterable, Sendable {
     /// The network from before looks like the card, and nothing has changed yet.
     case similarRange
     case checking
-    case notCard, localNetworkDenied, unreachable
+    /// Why the card's port could not be reached, as far as the system says.
+    case refused, timedOut, notOverWiFi, localNetworkDenied, unreachable
 }
 
 public enum SwitchEnding: CaseIterable, Sendable {
     case done, cancelled, notOpened, notJoined
+    /// Too much time had passed since the card's list was checked. Nothing was transferred.
+    case expired
+    /// The card turned its hotspot off, or the Bluetooth connection that holds it was lost.
+    case hotspotLost
     /// Left over from an earlier run of the App.
     case lastTime
 }
@@ -69,8 +76,16 @@ public struct SwitchReport: Equatable, Sendable {
 
 // MARK: What the transfer provides
 
-/// The answer to whether the other side speaks the card's file protocol.
-enum CardCheck: Sendable { case card, notCard, unreachable, localNetworkDenied }
+/// Whether the card's port can be reached. Nothing is sent, so this never names the card.
+enum CardCheck: Equatable, Sendable {
+    case reachable
+    case refused, timedOut, notOverWiFi, localNetworkDenied, unreachable
+    /// Asking again cannot help.
+    case over(SwitchEnding)
+}
+
+/// Thrown by `open` when it knows more than that the hotspot did not open.
+struct SwitchStopped: Error { let ending: SwitchEnding }
 
 /// The card's hotspot and the transfer over it, provided by whoever starts a switch.
 /// The steps are called one at a time, in this order; `close` always comes last, and may
@@ -80,10 +95,16 @@ enum CardCheck: Sendable { case card, notCard, unreachable, localNetworkDenied }
 /// return soon after that, and by itself within a limited time, except `use`.
 protocol CardHotspot: Sendable {
     func open() async throws
-    /// Asks over Wi-Fi only. `card` needs a reply that fits the card's protocol; an open
-    /// port is not enough.
+    /// Asks over Wi-Fi only.
     func check() async -> CardCheck
     /// Returns when the transfer has ended, for whatever reason, and its sockets are closed.
-    func use() async
+    /// Calls `onCard` once a real reply has shown that the other side is the card.
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async
     func close() async -> HotspotClosure
+    /// The switch ended before `open`. None of the steps above was or will be called.
+    @MainActor func unused()
+}
+
+extension CardHotspot {
+    @MainActor func unused() {}
 }

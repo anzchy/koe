@@ -5,7 +5,8 @@ import KoeTransport
 /// model runs as usual, with a simulated network, card, keychain and clipboard. Nothing on
 /// this Mac is read or changed.
 struct DemoSwitch: Sendable {
-    enum Hold: Sendable { case looking, opening, checking, using, closing, restoring }
+    /// `requesting` is a transfer without a reply yet.
+    enum Hold: Sendable { case looking, opening, checking, requesting, using, closing, restoring }
 
     var before = WiFiReading.demo("10.0.0.2", "10.0.0.1")
     /// After the hotspot opened, as if the user had acted.
@@ -13,11 +14,13 @@ struct DemoSwitch: Sendable {
     /// After the hotspot closed. `nil` is the state from before.
     var after: WiFiReading?
     var changesConstantly = false
-    var check = CardCheck.card
+    var check = CardCheck.reachable
     /// The step that does not end by itself.
     var hold: Hold?
     var closure = HotspotClosure.closed
     var opens = true
+    /// Why it did not open, where that is known.
+    var stopped: SwitchEnding?
     var reportsNetwork = true
     var savesMarker = true
     var clearsMarker = true
@@ -61,7 +64,7 @@ struct DemoSwitch: Sendable {
         guard demo.agrees else { return }
         model.start()
         guard demo.cancels else { return }
-        while model.phase != .connected, !Task.isCancelled { await pause(.milliseconds(100)) }
+        while model.phase != .confirmed, !Task.isCancelled { await pause(.milliseconds(100)) }
         model.cancel()
     }
 }
@@ -91,10 +94,13 @@ struct DemoSwitch: Sendable {
         "similar": DemoSwitch(before: card),
         "cannot-tell": DemoSwitch(joined: WiFiReading(radio: .several)),
         "checking": DemoSwitch(hold: .checking),
-        "not-card": DemoSwitch(check: .notCard),
+        "refused": DemoSwitch(check: .refused),
+        "timed-out": DemoSwitch(check: .timedOut),
+        "no-wifi-route": DemoSwitch(check: .notOverWiFi),
         "denied": DemoSwitch(check: .localNetworkDenied),
         "unreachable": DemoSwitch(check: .unreachable),
-        "connected": DemoSwitch(hold: .using),
+        "connected": DemoSwitch(hold: .requesting),
+        "card-confirmed": DemoSwitch(hold: .using),
         "closing": DemoSwitch(hold: .closing),
         "restoring": DemoSwitch(hold: .restoring)
     ]
@@ -111,6 +117,8 @@ struct DemoSwitch: Sendable {
         "offline": DemoSwitch(reportsNetwork: false),
         "cancelled": DemoSwitch(hold: .using, cancels: true),
         "not-opened": DemoSwitch(closure: .notOpened, opens: false),
+        "expired": DemoSwitch(stopped: .expired),
+        "hotspot-lost": DemoSwitch(check: .over(.hotspotLost)),
         "not-joined": DemoSwitch(joined: home, joinLimit: 3),
         "hotspot-open": DemoSwitch(closure: .stillOpen),
         "hotspot-unknown": DemoSwitch(closure: .unknown(.noReply)),
@@ -167,6 +175,7 @@ private struct DemoHotspot: CardHotspot {
 
     func open() async throws {
         if demo.hold == .opening { await Self.untilCancelled() }
+        if let ending = demo.stopped { throw SwitchStopped(ending: ending) }
         guard demo.opens else { throw Refused() }
         await network.opened()
     }
@@ -174,7 +183,11 @@ private struct DemoHotspot: CardHotspot {
         if demo.hold == .checking { await Self.untilCancelled() }
         return demo.check
     }
-    func use() async { if demo.hold == .using { await Self.untilCancelled() } }
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {
+        if demo.hold == .requesting { await Self.untilCancelled() }
+        await onCard()
+        if demo.hold == .using { await Self.untilCancelled() }
+    }
     func close() async -> HotspotClosure {
         // Closing cannot be cancelled, so this ends after a while.
         if demo.hold == .closing { try? await Task.sleep(for: .seconds(60)) }

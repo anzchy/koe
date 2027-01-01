@@ -22,7 +22,12 @@ import Observation
     public let isDemo: Bool
     /// Clearing the marker failed, so the next start will ask again.
     public private(set) var markerRemains = false
+    /// `nil` until the hotspot was asked to close, and after a restart.
+    public private(set) var hotspotEnd: HotspotEnd?
     private var isHidden = false
+    /// Offered, and not begun yet. It is told when that will not happen any more.
+    private var offered: (number: Int, hotspot: any CardHotspot)?
+    @ObservationIgnored private var offers = 0
     /// A switch was begun and is not known to be over. True as long as the marker may exist.
     private var isUnfinished = false
 
@@ -34,10 +39,9 @@ import Observation
     @ObservationIgnored private var hotspot: (any CardHotspot)?
     @ObservationIgnored private var before = OriginalWiFi(kind: .unclear)
     @ObservationIgnored private var ending = SwitchEnding.lastTime
-    @ObservationIgnored private var hotspotEnd: HotspotEnd?
     @ObservationIgnored private var hasReadMarker = false
     @ObservationIgnored private var wantsCheck = false
-    @ObservationIgnored private var isQuitting = false
+    private var isQuitting = false
     /// Everything happens in this chain, one step after the other.
     @ObservationIgnored private var work: Task<Void, Never>?
     /// Cancels the running part of `work` that the user may cancel. What has to follow is
@@ -70,6 +74,15 @@ import Observation
     public var isPresented: Bool { phase != .idle && !isHidden }
     /// Whether quitting would leave the network in a state the user has to deal with.
     public var canQuit: Bool { !isUnfinished }
+    /// Whether a new switch can be offered. An earlier one has to be settled first.
+    public var canOffer: Bool { phase == .idle && offered == nil && !isQuitting }
+    /// Whether a switch is going on, up to its result.
+    public var isSwitching: Bool {
+        switch phase {
+        case .looking, .confirming, .preparing, .joining, .connected, .confirmed, .closing, .restoring: true
+        case .idle, .refused, .finished: false
+        }
+    }
 
     // MARK: What the user and the transfer ask for
 
@@ -79,9 +92,14 @@ import Observation
     /// Asks the user whether to switch. An unfinished switch has to be settled first.
     func offer(_ hotspot: any CardHotspot, account: String) {
         isHidden = false
+        guard offered == nil else { hotspot.unused(); return }
+        offers += 1
+        let number = offers
+        offered = (number: number, hotspot: hotspot)
         run {
             await self.readMarker()
-            guard self.phase == .idle, !self.isQuitting else { return }
+            guard self.offered?.number == number else { return } // withdrawn
+            guard self.phase == .idle, !self.isQuitting else { self.dropOffer(); return }
             self.phase = .looking
             await self.login.load(for: account)
             let found = await self.cancellably {
@@ -120,11 +138,12 @@ import Observation
         case .looking:
             stopStep()
             reset()
-        case .preparing, .joining, .connected:
+        case .preparing, .joining, .connected, .confirmed:
             phase = .closing
             stopStep()
         case .restoring: stopStep()
-        case .idle, .closing, .finished: break
+        case .idle: dropOffer()
+        case .closing, .finished: break
         }
     }
 
@@ -159,6 +178,7 @@ import Observation
         login.clearClipboard()
         stopStep()
         await work?.value
+        if offered != nil { reset() } // still a question: nothing was changed
     }
 
     // MARK: Joining
@@ -178,24 +198,30 @@ import Observation
             return nil
         }
         isUnfinished = true
+        offered = nil // from here on `close` is always called
         hotspotEnd = nil
         guard !Task.isCancelled else { return .cancelled }
-        do { try await hotspot.open() } catch { return Task.isCancelled ? .cancelled : .notOpened }
+        do { try await hotspot.open() } catch {
+            return Task.isCancelled ? .cancelled : (error as? SwitchStopped)?.ending ?? .notOpened
+        }
         guard !Task.isCancelled else { return .cancelled }
         phase = .joining(.waiting)
-        let isOnCard = await waitForCard(hotspot, from: reading)
+        let failure = await waitForCard(hotspot, from: reading)
         // The password has served its purpose, or is no longer needed.
         login.clearClipboard()
         login.conceal()
         guard !Task.isCancelled else { return .cancelled }
-        guard isOnCard else { return .notJoined }
+        if let failure { return failure }
         phase = .connected
-        await hotspot.use()
+        await hotspot.use { [weak self] in
+            if self?.phase == .connected { self?.phase = .confirmed }
+        }
         return Task.isCancelled ? .cancelled : .done
     }
 
-    /// Watches until the card itself has answered. Addresses only decide when to ask.
-    private func waitForCard(_ hotspot: any CardHotspot, from original: WiFiReading) async -> Bool {
+    /// Watches until the card's port can be reached, which is `nil`. Addresses only decide
+    /// when to ask.
+    private func waitForCard(_ hotspot: any CardHotspot, from original: WiFiReading) async -> SwitchEnding? {
         var last: WiFiReading?
         var equalReads = 0, readsSinceCheck = 0
         var hasMoved = false
@@ -203,7 +229,7 @@ import Observation
         wantsCheck = false
         for _ in 0..<joinLimit {
             let now = await reader.wifi()
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .cancelled }
             if now.hasMoved(since: original) { hasMoved = true }
             if now == last {
                 equalReads += 1
@@ -216,19 +242,21 @@ import Observation
 
             let isAsked = wantsCheck
             wantsCheck = false
-            let isDue = answer == nil || answer == .unreachable && readsSinceCheck >= Self.readsBetweenChecks
+            // A missing permission needs the user, who then asks for another check.
+            let isDue = answer == nil || answer != .localNetworkDenied && readsSinceCheck >= Self.readsBetweenChecks
             if now.place == .cardLike, isAsked || hasMoved && equalReads >= Self.readsToStart && isDue {
                 phase = .joining(.checking)
                 let reply = await hotspot.check()
-                guard !Task.isCancelled else { return false }
-                if reply == .card { return true }
+                guard !Task.isCancelled else { return .cancelled }
+                if reply == .reachable { return nil }
+                if case .over(let ending) = reply { return ending }
                 answer = reply
                 readsSinceCheck = 0
             }
             phase = .joining(Self.status(now.place, answer: answer, hasMoved: hasMoved))
             await pause(.seconds(1))
         }
-        return false
+        return .notJoined
     }
 
     private static func status(_ place: WiFiPlace, answer: CardCheck?, hasMoved: Bool) -> JoinStatus {
@@ -240,10 +268,12 @@ import Observation
         case .cardLike: break
         }
         switch answer {
-        case .notCard: return .notCard
+        case .refused: return .refused
+        case .timedOut: return .timedOut
+        case .notOverWiFi: return .notOverWiFi
         case .unreachable: return .unreachable
         case .localNetworkDenied: return .localNetworkDenied
-        case .card, nil: return hasMoved ? .checking : .similarRange
+        case .reachable, .over, nil: return hasMoved ? .checking : .similarRange
         }
     }
 
@@ -333,11 +363,18 @@ import Observation
 
     private func reset() {
         phase = .idle
+        dropOffer()
         hotspot = nil
         hotspotEnd = nil
         isHidden = false
         login.clearClipboard()
         login.conceal()
+    }
+
+    private func dropOffer() {
+        let unused = offered?.hotspot
+        offered = nil
+        unused?.unused()
     }
 
     private func run(_ step: @escaping @MainActor () async -> Void) {

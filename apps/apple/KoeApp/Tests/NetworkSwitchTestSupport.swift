@@ -116,7 +116,7 @@ actor StubHotspot: CardHotspot {
     private var returned: WiFiReading?
     private var answers: [CardCheck]
     private var closures: [HotspotClosure]
-    private let refusesToOpen: Bool
+    private let refusal: (any Error)?
     private(set) var events: [Event] = []
     /// What the marker said when the hotspot was about to open.
     private(set) var markerAtOpening: OriginalKind?
@@ -124,15 +124,15 @@ actor StubHotspot: CardHotspot {
 
     /// The last of `answers` and `closures` is repeated.
     init(_ network: StubNetwork, marker: MemorySwitchMarker, joined: WiFiReading? = .card, returned: WiFiReading? = .home,
-         answers: [CardCheck] = [.card], closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) {
+         answers: [CardCheck] = [.reachable], closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil) {
         self.network = network
         self.marker = marker
         self.joined = joined
         self.returned = returned
         self.answers = answers
         self.closures = closures
-        self.refusesToOpen = refusesToOpen
-        gates = [Gate(), Gate(), Gate(), Gate()]
+        self.refusal = refusal
+        gates = [Gate(), Gate(), Gate(), Gate(), Gate()]
     }
 
     nonisolated func gate(_ event: Event) -> Gate {
@@ -143,6 +143,8 @@ actor StubHotspot: CardHotspot {
         case .close: gates[3]
         }
     }
+    /// Before the first reply that shows the card.
+    nonisolated var reply: Gate { gates[4] }
 
     func count(_ event: Event) -> Int { events.filter { $0 == event }.count }
     func returns(to reading: WiFiReading?) { returned = reading }
@@ -151,7 +153,7 @@ actor StubHotspot: CardHotspot {
         events.append(.open)
         markerAtOpening = await marker.read()
         await gate(.open).pass()
-        if refusesToOpen { throw Refused() }
+        if let refusal { throw refusal }
         if let joined { await network.show(joined) }
     }
 
@@ -161,8 +163,10 @@ actor StubHotspot: CardHotspot {
         return answers.count > 1 ? answers.removeFirst() : answers[0]
     }
 
-    func use() async {
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {
         events.append(.use)
+        await reply.pass()
+        await onCard()
         await gate(.use).pass()
     }
 
@@ -172,6 +176,35 @@ actor StubHotspot: CardHotspot {
         if let returned { await network.show(returned) }
         return closures.count > 1 ? closures.removeFirst() : closures[0]
     }
+}
+
+/// A transfer whose first reply comes after it was cancelled.
+struct LateHotspot: CardHotspot {
+    let network: StubNetwork
+    let beforeReply = DownloadGate(), afterReply = DownloadGate()
+    init(_ network: StubNetwork) { self.network = network }
+
+    func open() async throws { await network.show(.card) }
+    func check() async -> CardCheck { .reachable }
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {
+        await beforeReply.pass()
+        await onCard()
+        await afterReply.pass()
+    }
+    func close() async -> HotspotClosure {
+        await network.show(.home)
+        return .closed
+    }
+}
+
+/// Counts how often it is told that it will not be used.
+@MainActor final class UnusedHotspot: CardHotspot {
+    private(set) var count = 0
+    func open() async throws {}
+    func check() async -> CardCheck { .unreachable }
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {}
+    func close() async -> HotspotClosure { .notOpened }
+    func unused() { count += 1 }
 }
 
 /// Remembers what was copied, without the clipboard of this Mac.
@@ -219,10 +252,10 @@ enum SyntheticHotspot {
         model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause)
     }
 
-    func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.card],
-                 closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) -> StubHotspot {
+    func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.reachable],
+                 closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil) -> StubHotspot {
         StubHotspot(network, marker: marker, joined: joined, returned: returned, answers: answers, closures: closures,
-                    refusesToOpen: refusesToOpen)
+                    refusal: refusal)
     }
 
     /// Up to the question whether to switch.

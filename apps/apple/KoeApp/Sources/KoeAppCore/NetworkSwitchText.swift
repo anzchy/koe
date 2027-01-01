@@ -8,7 +8,8 @@ extension SwitchPhase {
         case .refused: "没有开始切换"
         case .preparing: "正在打开卡热点"
         case .joining: "请加入卡热点"
-        case .connected: "已连上录音卡"
+        case .connected: "可能已连上"
+        case .confirmed: "已确认是录音卡"
         case .closing: "正在关闭卡热点"
         case .restoring: "正在检查网络"
         case .finished(let report): report.ending.title
@@ -23,9 +24,36 @@ extension SwitchPhase {
         case .refused(let refusal): refusal.note
         case .preparing: "先记下当前的网络状态，再让录音卡打开热点。"
         case .joining: "点菜单栏的 Wi-Fi 图标，选择下面的热点并输入密码。koe 会自动检测。"
-        case .connected: "正在通过卡热点传输。请不要切换网络。"
+        case .connected: "已连到热点上的文件服务，正在请求第一条录音。收到它的回复，才能确认对方是录音卡。请不要切换网络。"
+        case .confirmed: "正在通过卡热点传输。请不要切换网络。传完后会关闭热点，再用蓝牙核对卡上原件。"
         case .closing: "请稍等，随后会检查网络是否恢复。"
         case .restoring: "正在等系统连回原来的网络，最多约一分钟。koe 不会替你切换。"
+        }
+    }
+}
+
+extension NetworkSwitchModel {
+    /// The network of this Mac, on its own. `nil` while the page already says it.
+    public var networkText: String? {
+        switch phase {
+        case .preparing: "还没有改变"
+        case .joining: "等你加入卡热点"
+        case .connected: "可能已连上卡热点"
+        case .confirmed: "已连上卡热点"
+        case .closing: "还没有检查是否恢复"
+        case .restoring: "正在检查是否恢复"
+        case .idle, .looking, .confirming, .refused, .finished: nil
+        }
+    }
+
+    /// The card's hotspot, on its own.
+    public var hotspotText: String? {
+        switch phase {
+        case .preparing: "正在打开"
+        case .joining, .connected, .confirmed: "已打开"
+        case .closing: "正在关闭"
+        case .restoring: hotspotEnd?.text ?? "不知道是否已关闭"
+        case .idle, .looking, .confirming, .refused, .finished: nil
         }
     }
 }
@@ -60,17 +88,19 @@ extension JoinStatus {
         case .noAddress: "已加入一个网络，正在等它分配地址。"
         case .cannotTell: "无法判断 Wi-Fi 的状态。请确认只有一块 Wi-Fi 网卡打开。"
         case .similarRange: "原来的网络和卡热点的地址相似，还看不出变化。加入后请点“我已加入”。"
-        case .checking: "像是卡热点，正在核对是不是录音卡。"
-        case .notCard: "对方不是录音卡。请在 Wi-Fi 菜单里核对热点名称。"
-        case .localNetworkDenied: "koe 没有本地网络权限。请在“系统设置 > 隐私与安全性 > 本地网络”里允许，再点“我已加入”。"
-        case .unreachable: "像是卡热点，但录音卡没有回应，正在重试。如果在用 VPN，请先断开。"
+        case .checking: "像是卡热点，正在检查能不能连上录音卡。"
+        case .refused: "已到达对方，但它拒绝了连接，正在重试。如果一直这样，请在 Wi-Fi 菜单里核对热点名称。"
+        case .timedOut: "录音卡没有及时回应，正在重试。请把卡靠近 Mac。如果在用 VPN，请先断开。"
+        case .notOverWiFi: "不能通过 Wi-Fi 连到录音卡，正在重试。请确认 Wi-Fi 已打开，并已加入卡热点。"
+        case .localNetworkDenied: "koe 没有本地网络权限，连不上录音卡。请在“系统设置 > 隐私与安全性 > 本地网络”里允许后重试：点“我已加入”。"
+        case .unreachable: "没有连上录音卡，原因还不能确定，正在重试。如果在用 VPN，请先断开。"
         }
     }
 
     public var isWarning: Bool {
         switch self {
         case .waiting, .noAddress, .checking: false
-        case .wifiOff, .cannotTell, .similarRange, .notCard, .localNetworkDenied, .unreachable: true
+        case .wifiOff, .cannotTell, .similarRange, .refused, .timedOut, .notOverWiFi, .localNetworkDenied, .unreachable: true
         }
     }
 }
@@ -82,7 +112,18 @@ extension SwitchEnding {
         case .cancelled: "已取消"
         case .notOpened: "卡热点没有打开"
         case .notJoined: "没有连上录音卡"
+        case .expired: "核对已过期，没有传输"
+        case .hotspotLost: "卡热点提前关闭"
         case .lastTime: "上次切换网络没有结束"
+        }
+    }
+
+    /// What the title alone does not explain.
+    public var note: String? {
+        switch self {
+        case .expired: "从核对清单到打开热点间隔太久，卡上可能已有变化。请回到录音卡页，重新核对后再试。"
+        case .hotspotLost: "录音卡自己关闭了热点，或者和它的蓝牙连接断开了。"
+        case .done, .cancelled, .notOpened, .notJoined, .lastTime: nil
         }
     }
 }

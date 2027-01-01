@@ -73,6 +73,8 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 进行中：`recovering`（等待本机检查）、`preparing`、`checking`、`receiving`、`no-time`（剩余时间未知）、`saving`、`confirming`、`cancelling`、`stopping`。
 - 已暂停：`check-failed`、`not-answered`、`failed`、`bad-content`、`list-changed`、`other-card`、`no-space`、`not-writable`、`storage`、
   `not-published`、`not-registered`（已保存待登记）、`cleanup-unfinished`（已入库，本机收尾没完成）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
+- Wi-Fi 快传：`wifi-approving`、`wifi-switching`、`wifi-requesting`、`wifi-receiving`、`wifi-closing`、`wifi-confirming`、`wifi-not-used`、
+  `wifi-stopped`、`wifi-expired`、`hotspot-lost`、`not-the-card`、`hotspot-open`、`wifi-unpublished`、`use-bluetooth`（改用蓝牙前的确认）。
 - 已结束：`completed`、`partial`、`cancelled`、`not-started`、`start-check-failed`、`library-changed`、`library-unavailable`。
 - 上次运行留下的：`interrupted`（中断）、`recovered`（已补登记）。
 
@@ -81,10 +83,11 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 切换网络的各种状态用 `--demo=connect --network=名称` 查看，速度约为实际的 10 倍，不读取也不改变本机网络：
 
 - 过程：`looking`、`confirm`、`notes`、`similar-confirm`、`import`、`unreadable`、`preparing`、`joining`、`wifi-off`、`no-address`、
-  `similar`、`cannot-tell`、`checking`、`not-card`、`denied`、`unreachable`、`connected`、`closing`、`restoring`。
+  `similar`、`cannot-tell`、`checking`、`refused`、`timed-out`、`no-wifi-route`、`denied`、`unreachable`、`connected`（可能已连上）、
+  `card-confirmed`（已确认是录音卡）、`closing`、`restoring`。
 - 没有开始：`no-adapter`、`several`、`unsettled`、`not-recorded`。
 - 结果：`likely`、`confirmed`、`different`、`on-card`、`not-connected`、`wifi-still-off`、`wifi-still-on`、`unknown`、`offline`、
-  `cancelled`、`not-opened`、`not-joined`、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
+  `cancelled`、`not-opened`、`not-joined`、`expired`（核对已过期）、`hotspot-lost`（热点提前关闭）、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
 
 Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会检查。
 
@@ -128,15 +131,32 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 - 下载时只阻止空闲休眠。等待用户处理、结束或取消时立即放开；合盖仍会休眠，下载显示为中断。
 - 下载期间关闭窗口不退出 App。点 Dock 图标或用“前往”菜单可以重新打开窗口。
 
+## Wi-Fi 快传
+
+和蓝牙下载共用 `DownloadModel`：登记、重试、休眠、收尾和关库都是同一套，只有文件来源和核对清单的时机不同。
+热点与传输在 `WiFiTransfer.swift`，切换网络仍归 `NetworkSwitchModel`。
+
+顺序：蓝牙核对整批清单 → 用户确认 → 打开热点 → 加入 → 检查端口 → 逐条传输 → 关闭热点 → 蓝牙核对整批原件。
+
+- **核对只做两次。** 热点占用卡的唯一一条蓝牙连接，传输中读不到清单。关闭热点并核对之前，原件一律显示“待核对”，留存记录也只记“已保存”。
+- **“可能已连上”不等于“已确认是录音卡”。** 端口能连上只是可能；收到第一条录音的有效回复才算确认。
+- **核对会过期。** 从核对到打开热点默认限 2 分钟，用户停在确认页也计时。过期显示“核对已过期”，不说成中断；重新核对后可以直接再试。
+- **不会自己改用蓝牙。** 用户点“改用蓝牙下载…”并再次确认后才开始。取消后不保留这个意图。已入库的不重传。
+- **检查网络恢复期间不能开始蓝牙下载。** 蓝牙本身不依赖 Mac 的网络，但卡的连接要等热点关闭才空出来，这时用户也可能要处理网络。有了结果就可以开始，网络没恢复也行。
+- **热点没有确认关闭时** 停下，保留连接。在切换结果里“重新检查”会再请卡关闭一次；也可以放弃这条连接，直接核对原件。
+- **收完但没有入库的文件** 显示“已收完、待核对”，保留在本机，不自动发布。已入库、没登记的只在本机补登记。
+- **取消和退出** 先停止传输，再关热点，再结束队列，最后关库。这期间不主动断开蓝牙，因为只有它能关热点。
+
 ## 切换到卡热点
 
 按 #79 的结论，采用手动引导加自动检测。koe 不加入、不断开网络，也不开关 Wi-Fi；不读网络名称，所以不需要定位权限。
 规则在 `NetworkSwitchModel`，判断在 `NetworkReading.swift`，只有 `SystemNetworkReader` 向系统读取状态。
 
-顺序：用户确认 → 记录原状态并写标记 → 打开热点 → 用户加入 → 核对是卡 → 传输 → 关闭热点 → 检查是否恢复。
+顺序：用户确认 → 记录原状态并写标记 → 打开热点 → 用户加入 → 检查端口 → 传输 → 关闭热点 → 检查是否恢复。
 开始之后，无论成功、失败还是取消，都会走最后两步。
 
-- **地址只决定何时去核对。** 只有录音卡按文件协议作出回应，才算连上。原网络和卡同网段时，地址变过或用户点了“我已加入”才去核对。
+- **地址只决定何时去检查端口。** 原网络和卡同网段时，地址变过或用户点了“我已加入”才去检查。
+- **检查失败各有提示，** 并自动重试。没有本地网络权限时不重试，等用户允许后点“我已加入”。
 - **四项结果分开报告：** 卡热点、是否离开、原网络、互联网。没有网络名称，所以连着网络时最多说“很可能已恢复”。
 - **互联网只看系统的判断**（`NWPathMonitor`）。koe 不访问网站，也不发送内容。还连着或可能连着卡热点时，写“无法判断”。
 - **没有恢复时** 显示手动步骤和“重新检查”。重新检查只读状态；热点没有确认关闭时，会再请录音卡关闭一次。

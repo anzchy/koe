@@ -107,7 +107,9 @@ public actor HotspotController {
         opening = task
         let verdict = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
         if case .failed(let failure) = verdict { throw failure }
-        guard isOpen else { throw lost ? HotspotFailure.connectionLost : HotspotFailure.cancelled }
+        guard isOpen else { // confirmed, and withdrawn before this call could go on
+            throw lost ? HotspotFailure.connectionLost : closing == nil ? HotspotFailure.refused : HotspotFailure.cancelled
+        }
     }
     private func performOpen() async -> Verdict {
         do {
@@ -118,9 +120,7 @@ public actor HotspotController {
             }
         } catch { lost = true; return .failed(.connectionLost) }
         guard !Task.isCancelled else { return .failed(.cancelled) }
-        let verdict = await perform(on: true, timeout: timing.open)
-        if case .confirmed = verdict { on = true; openingConfirmed = true }
-        return verdict
+        return await perform(on: true, timeout: timing.open)
     }
 
     // Safe to call at any time and more than once. Runs to its own end even if the
@@ -194,13 +194,18 @@ public actor HotspotController {
         current.verdict = verdict; current.waiter = nil; pending = current
         waiter?.resume(returning: verdict)
     }
-    private func receive(_ reply: HotspotReply) {
+    // Internal for tests, which hand over two replies at once.
+    func receive(_ reply: HotspotReply) {
         guard let pending, pending.verdict == nil else {
             if !reply.isOn { on = false } // the card turned it off by itself
             return
         }
         guard reply.submission == pending.id else { return }
-        if reply.isOn == pending.wanted { settle(pending.id, .confirmed) }
+        if reply.isOn == pending.wanted {
+            // Noted here and not by the waiting call: an "off" may be handled before that goes on.
+            if pending.wanted { on = true; openingConfirmed = true }
+            settle(pending.id, .confirmed)
+        }
         else if pending.wanted { settle(pending.id, .failed(.refused)) }
         else { contradicted = true } // may be late; keep waiting for the real answer
     }

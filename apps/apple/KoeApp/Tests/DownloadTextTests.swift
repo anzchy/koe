@@ -77,9 +77,35 @@ import Testing
     @Test func wordingIsPlainChinese() {
         let all = phases.flatMap { [text.title($0), text.note($0, saved: 1, unregistered: 1, total: 3)] }
         for line in all {
-            #expect(line.range(of: "[A-Za-z]{2,}", options: .regularExpression).map { ["koe", "Mac"].contains(String(line[$0])) } ?? true)
+            #expect(line.range(of: "[A-Za-z]{2,}", options: .regularExpression).map { ["koe", "Mac", "Wi"].contains(String(line[$0])) } ?? true)
             #expect(!line.contains("/"))
         }
+    }
+
+    // The measurement of #8 is not complete, so nothing may promise a speed.
+    @Test func wiFiIsNotPromisedToBeFaster() {
+        for phase in phases {
+            let words = text.title(phase) + text.note(phase, saved: 1, unregistered: 1, total: 3)
+            #expect(!words.contains("倍") && !words.contains("更快"))
+        }
+    }
+
+    @Test func expiredCheckIsNotAnInterruption() {
+        #expect(!DownloadProblem.approvalExpired.title.contains("中断"))
+        #expect(DownloadProblem.approvalExpired.note.contains("重新核对"))
+    }
+
+    @Test func originalBeforeTheLastCheckIsNotCalledPresent() {
+        var item = DownloadItem(.synthetic("one"))
+        item.result = .saved
+        item.original = .pending
+        #expect(text.status(item) == "已入库 · 卡上原件待核对")
+    }
+
+    @Test func bluetoothQuestionNamesEveryRecording() {
+        let question = text.bluetoothQuestion(["录音甲", "录音乙"])
+        #expect(question.contains("2 条") && question.contains("录音甲") && question.contains("录音乙"))
+        #expect(question.contains("从头下载") && question.contains("不会重传"))
     }
 
     @Test func resultAndOriginalAreShownNextToEachOther() {
@@ -200,6 +226,18 @@ private final class TestClock: @unchecked Sendable {
         #expect(try downloads("receiving").progress.remaining != nil)
         #expect(try downloads("no-time").progress.remaining == nil)
         #expect(try downloads("no-time", page: "library").progress.received > 0)
+    }
+
+    @Test func bluetoothQuestionCanBeLookedAt() throws {
+        let model = try downloads("use-bluetooth")
+        #expect(model.isConfirmingBluetooth && !model.remainingItems.isEmpty)
+        model.confirmBluetooth()
+        #expect(model.phase == .running(.receiving) && !model.isConfirmingBluetooth)
+    }
+
+    @Test func everyStepCanBeLookedAt() throws {
+        let shown = try DemoDownloads.names.map { try downloads($0).phase }
+        #expect(DownloadStep.allCases.allSatisfy { shown.contains(.running($0)) })
     }
 
     @Test func buttonsOnlyChangeTheDemo() throws {
