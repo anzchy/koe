@@ -110,6 +110,33 @@ import Testing
         for canClose in [true, false] { #expect(note(canClose).contains("可能还开着")) }
     }
 
+    // #115: what the note asks for first is what the main button does.
+    @Test func mainButtonDoesWhatTheNoteAsksFor() {
+        for canClose in [true, false] {
+            let note = text.note(.paused(.hotspotNotClosed), saved: 1, unregistered: 0, total: 1, canCloseHotspot: canClose)
+            #expect(note.contains(DownloadProblem.hotspotNotClosed.actions[0].button))
+        }
+        #expect(DownloadAction.checkCard.button == "核对卡上原件")
+        for problem in DownloadProblem.all where problem.actions == [.end] && (problem.note.contains("请先") || problem.note.contains("全部录音")) {
+            #expect(problem.note.contains("结束"), "\(problem)")
+        }
+        for problem in [DownloadProblem.connectionLost, .libraryUnavailable, .libraryChanged, .checkFailed] {
+            #expect(text.dismissButton(.finished(.failed(problem))) == "返回录音卡")
+        }
+        for ending in [DownloadEnding.completed, .partial, .cancelled] { #expect(text.dismissButton(.finished(ending)) == "完成") }
+        #expect(text.note(.finished(.failed(.libraryUnavailable)), saved: 0, unregistered: 0, total: 1).contains("返回后"))
+        let occupied = LibraryProblem.downloadNotFinished
+        #expect(occupied.action == .retry && occupied.advice.contains("重试") && occupied.advice.contains("退出 koe"))
+    }
+
+    @Test func onlyProblemsAreMarked() {
+        for phase in phases {
+            let isPaused = if case .paused = phase { true } else { false }
+            #expect(phase.isProblem == isPaused)
+        }
+        #expect(DownloadPhase.finished(.failed(.checkFailed)).isProblem && !DownloadPhase.idle.isProblem)
+    }
+
     @Test func expiredCheckIsNotAnInterruption() {
         #expect(!DownloadProblem.approvalExpired.title.contains("中断"))
         #expect(DownloadProblem.approvalExpired.note.contains("重新核对"))
@@ -263,6 +290,26 @@ private final class TestClock: @unchecked Sendable {
     @Test func everyStepCanBeLookedAt() throws {
         let shown = try DemoDownloads.names.map { try downloads($0).phase }
         #expect(DownloadStep.allCases.allSatisfy { shown.contains(.running($0)) })
+    }
+
+    // #115: these steps are about the whole batch.
+    @Test(arguments: [("wifi-closing", 5), ("wifi-confirming", 5), ("hotspot-open", 2), ("stopping", 1)])
+    func stepsForTheWholeBatchNameNoSingleRecording(name: String, saved: Int) throws {
+        let model = try downloads(name)
+        #expect(model.currentItem != nil && model.shownTitle == nil)
+        #expect(model.shownCount == "已入库 \(saved) 条，共 5 条")
+    }
+
+    @Test func stepsForOneRecordingNameIt() throws {
+        for name in ["receiving", "checking", "wifi-requesting", "failed"] {
+            let model = try downloads(name)
+            #expect(model.shownTitle == model.currentItem?.title && model.shownTitle != nil)
+            #expect(model.shownCount == DownloadText().remaining(model.remainingCount))
+        }
+        for name in ["preparing", "completed", "not-started"] {
+            let model = try downloads(name)
+            #expect(model.shownTitle == nil && model.shownCount == nil)
+        }
     }
 
     @Test func buttonsOnlyChangeTheDemo() throws {

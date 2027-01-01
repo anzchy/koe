@@ -41,7 +41,7 @@ struct SecretForm: View {
             }
             #if DEBUG
             if isDemo {
-                Text("演示模式：填 32 个 0 即可通过，不会保存。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text("演示模式：填 32 个 0 即可通过，不会保存。").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             #endif
             HStack(spacing: KoeTokens.Spacing.sm) {
@@ -50,6 +50,7 @@ struct SecretForm: View {
                 Button(button, action: send).buttonStyle(KoePrimaryButtonStyle()).disabled(isBusy)
             }
         }
+        .multilineTextAlignment(.leading) // the page around it is centred
         .onAppear { isFocused = true }
         .onDisappear { text = "" }
     }

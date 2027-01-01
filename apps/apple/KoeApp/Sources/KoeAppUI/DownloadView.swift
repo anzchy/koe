@@ -13,14 +13,14 @@ struct DownloadPanel: View {
             VStack(spacing: KoeTokens.Spacing.lg) {
                 DownloadSymbol(phase: downloads.phase)
                 VStack(spacing: KoeTokens.Spacing.tight) {
-                    Text(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                    note.font(KoeFont.body).foregroundStyle(.secondary)
+                    Text.wrapping(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
+                    note.font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 }
-                if downloads.isActive, let item = downloads.currentItem {
+                if let count = downloads.shownCount {
                     VStack(spacing: KoeTokens.Spacing.tight) {
-                        Text(item.title).font(KoeFont.listTitle)
+                        if let title = downloads.shownTitle { Text(title).font(KoeFont.listTitle) }
                         if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress) }
-                        Text(text.remaining(downloads.remainingCount)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                        Text(count).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                     }
                 }
                 DownloadButtons(downloads: downloads)
@@ -49,9 +49,9 @@ struct DownloadPanel: View {
     }
 
     private var noteText: Text {
-        Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
-                       total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen,
-                       canCloseHotspot: downloads.canCloseHotspot))
+        Text.wrapping(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
+                                total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen,
+                                canCloseHotspot: downloads.canCloseHotspot))
     }
 
     // Each button tells the model, which alone decides. Never over the sheet of the switch.
@@ -94,14 +94,15 @@ private struct DownloadSymbol: View {
 /// The only view that reads the bytes, so a new number redraws nothing else.
 struct DownloadProgressView: View {
     let progress: DownloadProgress
+    var alignment = HorizontalAlignment.center
     private let text = DownloadText()
 
     var body: some View {
         let bytes = text.bytes(received: progress.received, target: progress.target), left = text.timeLeft(progress.remaining)
-        VStack(spacing: KoeTokens.Spacing.xs) {
+        VStack(alignment: alignment, spacing: KoeTokens.Spacing.xs) {
             ProgressView(value: Double(progress.received), total: Double(max(progress.target, progress.received, 1)))
                 .tint(KoeTokens.Palette.progressGraphic.color)
-            Text(bytes + " · " + left).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text(bytes + " · " + left).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("下载进度")
@@ -129,7 +130,7 @@ private struct DownloadButtons: View {
                     }
                 }
             case .finished:
-                Button("完成", action: downloads.dismiss)
+                Button(DownloadText().dismissButton(downloads.phase), action: downloads.dismiss)
                     .buttonStyle(KoePrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
             case .idle, .stopping: EmptyView()
@@ -139,7 +140,7 @@ private struct DownloadButtons: View {
 
     @ViewBuilder private var running: some View {
         if downloads.isCancellingCurrent {
-            Text("正在取消这条录音…").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text("正在取消这条录音…").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         } else if downloads.canCancelCurrent, downloads.remainingCount > 1 {
             Button("取消这条", action: downloads.cancelCurrent)
         }
@@ -175,7 +176,7 @@ private struct DownloadRow: View {
             WaveformBadge()
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
                 Text(item.title).font(KoeFont.listTitle).lineLimit(1)
-                Text(text.subtitle(item)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text(text.subtitle(item)).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             Spacer(minLength: 0)
             if let symbol { Image(systemName: symbol.name).foregroundStyle(symbol.color.color) }
@@ -223,14 +224,22 @@ struct DownloadStrip: View {
     }
 
     @ViewBuilder private func current(_ downloads: DownloadModel) -> some View {
-        Text(text.title(downloads.phase)).font(KoeFont.listTitle)
-        if downloads.isActive, let item = downloads.currentItem {
-            Text(item.title + " · " + text.remaining(downloads.remainingCount))
+        HStack(spacing: KoeTokens.Spacing.tight) {
+            if downloads.phase.isProblem {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(KoeTokens.Palette.warningGraphic.color)
+                    .accessibilityHidden(true)
+            }
+            Text(text.title(downloads.phase))
+        }
+        .font(KoeFont.listTitle)
+        if let count = downloads.shownCount {
+            Text([downloads.shownTitle, count].compactMap { $0 }.joined(separator: " · "))
                 .font(KoeFont.listSubtitle)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 .lineLimit(1)
         }
-        if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress) }
+        if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress, alignment: .leading) }
         HStack(spacing: KoeTokens.Spacing.sm) {
             Button("查看下载", action: model.connectCard)
             if case .finished = downloads.phase { Button("完成", action: downloads.dismiss) }
@@ -238,7 +247,8 @@ struct DownloadStrip: View {
     }
 
     @ViewBuilder private func earlier(_ downloads: DownloadModel, _ note: String) -> some View {
-        Text(note).font(KoeFont.listSubtitle).fixedSize(horizontal: false, vertical: true)
+        // No fixed size: it would also hold for the narrowest column, and make the window's content too tall.
+        Text(note).font(KoeFont.listSubtitle)
         HStack(spacing: KoeTokens.Spacing.sm) {
             if downloads.recoveryFailed {
                 Button("重试") { Task { await downloads.recover() } }.disabled(downloads.isRecovering)

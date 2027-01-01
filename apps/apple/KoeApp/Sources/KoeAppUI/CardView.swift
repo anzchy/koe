@@ -147,7 +147,7 @@ private struct CardPanel<Controls: View>: View {
             }
             VStack(spacing: KoeTokens.Spacing.tight) {
                 Text(title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                Text(note).font(KoeFont.body).foregroundStyle(.secondary)
+                Text(note).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             VStack(spacing: KoeTokens.Spacing.sm) { controls }
             CardNoticeView(card: card)

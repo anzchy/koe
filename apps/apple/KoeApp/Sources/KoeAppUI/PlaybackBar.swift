@@ -95,7 +95,7 @@ private struct PlaybackProblemView: View {
     var body: some View {
         HStack(spacing: KoeTokens.Spacing.md) {
             Label {
-                Text(problem.message).font(KoeFont.body).fixedSize(horizontal: false, vertical: true)
+                Text(problem.message).font(KoeFont.body)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(KoeTokens.Palette.warningGraphic.color)
             }
@@ -104,7 +104,7 @@ private struct PlaybackProblemView: View {
             switch problem.action {
             case .retry: Button("重试", action: player.retry)
             case .reloadLibrary: Button("重新读取录音库") { Task { await library.load(); player.retry() } }
-            case .showInFinder: Button("在访达中显示") { if let recording = player.recording { library.showInFinder(recording) } }
+            case nil: EmptyView()
             }
         }
     }

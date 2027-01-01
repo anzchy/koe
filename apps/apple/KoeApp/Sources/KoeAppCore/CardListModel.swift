@@ -177,7 +177,7 @@ public struct CardChoice: Equatable, Sendable {
 
     // MARK: Selecting
 
-    private var canSelect: Bool { state == .complete && library == .known && !isLocked }
+    var canSelect: Bool { state == .complete && library == .known && !isLocked }
 
     public func canPick(_ recording: CardRecording) -> Bool {
         guard canSelect, !recording.isTooLarge else { return false }
@@ -197,6 +197,8 @@ public struct CardChoice: Equatable, Sendable {
 
     private var new: [CardRecording] { recordings.filter { $0.copy != .fileMissing && canPick($0) } }
     public var newCount: Int { new.count }
+    /// Also counts those whose file on this Mac is missing.
+    var availableCount: Int { recordings.filter(canPick).count }
 
     /// Adds every recording that was not downloaded to the selection.
     public func selectAllNew() {

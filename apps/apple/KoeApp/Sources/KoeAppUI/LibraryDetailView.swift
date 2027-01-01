@@ -33,7 +33,7 @@ private struct RecordingHeader: View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.lg) {
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
                 Text(text.title(recording)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                Text(text.details(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text(text.details(recording)).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             .textSelection(.enabled)
             if let state = text.fileState(recording.file), let advice = text.fileAdvice(recording.file) {
@@ -66,11 +66,11 @@ private struct FirstUseGuide: View {
         VStack(spacing: KoeTokens.Spacing.lg) {
             Image(systemName: "sensor.tag.radiowaves.forward")
                 .font(KoeFont.symbol)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 .accessibilityHidden(true)
             VStack(spacing: KoeTokens.Spacing.tight) {
                 Text("还没有录音").font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                Text("连接录音卡，把录音下载到本机。").font(KoeFont.body).foregroundStyle(.secondary)
+                Text("连接录音卡，把录音下载到本机。").font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             VStack(spacing: KoeTokens.Spacing.sm) {
                 step(1, "连接录音卡", "等卡上白灯闪烁")
@@ -81,7 +81,7 @@ private struct FirstUseGuide: View {
             Button("连接录音卡", action: connect)
                 .buttonStyle(KoePrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
-            Text("请先关闭“得到”App，避免占用录音卡连接。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text("请先关闭“得到”App，避免占用录音卡连接。").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .multilineTextAlignment(.center)
         .padding(KoeTokens.Spacing.xl)
@@ -92,7 +92,7 @@ private struct FirstUseGuide: View {
         HStack {
             Text("\(number). \(title)").font(KoeFont.body)
             Spacer()
-            Text(note).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text(note).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .combine)
     }

@@ -19,18 +19,24 @@ struct HotspotLoginView: View {
                     LabeledContent("还没有保存") { editButton("输入…", label: "输入热点名称和密码") }
                 }
             case .unreadable:
-                Text("读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。").foregroundStyle(KoeTokens.Palette.errorText.color)
+                Label("读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(KoeTokens.Palette.errorText.color)
                 Button("重试", action: login.reload)
             case .ready:
                 if login.isEditing { HotspotLoginForm(login: login, canCancel: true) } else { stored }
             }
             if let lock = login.lock, login.state == .ready || login.state == .missing {
-                Text(lock.text).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text(lock.text).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             if let notice = login.notice {
-                Text(notice.text)
-                    .font(KoeFont.listSubtitle)
-                    .foregroundStyle(notice.isWarning ? KoeTokens.Palette.errorText.color : KoeTokens.Palette.textSecondary.color)
+                Group {
+                    if notice.isWarning {
+                        Label(notice.text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(KoeTokens.Palette.errorText.color)
+                    } else {
+                        Text(notice.text).foregroundStyle(KoeTokens.Palette.textSecondary.color)
+                    }
+                }
+                .font(KoeFont.listSubtitle)
             }
         }
         .font(KoeFont.body)
@@ -80,14 +86,15 @@ private struct HotspotLoginForm: View {
     var body: some View {
         Text(login.state == .ready ? "请重新输入这张录音卡热点的名称和密码。存入钥匙串后才会替换原来的。"
                                    : "请输入录音卡热点的名称和密码。只需输入一次，只存入本机钥匙串。")
-            .foregroundStyle(.secondary)
+            .foregroundStyle(KoeTokens.Palette.textSecondary.color)
         TextField("热点名称", text: $name)
+            .textFieldStyle(.roundedBorder) // a grouped form draws none of its own
             .focused($isNameFocused)
             .onAppear {
                 name = login.name ?? "" // shown anyway, and often right
                 isNameFocused = true
             }
-        SecureField("热点密码", text: $phrase).onSubmit(save)
+        SecureField("热点密码", text: $phrase).onSubmit(save).textFieldStyle(.roundedBorder)
         if let problem {
             Label(problem.text, systemImage: "exclamationmark.triangle.fill")
                 .font(KoeFont.listSubtitle)

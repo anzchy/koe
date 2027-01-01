@@ -71,7 +71,7 @@ struct ColumnNote: View {
     var body: some View {
         Text(text)
             .font(KoeFont.body)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(KoeTokens.Palette.textSecondary.color)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

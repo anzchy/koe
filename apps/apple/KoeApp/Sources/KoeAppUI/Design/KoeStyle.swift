@@ -43,3 +43,16 @@ struct KoePrimaryButtonStyle: ButtonStyle {
             .opacity(isEnabled ? (configuration.isPressed ? KoeTokens.Opacity.pressed : 1) : KoeTokens.Opacity.disabled)
     }
 }
+
+enum KoeStyle {
+    /// The second line of a row that can be selected. On the highlight only the system's own
+    /// style is certain to be readable; anywhere else it is too pale for small text.
+    static func rowSubtitle(isSelected: Bool) -> AnyShapeStyle {
+        isSelected ? AnyShapeStyle(.secondary) : AnyShapeStyle(KoeTokens.Palette.textSecondary.color)
+    }
+}
+
+extension Text {
+    /// For text that wraps and may name Wi-Fi. VoiceOver reads it as it was written.
+    static func wrapping(_ words: String) -> Text { Text(words.keepingWiFiTogether).accessibilityLabel(words) }
+}

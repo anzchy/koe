@@ -43,10 +43,10 @@ struct NetworkSwitchView: View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
             HStack(spacing: KoeTokens.Spacing.sm) {
                 if isBusy { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                Text(network.phase.title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
+                Text.wrapping(network.phase.title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
             }
             if !network.phase.note.isEmpty {
-                Text(network.phase.note).font(KoeFont.body).foregroundStyle(.secondary)
+                Text.wrapping(network.phase.note).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
         }
     }
@@ -101,7 +101,7 @@ struct NetworkSwitchView: View {
             if let recordings { state("录音", recordings) }
             if network.phase == .confirmed || network.phase == .connected, let item = downloads.currentItem {
                 state("正在下载", item.title)
-                if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress) }
+                if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress, alignment: .leading) }
             }
             if let text = network.networkText { state("Mac 网络", text) }
             if let text = network.hotspotText { state("卡热点", text) }
@@ -111,7 +111,7 @@ struct NetworkSwitchView: View {
     private func state(_ name: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
             Text(name).font(KoeFont.listTitle)
-            Text(value).font(KoeFont.body).foregroundStyle(.secondary)
+            Text.wrapping(value).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name + "：" + value)
@@ -180,7 +180,7 @@ private struct NetworkNote: View {
     let isWarning: Bool
 
     var body: some View {
-        Label(text, systemImage: isWarning ? "exclamationmark.triangle.fill" : "info.circle")
+        Label { Text.wrapping(text) } icon: { Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "info.circle") }
             .font(KoeFont.body)
             .foregroundStyle(isWarning ? KoeTokens.Palette.warningText.color : KoeTokens.Palette.textSecondary.color)
     }
@@ -197,7 +197,7 @@ private struct SwitchReportView: View {
                 HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
                     Image(systemName: "waveform").foregroundStyle(KoeTokens.Palette.textSecondary.color)
                     Text("录音").font(KoeFont.listTitle)
-                    Text(recordings).font(KoeFont.body).foregroundStyle(.secondary)
+                    Text(recordings).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("录音：" + recordings)
@@ -211,12 +211,12 @@ private struct SwitchReportView: View {
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
                 Text("接下来").font(KoeFont.listTitle).accessibilityAddTraits(.isHeader)
                 ForEach(Array(report.manualSteps.enumerated()), id: \.offset) { index, step in
-                    Text("\(index + 1). \(step)").font(KoeFont.body)
+                    Text.wrapping("\(index + 1). \(step)").font(KoeFont.body)
                 }
             }
         }
         if let advice = report.forgetAdvice {
-            Text(advice).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text.wrapping(advice).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
     }
 
@@ -225,7 +225,7 @@ private struct SwitchReportView: View {
             Image(systemName: isGood ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(isGood ? KoeTokens.Palette.successGraphic.color : KoeTokens.Palette.warningGraphic.color)
             Text(name).font(KoeFont.listTitle)
-            Text(answer).font(KoeFont.body).foregroundStyle(.secondary)
+            Text.wrapping(answer).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name + "：" + answer)

@@ -19,7 +19,7 @@ struct CardSettingsView: View {
         Form {
             Section("已保存的录音卡") {
                 if card.savedCards.isEmpty {
-                    Text("还没有。第一次连接成功后，密钥会保存在本机钥匙串。").foregroundStyle(.secondary)
+                    Text("还没有。第一次连接成功后，密钥会保存在本机钥匙串。").foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 }
                 ForEach(card.savedCards) { saved in
                     LabeledContent(saved.name) {
@@ -52,7 +52,7 @@ struct CardSettingsView: View {
             Section("连接状态") {
                 LabeledContent("录音卡", value: (card.connectedCard.map { $0.name + " · " } ?? "") + card.phase.status)
                 if case .problem(let problem) = card.phase {
-                    Text(problem.note).foregroundStyle(.secondary)
+                    Text(problem.note).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                     // A key is entered again with the forms above, one of which may be open.
                     if editing == nil, problem.action != .editKey {
                         HStack { CardProblemButtons(card: card, problem: problem) }
@@ -79,11 +79,11 @@ struct CardSettingsView: View {
 
     @ViewBuilder private var hotspot: some View {
         if card.connectedCard == nil {
-            Text("连接录音卡后，可以在这里查看和重新输入它的热点名称和密码。").foregroundStyle(.secondary)
+            Text("连接录音卡后，可以在这里查看和重新输入它的热点名称和密码。").foregroundStyle(KoeTokens.Palette.textSecondary.color)
         } else if network.hasLogin(of: card) {
             HotspotLoginView(login: network.login, asksAtOnce: false)
         } else {
-            Text(HotspotLoginLock.switching.text).foregroundStyle(.secondary)
+            Text(HotspotLoginLock.switching.text).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
     }
 
@@ -96,7 +96,7 @@ struct CardSettingsView: View {
     }
 
     private func hint(_ text: String) -> some View {
-        Text(text).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+        Text(text).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
     }
 
     private func stopEditing() { editing = nil }

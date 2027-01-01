@@ -94,6 +94,9 @@ import Testing
         await fixture.download()
         #expect(fixture.downloads.phase == .paused(.originalAnomalous))
         #expect(fixture.results == [.saved, .saved, .waiting] && fixture.originals == [.anomalous, .present, .notChecked])
+        // The page names the one that has gone, not the one downloaded last.
+        #expect(fixture.downloads.currentItem?.id == fixture.downloads.items[1].id)
+        #expect(fixture.downloads.shownTitle == fixture.downloads.items[0].title)
         #expect(await fixture.radio.files == ["one", "two"])
         await fixture.perform(.end)
         #expect(try await fixture.copies(["one", "two"]) == [.inLibrary, .inLibrary])

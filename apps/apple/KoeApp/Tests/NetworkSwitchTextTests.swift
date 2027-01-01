@@ -44,6 +44,34 @@ import Testing
         #expect(JoinStatus.localNetworkDenied.text.contains("允许后重试"))
     }
 
+    // #115: the title, the guide and the line about the network are read together.
+    @Test func joiningStatesDoNotContradictThemselves() {
+        for status in JoinStatus.allCases {
+            let phase = SwitchPhase.joining(status)
+            #expect(!phase.title.isEmpty && !phase.note.isEmpty && !status.networkText.isEmpty)
+            let asksToJoin = phase.title.contains("请加入") || phase.note.contains("输入密码") || status.networkText.contains("等你加入")
+            switch status {
+            case .waiting: #expect(asksToJoin && status.networkText == "等你加入卡热点")
+            case .wifiOff, .cannotTell: #expect(!status.networkText.contains("等你加入"))
+            case .noAddress, .similarRange, .checking, .refused, .timedOut, .notOverWiFi, .localNetworkDenied, .unreachable: #expect(!asksToJoin, "\(status)")
+            }
+        }
+        #expect(JoinStatus.noAddress.networkText.contains("没有地址") && JoinStatus.checking.title.contains("正在检查"))
+    }
+
+    @Test func hotspotThatWasNeverOpenedIsNotDoubted() {
+        func title(_ hotspot: HotspotEnd?) -> String {
+            SwitchPhase.finished(SwitchReport(ending: .notOpened, hotspot: hotspot, left: .yes, original: .likely, internet: .reported)).title
+        }
+        #expect(title(.notOpened) == "卡热点没有打开")
+        for hotspot in [HotspotEnd.closed, .stillOpen, .unknown, nil] { #expect(title(hotspot) == SwitchEnding.notOpened.title) }
+        #expect(SwitchPhase.finished(report(.likely, hotspot: .notOpened)).title == SwitchEnding.done.title)
+    }
+
+    @Test func wiFiStaysInOnePiece() {
+        #expect("关闭 Wi-Fi。Wi-Fi 快传".keepingWiFiTogether == "关闭 Wi\u{2011}Fi。Wi\u{2011}Fi 快传")
+    }
+
     @Test func expiredCheckIsNotCalledAnInterruption() {
         #expect(SwitchEnding.expired.title.contains("过期") && SwitchEnding.expired.note?.contains("重新核对") == true)
         #expect(SwitchEnding.expired.title != SwitchEnding.hotspotLost.title && SwitchEnding.hotspotLost.note != nil)

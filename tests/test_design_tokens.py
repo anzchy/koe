@@ -86,7 +86,7 @@ class HardCodedValueTests(unittest.TestCase):
     def test_tokens_semantic_styles_comments_and_text_are_accepted(self):
         for source in ('x.padding(KoeTokens.Spacing.md)', 'x.padding(.top, KoeTokens.Spacing.md)',
                        'x.frame(maxWidth: .infinity)', 'VStack(spacing: 0) {}', 'x.font(KoeFont.listTitle)',
-                       'x.foregroundStyle(.secondary)', 'x.background(.bar)', '// x.padding(12)',
+                       'x.foregroundStyle(KoeTokens.Palette.textSecondary.color)', 'x.background(.bar)', '// x.padding(12)',
                        'Spacer(minLength: 0)', 'Spacer(minLength: KoeTokens.Spacing.md)', 'EdgeInsets()',
                        'EdgeInsets(top: KoeTokens.Spacing.md, leading: 0, bottom: 0, trailing: 0)',
                        'x.contentMargins(.horizontal, KoeTokens.Spacing.md)', 'x.safeAreaPadding(KoeTokens.Spacing.md)',
@@ -95,6 +95,12 @@ class HardCodedValueTests(unittest.TestCase):
                        '/* Color.red */', 'Text("x.padding(12) Color.red")', 'Text("""\nColor.red\n""")'):
             with self.subTest(source=source):
                 self.assertEqual(self.codes(source), [])
+
+    def test_pale_secondary_text_is_found(self):
+        for source in ('x.foregroundStyle(.secondary)', 'x.foregroundStyle( .secondary )', 'x.foregroundColor(.secondary)',
+                       'x.foregroundStyle(Color.secondary)'):
+            with self.subTest(source=source):
+                self.assertEqual(self.codes(source), ['PALE_TEXT'])
 
     def test_line_numbers_survive_comments_and_strings(self):
         self.assertEqual(design_tokens.hard_coded('// a\nText("b")\n/* c\n */\nx.padding(3)'), [(5, 'BARE_NUMBER')])
