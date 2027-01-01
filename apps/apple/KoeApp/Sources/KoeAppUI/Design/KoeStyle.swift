@@ -28,6 +28,22 @@ enum KoeFont {
     static let badgeSymbol = Font.system(size: KoeTokens.Size.badgeList * KoeTokens.Size.badgeSymbolRatio)
 }
 
+/// The line around a card, whose own color hardly differs from the page.
+struct KoeCardBorder: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: KoeTokens.Radius.card)
+            .strokeBorder(Self.color(contrast).color, lineWidth: KoeTokens.Size.hairline)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+
+    static func color(_ contrast: ColorSchemeContrast) -> KoeColorValue {
+        contrast == .increased ? KoeTokens.Palette.textSecondary : KoeTokens.Palette.track
+    }
+}
+
 /// The one filled button a page may have. The system's filled style puts white
 /// text on the lighter dark-mode blue, which the design rules out as unreadable.
 struct KoePrimaryButtonStyle: ButtonStyle {

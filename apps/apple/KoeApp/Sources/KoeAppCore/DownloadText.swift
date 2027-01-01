@@ -75,7 +75,9 @@ public struct DownloadText: Sendable {
     /// every recording.
     public func announcement(_ phase: DownloadPhase) -> String? {
         switch phase {
-        case .running(.recovering), .running(.preparing), .paused, .finished: title(phase)
+        case .running(.recovering), .running(.preparing), .paused, .finished(.failed(.connectionLost)): title(phase)
+        // The card's own page does not read this as well.
+        case .finished: title(phase) + "。录音卡已断开。"
         case .idle, .running, .stopping: nil
         }
     }
@@ -163,6 +165,17 @@ public struct DownloadText: Sendable {
         if saved > 0 { lines.append("有 \(saved) 条已保存、待登记。文件在本机，不用重新下载。") }
         if failed { lines.append("没能检查上次的下载。请重试。") }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
+
+extension DownloadModel {
+    /// What an earlier run of the app left behind.
+    public var earlierText: String? { DownloadText().interrupted(interrupted, recovered: recovered, failed: recoveryFailed) }
+
+    /// The same for VoiceOver, once it can be reached: not behind the window of `network`, nor
+    /// during a batch. Not while it is looked at again either, so that another failure is read.
+    public func earlierAnnouncement(behind network: NetworkSwitchModel) -> String? {
+        phase == .idle && !isRecovering && !network.isPresented ? earlierText : nil
     }
 }
 

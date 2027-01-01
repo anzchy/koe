@@ -60,6 +60,30 @@ extension NetworkSwitchModel {
     }
 }
 
+extension SwitchMoment {
+    /// What VoiceOver reads when `earlier` has become this, or `nil`. Without an earlier one the
+    /// window has just opened. Each step once; while waiting, only what the user has to act on.
+    public func announcement(after earlier: SwitchMoment?) -> String? {
+        guard phase != earlier?.phase else {
+            guard failedClearings != earlier?.failedClearings, case .finished(let report) = phase else { return nil }
+            return report.markerNote
+        }
+        var parts = [phase.title]
+        switch phase {
+        case .idle: return nil
+        case .joining(let status):
+            if case .joining = earlier?.phase { return status.isWarning ? status.text : nil }
+        case .enteringLogin, .confirming:
+            if isLoginUnreadable { parts.append(HotspotLoginModel.unreadableText) }
+        case .finished(let report):
+            parts.append(report.original.text)
+            if markerRemains { parts.append(report.markerNote) }
+        default: break
+        }
+        return parts.joined(separator: "。")
+    }
+}
+
 extension SwitchNote {
     public var text: String {
         switch self {
@@ -229,6 +253,9 @@ extension SwitchReport {
     /// Whether anything is left for the user to do.
     public var needsAttention: Bool { !manualSteps.isEmpty }
 
+    public var finishTitle: String { needsAttention ? "已处理好，结束" : "完成" }
+    public var markerNote: String { "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(finishTitle)”。" }
+
     /// What the user can do. koe does not switch by itself, and does not try again.
     public var manualSteps: [String] {
         var steps: [String] = []
@@ -256,10 +283,18 @@ extension HotspotLoginProblem {
     }
 }
 
+extension HotspotLoginModel {
+    public nonisolated static let unreadableText = "读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。"
+
+    /// Read by VoiceOver when it changes.
+    public var announcement: String? { state == .unreadable ? Self.unreadableText : notice?.text }
+}
+
 extension HotspotLoginNotice {
     public var text: String {
         switch self {
         case .copied: "密码已拷贝，1 分钟后从剪贴板清除。"
+        case .saved: "热点名称和密码已存入本机钥匙串。"
         case .notSaved: "没有保存。请确认登录钥匙串已解锁，再试一次。"
         case .replaced: "已换成新的热点名称和密码。"
         case .notReplaced: "没有保存，原来的热点名称和密码没有改动。请确认登录钥匙串已解锁，再试一次。"

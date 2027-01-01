@@ -39,9 +39,6 @@ struct CardView: View {
         }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear(perform: card.load)
-            .onChange(of: card.phase) {
-                AccessibilityNotification.Announcement(card.phase == .choosing ? "请选择录音卡" : card.phase.status).post()
-            }
     }
 
     @ViewBuilder private var content: some View {

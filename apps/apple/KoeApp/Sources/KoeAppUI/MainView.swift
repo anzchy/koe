@@ -45,9 +45,7 @@ struct MainView: View {
         .onChange(of: library.selectedRecording, initial: true) { model.selectionChanged() }
         .background(PlaybackKeyMonitor(player: model.player))
         .task { if model.takeSettingsRequest() { openSettings() } }
-        .onChange(of: DownloadText().announcement(model.downloads.phase)) { _, text in
-            if let text { AccessibilityNotification.Announcement(text).post() }
-        }
+        .modifier(MainAnnouncements(model: model, card: card, network: network))
         .task { await model.load() }
         .task { network.load() }
         .onAppear { quitter?.opensWindow = { openWindow(id: KoeScenes.mainWindow) } } // kept after the window closes

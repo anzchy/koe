@@ -103,3 +103,26 @@ public enum CardNotice: Equatable, Sendable {
     /// A download has ended, and the connection with it.
     case downloadEnded
 }
+
+/// What VoiceOver is told about the card, at one moment. Comparing two shows what is new.
+public struct CardMoment: Equatable, Sendable {
+    let phase: CardPhase
+    let notice: CardNotice?
+    let notices: Int
+    let isSavingKey: Bool
+    let isDownloading: Bool
+}
+
+/// Why a stored value cannot be replaced now.
+public enum CardEditLock: CaseIterable, Sendable { case busy, downloading, reading, unreadable, noTransport }
+
+extension CardModel {
+    public var transportLock: CardEditLock? {
+        if isDownloading { return .downloading }
+        if isBusy { return .busy }
+        guard transport == .unknown else { return nil }
+        return phase == .problem(.keychainUnreadable) ? .unreadable : .reading
+    }
+    /// The same for the key of a card, which is tried at once and so needs the configuration.
+    public var keyLock: CardEditLock? { transportLock ?? (transport == .ready ? nil : .noTransport) }
+}

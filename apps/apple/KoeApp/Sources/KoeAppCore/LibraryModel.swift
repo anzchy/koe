@@ -26,6 +26,12 @@ import Observation
     public var count: Int? { state == .ready ? groups.reduce(0) { $0 + $1.recordings.count } : nil }
     public var selectedRecording: Recording? { recording(selection) }
 
+    /// Read by VoiceOver when it appears. While a title is edited it waits: that the title was
+    /// not saved is read first, and the two would cut each other off.
+    public var announcement: String? {
+        if renaming == nil, case .failed(let problem) = state { problem.title } else { nil }
+    }
+
     public func recording(_ id: Recording.ID?) -> Recording? {
         for group in groups { if let found = group.recordings.first(where: { $0.id == id }) { return found } }
         return nil

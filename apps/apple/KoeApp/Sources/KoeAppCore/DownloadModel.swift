@@ -132,6 +132,10 @@ import Observation
         !isActive && !isClosed && card.connectedCard != nil && card.list.choice != nil
     }
 
+    /// Whether the menu may end the batch. Not while the window of `network` is open: that has
+    /// its own buttons, and they say what they end.
+    public func canCancelAll(behind network: NetworkSwitchModel) -> Bool { isActive && !network.isPresented }
+
     public var canCancelCurrent: Bool {
         guard !isCancellingCurrent, currentItem?.result == .active, case .running(let step) = phase else { return false }
         return step == .checking || step == .requesting || step == .receiving || step == .saving

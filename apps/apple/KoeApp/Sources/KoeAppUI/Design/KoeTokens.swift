@@ -52,6 +52,7 @@ enum KoeTokens {
         static let timestamp: CGFloat = 11
     }
     enum Size {
+        static let hairline: CGFloat = 0.5
         static let windowWidth: CGFloat = 1120
         static let windowHeight: CGFloat = 720
         static let windowMinWidth: CGFloat = 1020

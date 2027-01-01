@@ -139,3 +139,12 @@ extension CardHotspot {
     @MainActor var canClose: Bool { true }
     @MainActor func unused() {}
 }
+
+/// What VoiceOver is told about a switch, at one moment.
+public struct SwitchMoment: Equatable, Sendable {
+    let phase: SwitchPhase
+    let markerRemains: Bool
+    /// Counted, because clearing the marker can fail again.
+    let failedClearings: Int
+    let isLoginUnreadable: Bool
+}

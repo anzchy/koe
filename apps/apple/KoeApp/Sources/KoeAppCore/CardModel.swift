@@ -15,7 +15,11 @@ import Observation
     public private(set) var selected: NearbyCard?
     public private(set) var savedCards: [SavedCard] = []
     public private(set) var transport: TransportState = .unknown
-    public private(set) var notice: CardNotice?
+    public private(set) var notice: CardNotice? { didSet { if notice != nil { notices += 1 } } }
+    /// Counts the notices, because the same one can come again.
+    private var notices = 0
+    /// The card has accepted a typed key, and the keychain has not answered yet.
+    private var isSavingKey = false
     public let isDemo: Bool
     /// A download uses this connection until it has ended.
     public private(set) var isDownloading = false
@@ -83,6 +87,9 @@ import Observation
     }
     /// Whether a verified key is still in memory and can be written again.
     public var canRetrySave: Bool { unsaved != nil }
+    public var moment: CardMoment {
+        CardMoment(phase: phase, notice: notice, notices: notices, isSavingKey: isSavingKey, isDownloading: isDownloading)
+    }
     private var restingPhase: CardPhase { cards.isEmpty ? .idle : .choosing }
 
     // MARK: Stored values
@@ -262,11 +269,13 @@ import Observation
                 throw ConnectionIssue.identityChanged
             }
             self.attempt = nil
+            isSavingKey = attempt.typed != nil && card.marker != nil
             phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion, serial: serial))
             list.begin(with: access)
             watch(access)
             if attempt.typed != nil, let marker = card.marker {
                 await save(CardRecord(card: SavedCard(serial: serial, name: card.name, marker: marker), key: key))
+                isSavingKey = false
             }
         } catch { fail(error) }
     }

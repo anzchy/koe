@@ -25,6 +25,7 @@ import Observation
     public let isDemo: Bool
     /// Clearing the marker failed, so the next start will ask again.
     public private(set) var markerRemains = false
+    private var failedClearings = 0
     /// `nil` until the hotspot was asked to close, and after a restart.
     public private(set) var hotspotEnd: HotspotEnd?
     private var isHidden = false
@@ -97,6 +98,19 @@ import Observation
 
     /// Whether there is something to show.
     public var isPresented: Bool { phase != .idle && !isHidden }
+    public var moment: SwitchMoment {
+        SwitchMoment(phase: phase, markerRemains: markerRemains, failedClearings: failedClearings,
+                     isLoginUnreadable: login.state == .unreadable)
+    }
+    /// Whether the window of the switch shows `login`. The settings then leave it to that to
+    /// have messages read.
+    public var showsLogin: Bool {
+        guard isPresented else { return false }
+        switch phase {
+        case .enteringLogin, .confirming, .joining: return true
+        default: return mayLoginBeWrong
+        }
+    }
     /// Whether quitting would leave the network in a state the user has to deal with.
     public var canQuit: Bool { !isUnfinished }
     /// Whether a new switch can be offered. An earlier one has to be settled first.
@@ -525,7 +539,10 @@ import Observation
             try await marker.clear()
             isUnfinished = false
             markerRemains = false
-        } catch { markerRemains = true }
+        } catch {
+            markerRemains = true
+            failedClearings += 1
+        }
         return !markerRemains
     }
 
