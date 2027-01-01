@@ -7,7 +7,9 @@ import KoeProtocol
 import KoeSession
 import KoeStore
 
-// Measures one real recording at the 128 MiB limit, or refuses one byte more.
+// Measures one real recording at the 128 MiB limit, or checks that one byte more is
+// refused. `outside` checks each refusal on its own and names every one that failed
+// in `brokenChecks`; the exit code is 0 only when none did.
 // Run by hand in a release build, one process per case, so that time and peak
 // memory belong to that case alone. It is not part of `swift test`: the checksum
 // is computed bit by bit and is far slower in a debug build.
@@ -20,7 +22,11 @@ private struct C8LimitReport: Encodable {
     let bytes: UInt64
     let limitBytes: UInt64
     var outcome = "unexpected"
+    var listReady = false
     var listFailure: String?
+    var selectionRefusal: String?     // outside only; nil: the selection was accepted
+    var queueRefusal: String?         // outside only; nil: the queue accepted it
+    var brokenChecks: [String]?       // outside only: list, selection, queue, traffic
     var requestsSent = 0
     var filesLeft = 0
     var downloadSeconds: Double?      // request to registered
@@ -153,20 +159,43 @@ enum C8SizeLimitHarness {
             firmware: .init(advertisementVersion: "0.2.5", deviceInformationVersion: "0.2.5"))
         let sessions = C8LimitSessions(context: context), source = C8LimitSource()
         let listing = RecordingListing(sessions: sessions, adapter: C8LimitList(entry: entry), inventory: LibraryCandidateInventory(library: library))
-        let list = try await listing.refresh(), ready = list.isDownloadReady
+        let list = try await listing.refresh()
+        report.listReady = list.isDownloadReady
         report.listFailure = list.failure.map { String(describing: $0) }
 
         guard inside else {
-            // Refused twice over: the list is not downloadable, and the queue
-            // itself rejects the size before any request or file.
+            // The list stays usable: an oversized recording is listed, not hidden.
+            var broken: [String] = []
+            if !report.listReady { broken.append("list") }
+            // First refusal: it cannot be selected, and the reason is its size.
+            var selectionHeld = false
+            do { _ = try await listing.prepareSelection(entry) }
+            catch {
+                report.selectionRefusal = String(describing: error)
+                selectionHeld = error as? ListingFailure == .exceedsFileLimit
+            }
+            if !selectionHeld { broken.append("selection") }
+            // Second refusal: the queue, asked directly as if the selection had passed.
             let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: audio))
-            var refused = false
-            do { _ = try await queue.enqueue(DownloadRequest(session: context, entry: entry, candidate: .none)) }
-            catch DownloadIssue.invalidSize { refused = true }
+            var queueHeld = false, admitted: UUID?
+            do { admitted = try await queue.enqueue(DownloadRequest(session: context, entry: entry, candidate: .none)) }
+            catch {
+                report.queueRefusal = String(describing: error)
+                queueHeld = error as? DownloadIssue == .invalidSize
+            }
+            if !queueHeld { broken.append("queue") }
+            // Third: nothing is sent or written. An item the queue let in is really
+            // started, so that the counts below show what would have happened.
+            if let admitted {
+                let events = await queue.events(for: admitted)
+                do { try await queue.start(); for try await _ in events {} } catch {} // the counts decide
+            }
             await queue.shutdown()
             report.requestsSent = await source.requests()
             report.filesLeft = try FileManager.default.contentsOfDirectory(atPath: audio.path).count
-            if !ready, refused, report.requestsSent == 0, report.filesLeft == 0 { report.outcome = "refused" }
+            if report.requestsSent != 0 || report.filesLeft != 0 { broken.append("traffic") }
+            report.brokenChecks = broken
+            if broken.isEmpty { report.outcome = "refused" }
             await library.close()
             return report
         }

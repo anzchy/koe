@@ -56,6 +56,8 @@ the stubs are synthetic descriptors; no recording files are opened.
 
 ## What the App uses
 
+- A complete list may contain recordings larger than `ReceiveLimits.maximumFileBytes`. They cannot be
+  selected (`ListingFailure.exceedsFileLimit`), authorized or queued; the other recordings can.
 - `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
   database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
   `pendingReview`). `present` does not mean that the content was verified.
@@ -63,6 +65,30 @@ the stubs are synthetic descriptors; no recording files are opened.
   `history(for:)` has the details. Neither claims the task runtime or writes.
 - `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
   `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
+  One value serves one card: create a new one to use another card.
+
+To download and register several recordings over Bluetooth after one confirmation:
+
+1. `refresh()`, then `listing.prepareSelection(_:)` for each chosen recording.
+2. Make one `CardDownloadAuthorization` for all of them, then `makeDownloadSource(_:)`.
+3. `let review = try await access.makeDownloadReview(authorization)`, and pass it to
+   `DownloadRegistrationPolicy(library:selections:sessions:lists:)` as both `sessions`
+   and `lists`. `access.sessions` and `access.listing` work for the first file only.
+4. Run the `DownloadQueue`, then call `disconnect()`. When the user cancels the batch,
+   call `disconnect()` at the same time: `cancelRemaining()` alone waits for the running check.
+
+Before every file the policy reads the whole list once, directly before the download
+request, over new, authenticated connections to the same card. One list of `n` recordings
+takes `1 + 2 * ceil(n / 5)` connections, and the file takes one more: 42 for each file with
+100 recordings on the card. Another card, firmware or list ends the authorization, also
+when a check sees only a different count or contradictory values in one reply; restoring
+the old one does not revive it. An unreadable list pauses the queue, and an explicit retry
+checks everything again.
+
+An authorization or session that has already ended is refused before the registration
+intent is written. A changed list is found later, after that intent was written. Nothing is
+requested then; the attempt ends with an intent that has no receipt, and the recording can
+be chosen again from a new list.
 
 `@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
 the App interface; App code must not import it.

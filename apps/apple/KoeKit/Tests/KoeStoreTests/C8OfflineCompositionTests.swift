@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import Testing
 import KoeDownload
+import KoeProtocol
 import KoeSession
 import KoeStore
 
@@ -151,6 +152,57 @@ import KoeStore
         await library.close()
         #expect(try await C8CLI.run("lookup", box, recording: listed[0].id).status == 0)
         #expect(try box.traffic() == sent) // reopening asked the card for nothing
+    }
+
+    // One recording on the card is above the file limit. It is refused, and the
+    // others still pass the policy's own list checks, download and register.
+    @Test func oversizedRecordingIsRefusedWhileTheOthersDownloadAndRegister() async throws {
+        let box = try C8Sandbox()
+        defer { withExtendedLifetime(box) {} }
+        var entries = try C8Card.defaultEntries()
+        let oversized = RecordingEntry(index: entries[1].index, originalName: entries[1].originalName,
+                                       recordedTime: entries[1].recordedTime, byteCount: ReceiveLimits.maximumFileBytes + 1)
+        entries[1] = oversized
+        let library = try await KoeLibrary.open(.createNew(box.root))
+        let card = try await C8Card.make(inventory: LibraryCandidateInventory(library: library), entries: entries)
+        await #expect(throws: ListingFailure.exceedsFileLimit) { _ = try await card.select(1) }
+        await #expect(throws: ListingFailure.exceedsFileLimit) { _ = try await card.select(1, force: true) }
+
+        // The refusals did not end the view: both other recordings can be selected from it.
+        let selections = [try await card.select(0), try await card.select(2)]
+        #expect(selections.allSatisfy { $0.downloadRequired && $0.userSnapshot.entries.contains(oversized) })
+        let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: library), batchID: box.batchID)
+        let source = C8Source(card: card, baseline: selections[0].userSnapshot, log: box.log)
+        let made = try await c8Queue(library, card: card, selections: selections, source: source,
+                                     batch: box.batchID, mode: .ordinary, journal: journal)
+        // Asked directly, the same queue refuses it too and keeps only the other two.
+        await #expect(throws: DownloadIssue.invalidSize) {
+            _ = try await made.queue.enqueue(DownloadRequest(session: selections[0].session, entry: oversized, candidate: .none))
+        }
+        #expect(await made.queue.snapshot().items.map(\.id) == made.queued.map(\.id))
+        try await journal.approve([
+            try TaskJournalQueueApproval(queued: made.queued[0], selection: selections[0], stableItemID: box.itemIDs[0]),
+            try TaskJournalQueueApproval(queued: made.queued[1], selection: selections[1], stableItemID: box.itemIDs[2]),
+        ])
+        let first = await made.queue.events(for: made.queued[0].id), second = await made.queue.events(for: made.queued[1].id)
+        try await made.queue.start()
+        let firstReport = try await c4DurableFinished(first)
+        // A failed first item pauses the queue, and the second would never finish.
+        guard case .saved = firstReport.download else {
+            await made.queue.shutdown(); await library.close()
+            Issue.record("the first ordinary recording was not saved: \(firstReport.download)")
+            return
+        }
+        let reports = [firstReport, try await c4DurableFinished(second)]
+        await made.queue.shutdown()
+        #expect(reports.allSatisfy { $0.registration?.permitsContinuation == true })
+        #expect(try c8SavedBytes(reports[0]) == c4ProcessPayload(0))
+        #expect(try c8SavedBytes(reports[1]) == c4ProcessPayload(2))
+        let listed = try await library.recordings()
+        #expect(listed.map(\.originalName).sorted() == [c8Names[0], c8Names[2]])
+        #expect(try box.formalFiles() == 2)
+        #expect(try box.traffic() == ["verify " + c8Names[0], "begin " + c8Names[0], "verify " + c8Names[2], "begin " + c8Names[2]])
+        await library.close()
     }
 }
 #endif

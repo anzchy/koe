@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools/ci'))
-from verify_package_locks import verify_lock,verify_production_locks,PackageLockFailure,swift_summary,REVISION
+from verify_package_locks import verify_lock,verify_production_locks,production_packages,PackageLockFailure,swift_summary,REVISION
 
 
 def lock_data(origin='a',version='7.12.1',revision=REVISION):
@@ -23,6 +24,9 @@ def production(root):
         path=root/'apps/apple'/name;path.mkdir(parents=True,exist_ok=True)
         (path/'Package.swift').write_text('let fixture = "KoeStore GRDB"')
         (path/'Package.resolved').write_text(json.dumps(lock_data()))
+    # Koe App is optional in older checkouts; its manifest is left to the test.
+    app=root/'apps/apple/KoeApp'
+    if app.is_dir():(app/'Package.resolved').write_text(json.dumps(lock_data()))
 
 
 class PackageLockTests(unittest.TestCase):
@@ -37,6 +41,39 @@ class PackageLockTests(unittest.TestCase):
             project=root/'Package.resolved';project.write_text(json.dumps(lock_data('d')))
             self.assertTrue(verify_lock(project))
             self.assertEqual(json.loads(project.read_text())['originHash'],'d'*64)
+
+    def test_koe_app_lock_is_required_and_pinned_once_the_app_exists(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp);production(root)
+            self.assertTrue(verify_production_locks(root)) # older checkout without the App
+            app=root/'apps/apple/KoeApp';app.mkdir()
+            with self.assertRaisesRegex(PackageLockFailure,'PACKAGE_LOCK_MISSING'):verify_production_locks(root)
+            for bad in (lock_data(version='7.12.2'),lock_data(revision='f'*40),dict(version=3,pins=[])):
+                (app/'Package.resolved').write_text(json.dumps(bad))
+                with self.assertRaisesRegex(PackageLockFailure,'PACKAGE_LOCK_PIN_MISMATCH'):verify_production_locks(root)
+            (app/'Package.resolved').write_text(json.dumps(lock_data('e')))
+            self.assertTrue(verify_production_locks(root))
+            result=subprocess.run([sys.executable,'-B',str(ROOT/'tools/ci/verify_package_locks.py'),'--repo',str(root)],capture_output=True,text=True)
+            self.assertEqual((result.returncode,json.loads(result.stdout)['locks']),(0,4))
+
+    def test_symlinked_or_dangling_koe_app_cannot_hide_its_lock(self):
+        for target in ('KoeProbe','absent'):
+            with self.subTest(target=target),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);production(root)
+                (root/'apps/apple/KoeApp').symlink_to(root/'apps/apple'/target)
+                with self.assertRaisesRegex(PackageLockFailure,'PACKAGE_LOCK_UNSAFE'):verify_production_locks(root)
+
+    def test_every_package_in_the_native_project_has_a_verified_lock(self):
+        project=(ROOT/'apps/apple/project.yml').read_text()
+        packages=re.search(r'(?ms)^packages:\n(.*?)^\S',project).group(1)
+        paths=re.findall(r'(?m)^    path: (\S+)$',packages)
+        self.assertEqual(sorted(paths),['KoeApp','KoeProbe'])
+        self.assertLessEqual(set(paths),set(production_packages(ROOT)))
+
+    def test_koe_app_declares_only_the_kit_products_it_needs(self):
+        manifest=(ROOT/'apps/apple/KoeApp/Package.swift').read_text()
+        self.assertEqual(re.findall(r'\.package\(([^)]*)\)',manifest),['path: "../KoeKit"'])
+        self.assertEqual(sorted(re.findall(r'\.product\(name: "(\w+)", package: "KoeKit"\)',manifest)),['KoeDownload','KoeProtocol','KoeSession','KoeStore','KoeTransport'])
 
     def test_missing_version_revision_provider_extra_and_branch_pins_fail(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -90,18 +127,21 @@ class PackageLockTests(unittest.TestCase):
 
 
 class AppleC1MockOrchestrationTests(unittest.TestCase):
-    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2',domain_layout=None,domain_ids=('KoeStoreTests','KoeKitTests'),domain_disposition='passed'):
+    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2',domain_layout=None,domain_ids=('KoeStoreTests','KoeKitTests'),domain_disposition='passed',app_domain=None):
         # Reuse the existing explicitly mocked tool fixture. These executables
         # never run a Store Swift test and are never offered as helper evidence.
         from test_ci_workflow import AppleScriptOrchestrationTests
         env,log=AppleScriptOrchestrationTests().fixture(root,ios=ios)
         (root/'bin/python3').symlink_to(sys.executable)
         production(root)
-        if missing:(root/'apps/apple/KoeProbe/Package.resolved').unlink()
+        if missing:(root/'apps/apple'/('KoeProbe' if missing is True else missing)/'Package.resolved').unlink()
         tool=root/'bin/swift'
         with tool.open('a') as stream:
             if drift:
-                stream.write('if sys.argv[1]=="package":\n p=Path('+repr(str(root/'apps/apple/KoeKit/Package.resolved'))+'); d=json.loads(p.read_text());d["pins"][0]["state"]["version"]="7.12.2";p.write_text(json.dumps(d))\n')
+                drifted='KoeKit' if drift is True else drift
+                stream.write('if sys.argv[1]=="package" and "apps/apple/'+drifted+'" in sys.argv:\n p=Path('+repr(str(root/'apps/apple'/drifted/'Package.resolved'))+'); d=json.loads(p.read_text());d["pins"][0]["state"]["version"]="7.12.2";p.write_text(json.dumps(d))\n')
+            if app_domain:
+                stream.write('if sys.argv[1]=="test" and "apps/apple/KoeApp" in sys.argv:\n Path(sys.argv[sys.argv.index("--xunit-output")+1]).write_text(\'<testsuite tests="1"><testcase classname="'+app_domain+'.One" name="one"/></testsuite>\'); print("✔ Test run with 1 test in 1 suite passed"); raise SystemExit(0)\n')
             output=report or '◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed'
             if domain_layout is not None:
                 stream.write('if sys.argv[1]=="test":\n sys.dont_write_bytecode=True; sys.path.insert(0,'+repr(str(ROOT/'tests'))+'); from test_ci_environment import synthetic_domain_report; print(synthetic_domain_report(sys.argv[1:],layout='+repr(domain_layout)+',domains='+repr(domain_ids)+',disposition='+repr(domain_disposition)+'))\n')
@@ -134,6 +174,20 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
             self.assertEqual(result.returncode,0)
             self.assertTrue(any(a[0]=='test' and '--package-path' in a and a[a.index('--package-path')+1].endswith('KoeCLI') for a in calls),'CLI test domain never run')
 
+    def test_koe_app_tests_run_with_their_own_domain_when_the_app_exists(self):
+        for manifest,domain,code in ((True,'KoeAppTests',0),(True,'OtherTests',1),(False,'KoeAppTests',78)):
+            with self.subTest(manifest=manifest,domain=domain),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);app=root/'apps/apple/KoeApp';app.mkdir(parents=True)
+                if manifest:(app/'Package.swift').write_text('// synthetic')
+                result,calls=self.run_fixture(root,'macos',app_domain=domain)
+                self.assertEqual(result.returncode,code,result.stdout)
+                tests=[c for c in calls if c[0]=='test' and 'apps/apple/KoeApp' in c]
+                self.assertEqual(len(tests),1 if manifest else 0)
+                if not manifest:
+                    self.assertIn('KOE_APP_SOURCE_INCOMPLETE_OR_UNSAFE',result.stdout)
+                    self.assertEqual(calls,[])
+                if manifest:self.assertIn('-strict-concurrency=complete',tests[0])
+
     def test_real_preparation_is_ordered_before_default_helper_and_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             result,calls=self.run_fixture(Path(temp),'macos')
@@ -156,6 +210,30 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode,0)
                 self.assertFalse(any(c[0]=='test' for c in calls))
                 self.assertIn('PACKAGE_LOCK_',result.stdout)
+
+    def test_koe_app_is_resolved_with_the_shared_locations_in_every_mode(self):
+        for mode in ('macos','ios','prepare'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);app=root/'apps/apple/KoeApp';app.mkdir(parents=True);(app/'Package.swift').write_text('// synthetic')
+                result,calls=self.run_fixture(root,mode,app_domain='KoeAppTests')
+                self.assertEqual(result.returncode,0,result.stdout)
+                resolves=[c for c in calls if c[0]=='package']
+                self.assertEqual([c[c.index('--package-path')+1] for c in resolves],['apps/apple/'+p for p in ('KoeKit','KoeCLI','KoeProbe','KoeApp')])
+                for flag in ('--cache-path','--config-path','--security-path'):
+                    self.assertEqual(len({c[c.index(flag)+1] for c in resolves}),1)
+                if mode=='macos':
+                    test=next(c for c in calls if c[0]=='test' and 'apps/apple/KoeApp' in c)
+                    self.assertIn('--disable-automatic-resolution',test)
+                    self.assertEqual(test[test.index('--cache-path')+1],resolves[-1][resolves[-1].index('--cache-path')+1])
+
+    def test_missing_or_drifted_koe_app_lock_stops_before_any_build_or_test(self):
+        for fault in ('missing','drift'):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);app=root/'apps/apple/KoeApp';app.mkdir(parents=True);(app/'Package.swift').write_text('// synthetic')
+                result,calls=self.run_fixture(root,'macos',app_domain='KoeAppTests',**{fault:'KoeApp'})
+                self.assertEqual(result.returncode,78,result.stdout)
+                self.assertIn('PRODUCTION_PACKAGE_PIN_VERIFICATION_FAILED',result.stdout)
+                self.assertEqual([c for c in calls if c[0] in ('build','test')],[])
 
     def test_zero_or_disabled_store_product_is_literal_ci_failure(self):
         reports=['◇ Test run started.\n✔ Test run with 0 tests in 0 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed',
