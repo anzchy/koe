@@ -1,30 +1,78 @@
 #if DEBUG
 import Foundation
 
-/// Invented recordings for looking at each page without a card or a library.
-/// Start with `--demo=empty`, `library`, `connect` or `settings`.
+/// Invented recordings and states for looking at each page without a card or a
+/// library. The README lists the pages. Anything after `--demo` stays in demo
+/// mode, so a mistyped page cannot reach the user's own library.
 enum DemoContent {
     static let marker = "koe-demo-content-synthetic-only"
 
+    static let problems: [String: LibraryProblem] = [
+        "missing": .missing, "replaced": .replaced, "damaged": .damaged, "in-use": .inUse, "no-access": .noAccess,
+        "newer-app": .needsNewerApp, "unknown-place": .placeUnknown, "unfinished": .unfinishedCreation
+    ]
+
     static func start(arguments: [String]) -> AppStart? {
-        guard let argument = arguments.first(where: { $0 == "--demo" || $0.hasPrefix("--demo=") }) else { return nil }
-        switch argument.dropFirst("--demo=".count) {
-        case "library": return AppStart(recordings: recordings, isDemo: true)
-        case "connect": return AppStart(page: .card, isDemo: true)
-        case "settings": return AppStart(opensSettings: true, isDemo: true)
-        default: return AppStart(isDemo: true) // "empty", or a mistyped page
+        guard let page = page(arguments) else { return nil }
+        return AppStart(page: page == "connect" ? .card : .library, opensSettings: page == "settings", isDemo: true)
+    }
+
+    static func library(arguments: [String]) -> DemoLibrary? {
+        guard let page = page(arguments) else { return nil }
+        if let problem = problems[page] { return DemoLibrary(.problem(problem)) }
+        switch page {
+        case "library": return DemoLibrary(.recordings(recordings))
+        case "many": return DemoLibrary(.recordings((0..<1_000).map { recording($0, "模拟录音 \($0 + 1)", hoursAgo: $0 * 5, bytes: 2_400_000) }))
+        case "loading": return DemoLibrary(.loading)
+        default: return DemoLibrary(.recordings([])) // "empty", other pages, or a mistyped one
         }
     }
 
-    private static let recordings = [
-        recording(1, "产品周会", at: 1_798_018_200, seconds: 2_892, bytes: 9_100_000),
-        recording(2, "客户访谈", at: 1_797_926_400, seconds: 3_753, bytes: 11_800_000),
-        recording(3, nil, at: 1_797_840_300, seconds: 754, bytes: 2_400_000),
-        recording(4, "一个特别长的标题，用来检查列表和详情在窄窗口里怎样换行或截断", at: 1_797_580_800, seconds: 40, bytes: 128_000)
-    ]
-
-    private static func recording(_ number: Int, _ title: String?, at time: TimeInterval, seconds: Int, bytes: Int64) -> Recording {
-        Recording(id: "\(marker)-\(number)", title: title, recordedAt: Date(timeIntervalSince1970: time), seconds: seconds, byteCount: bytes)
+    private static func page(_ arguments: [String]) -> String? {
+        arguments.first { $0 == "--demo" || $0.hasPrefix("--demo=") }.map { String($0.dropFirst("--demo=".count)) }
     }
+
+    private static var recordings: [Recording] {
+        [
+            recording(1, "产品周会", hoursAgo: 0, bytes: 9_100_000),
+            recording(2, "客户访谈", hoursAgo: 24, bytes: 11_800_000),
+            recording(3, nil, hoursAgo: 48, bytes: 2_400_000),
+            recording(4, "文件缺失的录音", hoursAgo: 72, bytes: 5_200_000, file: .missing),
+            recording(5, "待核对的录音", hoursAgo: 24 * 40, bytes: 3_300_000, file: .needsReview),
+            recording(6, "一个特别长的标题，用来检查列表和详情在窄窗口里怎样换行或截断", hoursAgo: 24 * 400, bytes: 128_000)
+        ]
+    }
+
+    private static func recording(_ number: Int, _ title: String?, hoursAgo: Int, bytes: Int64, file: Recording.File = .present) -> Recording {
+        Recording(id: "\(marker)-\(number)", title: title, recordedAt: CardTime.now().addingTimeInterval(TimeInterval(-hoursAgo * 3_600)),
+                  seconds: nil, byteCount: bytes, file: file)
+    }
+}
+
+/// Keeps title changes in memory and has no files.
+actor DemoLibrary: LibrarySource {
+    enum Content: Sendable { case recordings([Recording]), problem(LibraryProblem), loading }
+    private var content: Content
+
+    init(_ content: Content) { self.content = content }
+
+    func recordings() async throws -> [Recording] {
+        switch content {
+        case .recordings(let recordings): return recordings
+        case .problem(let problem): throw problem
+        case .loading:
+            while true { try await Task.sleep(for: .seconds(3_600)) }
+        }
+    }
+
+    func setTitle(_ title: String?, for id: Recording.ID) {
+        guard case .recordings(var recordings) = content, let index = recordings.firstIndex(where: { $0.id == id }) else { return }
+        recordings[index].title = title
+        content = .recordings(recordings)
+    }
+
+    func revealTarget(for id: Recording.ID) -> RevealTarget? { nil }
+    func folder() -> URL? { nil }
+    func close() {}
 }
 #endif

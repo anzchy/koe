@@ -3,13 +3,11 @@ public enum AppPage: Hashable, Sendable { case library, card }
 /// What the app shows when it opens.
 public struct AppStart: Equatable, Sendable {
     var page: AppPage
-    var recordings: [Recording]
     var opensSettings: Bool
     var isDemo: Bool
 
-    init(page: AppPage = .library, recordings: [Recording] = [], opensSettings: Bool = false, isDemo: Bool = false) {
+    init(page: AppPage = .library, opensSettings: Bool = false, isDemo: Bool = false) {
         self.page = page
-        self.recordings = recordings
         self.opensSettings = opensSettings
         self.isDemo = isDemo
     }

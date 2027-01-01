@@ -5,7 +5,7 @@
 | 位置 | 内容 |
 |---|---|
 | `App/` | 应用入口和资源 |
-| `Sources/KoeAppCore` | 页面状态、启动方式、文案，不依赖 SwiftUI |
+| `Sources/KoeAppCore` | 页面状态、录音库的打开与读取、启动方式、文案，不依赖 SwiftUI |
 | `Sources/KoeAppUI` | 窗口、页面和样式 |
 | `Tests/` | `KoeAppTests` |
 
@@ -20,8 +20,33 @@ python3 tools/ci/design_tokens.py write   # 生成 KoeTokens.swift 和强调色�
 python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面中的硬编码
 ```
 
+## 录音库
+
+默认位置是 `~/Library/Application Support/koe/library`。位置和 `libraryID` 记在旁边的
+`library-location.json`，以后只按这份记录打开原库。
+
+| 记录 | 录音库文件夹 | 启动时 |
+|---|---|---|
+| 没有 | 没有 | 首次启动：先写记录，再建库，最后确认 |
+| 没有 | 已存在 | 不新建，提示“无法确定原来的录音库” |
+| 读不出来 | 任意 | 同上，不当成首次启动 |
+| 未确认 | 没有 | 建库前中断：用记录里的编号继续新建 |
+| 未确认 | 完整 | 建库成功但记录没写成：打开这个库并补上确认 |
+| 未确认 | 不完整 | 提示“录音库没有建完”，不删除任何文件 |
+| 已确认 | 任意 | 只打开原库；缺失、被替换或损坏时进入修复页 |
+
+`LibraryAccess` 是整个 App 唯一打开录音库的对象，下载和播放也从它取用。
+退出时先结束下载队列，再关闭录音库。
+
 ## 演示模式
 
 只在 Debug 构建中存在，全部是模拟数据，窗口副标题会注明。启动参数：
 `--demo=empty`、`--demo=library`、`--demo=connect`、`--demo=settings`。
+演示模式不打开也不创建真实录音库。查看其他状态：
+
+- `--demo=many`：1000 条录音，用来检查滚动。
+- `--demo=loading`：一直停在读取中。
+- `--demo=missing`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
+
+文件缺失和待核对的录音在 `--demo=library` 中。
 Release 构建不含演示代码和数据，CI 会检查。

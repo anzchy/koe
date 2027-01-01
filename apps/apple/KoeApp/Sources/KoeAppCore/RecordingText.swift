@@ -2,31 +2,46 @@ import Foundation
 
 /// The wording for one recording, kept apart from the views that place it.
 public struct RecordingText: Sendable {
-    private let calendar: Calendar
-
-    public init(timeZone: TimeZone = .current) {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        self.calendar = calendar
-    }
+    public init() {}
 
     public func title(_ recording: Recording) -> String {
         if let title = recording.title, !title.allSatisfy(\.isWhitespace) { return title }
-        return moment(recording) + " 的录音"
+        return recording.recordedAt == nil ? "未命名的录音" : moment(recording) + " 的录音"
     }
 
+    /// The row's second line. A problem with the file takes the place of its length.
     public func subtitle(_ recording: Recording) -> String {
-        moment(recording) + " · " + duration(recording.seconds)
+        moment(recording) + " · " + (fileState(recording.file) ?? recording.seconds.map(duration) ?? size(recording.byteCount))
     }
 
     public func details(_ recording: Recording) -> String {
-        subtitle(recording) + " · " + size(recording.byteCount)
+        let year = recording.recordedAt.map { "\(CardTime.calendar.component(.year, from: $0))年" } ?? ""
+        return ([year + moment(recording)] + [recording.seconds.map(duration), size(recording.byteCount)].compactMap { $0 })
+            .joined(separator: " · ")
     }
 
     /// One sentence for VoiceOver, instead of separate pieces of a row.
     public func spoken(_ recording: Recording) -> String {
-        let time = parts(recording)
-        return "\(title(recording))，\(time.month)月\(time.day)日\(time.hour)点\(time.minute)分，\(spokenDuration(recording.seconds))"
+        let time = parts(recording).map { "\($0.month)月\($0.day)日\($0.hour)点\($0.minute)分" } ?? "时间未知"
+        let length = recording.seconds.map(spokenDuration) ?? size(recording.byteCount)
+        return [title(recording), time, length, fileState(recording.file)].compactMap { $0 }.joined(separator: "，")
+    }
+
+    /// `nil` when nothing is wrong with the file.
+    public func fileState(_ file: Recording.File) -> String? {
+        switch file {
+        case .present: nil
+        case .missing: "文件缺失"
+        case .needsReview: "待核对"
+        }
+    }
+
+    public func fileAdvice(_ file: Recording.File) -> String? {
+        switch file {
+        case .present: nil
+        case .missing: "找不到这条录音的文件。请把文件放回录音文件夹，然后重新读取录音库。"
+        case .needsReview: "这条录音的文件和保存时不一样，暂时不能确认是否完整。请在访达中查看，不要删除。"
+        }
     }
 
     func duration(_ seconds: Int) -> String {
@@ -45,12 +60,13 @@ public struct RecordingText: Sendable {
     }
 
     private func moment(_ recording: Recording) -> String {
-        let time = parts(recording)
+        guard let time = parts(recording) else { return "时间未知" }
         return "\(time.month)月\(time.day)日 \(twoDigits(time.hour)):\(twoDigits(time.minute))"
     }
 
-    private func parts(_ recording: Recording) -> (month: Int, day: Int, hour: Int, minute: Int) {
-        let date = recording.recordedAt
+    private func parts(_ recording: Recording) -> (month: Int, day: Int, hour: Int, minute: Int)? {
+        guard let date = recording.recordedAt else { return nil }
+        let calendar = CardTime.calendar
         return (calendar.component(.month, from: date), calendar.component(.day, from: date),
                 calendar.component(.hour, from: date), calendar.component(.minute, from: date))
     }
