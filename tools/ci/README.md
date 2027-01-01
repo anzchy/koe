@@ -193,7 +193,7 @@ Mac job 显式使用 Python 3.12，真实运行 `test_ci_swift_reports.py` 的�
 | 报告 | 含义 | 怎样修 |
 |---|---|---|
 | `FIXED_SLEEP` | `Thread.sleep`、`usleep`、`nanosleep`、`sleep(` | 等事件本身，例如由测试打开的闸门或流 |
-| `NO_TIME_LIMIT` | 测试可能无限等待，自己和所在套件都没有 `.timeLimit` | 在 `@Suite` 或 `@Test` 上加 `.timeLimit(.minutes(1))` |
+| `NO_TIME_LIMIT` | 测试可能无限等待，自己和所在套件都没有 `.timeLimit` | 在 `@Suite` 或 `@Test` 上加 `.timeLimit(.minutes(1))`，并让等待在被取消时结束 |
 | `SOURCE_NOT_READ` | 括号或引号对不上，文件没有检查 | 修正源码；不能记入基线 |
 
 无限等待指 continuation、`for await`、`await x.next()`、不带时限的 `.wait()` 和 `waitUntilExit()`。
@@ -209,6 +209,9 @@ python3 tools/ci/swift_test_waits.py update   # 命中减少或改名后，更�
 - 命中变少：运行 `update`，和代码一起提交。
 - CI 还会与 PR 的目标提交比较，手改基线变大也会失败。本机不带 `--base` 时不做这项比较，输出会说明。
 - `update --accept-new` 会记入新命中，只用于基线还没进入目标分支，或者规则改严并提高了 `VERSION` 的时候。其他情况下用了，PR 的 CI 仍会失败。
+
+**只写时限还不够。** 时限到了只会取消测试。实测一个不响应取消的闸门：时限 60 秒，进程到 240 秒仍挂着，日志里也没有超时报告。
+所以闸门要用 `withTaskCancellationHandler` 在取消时放行，写法见 `apps/apple/KoeKit/Sources/KoeTestSupport/DownloadSimulation.swift`。检查分不出这一点，要靠审核。
 
 **能查到哪一层：** 测试函数、套件的属性和辅助方法、同一测试目标中被引用的类型和函数，一直追到共用的 `KoeTestSupport`。
 

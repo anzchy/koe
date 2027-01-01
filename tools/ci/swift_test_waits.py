@@ -410,7 +410,7 @@ def _key(finding):
 
 ADVICE = {
     'FIXED_SLEEP': 'wait for the event itself (a stream or a gate the test opens), not for a fixed time',
-    'NO_TIME_LIMIT': 'add .timeLimit(.minutes(1)) to the @Suite, or to this @Test',
+    'NO_TIME_LIMIT': 'add .timeLimit(.minutes(1)) to the @Suite, or to this @Test, and let the wait end when it is cancelled',
     'SOURCE_NOT_READ': 'brackets or quotes do not match here, or this check cannot read the file',
 }
 

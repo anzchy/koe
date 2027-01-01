@@ -4,7 +4,7 @@
 
 ## 结论
 
-新增测试等待检查、可选的提交前检查和 `CODING_STANDARDS.md`。新增的 Python 测试在本机通过，目标 CI 未跑。没有改动产品代码和 Swift 测试，也没有放宽已有检查。
+新增测试等待检查、可选的提交前检查和 `CODING_STANDARDS.md`。本机全部 Python 测试通过，目标 CI 未跑。没有改动产品代码和 Swift 测试，也没有放宽已有检查。
 
 ## 用当时的错误验证
 
@@ -12,8 +12,9 @@
 |---|---|---|
 | 固定睡眠判断先后 | 仿照 `CardFixture.dropLinksBeforeTheModelHearsOfIt`：另起任务断开连接，再睡 0.3 秒 | 报 `FIXED_SLEEP` |
 | 等信号的套件没有时限 | 自制闸门没人打开，套件没有 `.timeLimit` | 报 `NO_TIME_LIMIT`；加上时限后通过 |
+| 同上两项，用真实文件 | 在 `ProbeBatchCancellationSettlementTests` 中加一行固定睡眠，再去掉它的时限 | 分别报 `FIXED_SLEEP` 和 `NO_TIME_LIMIT`；还原后通过 |
 
-样本都是合成文本，在 `tests/test_swift_test_waits.py` 中，不编译，也不真的睡眠。
+前两行的样本是合成文本，在 `tests/test_swift_test_waits.py` 中，不编译，也不真的睡眠。
 
 ## 现有命中
 
@@ -35,4 +36,8 @@
 ## 未验证
 
 - 目标 CI。
-- `.timeLimit` 到时后，不响应取消的等待是否真的结束。检查只确认写了时限，不证明测试会停下。
+
+## 时限能不能让测试停下
+
+**不响应取消的等待，时限停不住。** 用一个没人打开、也不响应取消的闸门实测：时限 60 秒，进程到 240 秒仍未退出，由外部时限结束，日志里没有超时报告。
+因此检查只能确认写了时限，不能证明测试会停下。修法提示和审核规则都已写明：等待还要在被取消时结束。
