@@ -105,6 +105,7 @@ private func savedCopy(_ report: DownloadReport?) -> LocalCopy? {
         case .otherFileSize, .missingFile: #expect(issue == [.invalidSize])
         case .reorderedBlocks, .flippedByte, .notOgg: #expect(issue == [.invalidOgg])
         case .resetMidway: #expect(issue.count == 1)
+        case .badMagic, .bluetoothFrame: #expect(issue == [.unexpectedReply])
         default: #expect(issue == [.invalidTransfer])
         }
         await bench.finish()
@@ -181,7 +182,7 @@ private func savedCopy(_ report: DownloadReport?) -> LocalCopy? {
         let other = SessionContext(generation: UUID(), identity: .verifiedSerial("other-card"), firmware: request.session.firmware)
         let source = WiFiDownloadSource(
             verifier: DownloadSelectionVerifier(sessions: SessionStub(context: request.session), lists: ListStub(snapshot: list), baseline: list),
-            hotspot: HotspotController(link: HotspotLinkStub()), hotspotSession: other, network: LocalNetworkConnector(),
+            hotspot: HotspotController(link: HotspotLinkStub()), hotspotSession: other, network: loopbackNetwork,
             endpoint: { throw WiFiTransferFailure.invalidEndpoint })
         #expect(await source.approve([request]) == .changed)
     }
@@ -214,7 +215,7 @@ private func savedCopy(_ report: DownloadReport?) -> LocalCopy? {
     @Test func connectorReportsRefusalAndStopsOnCancellation() async throws {
         let server = try LocalCardServer { _ in [.hold] }
         let endpoint = try await server.start()
-        let stream = try await LocalNetworkConnector().connect(to: endpoint, timeout: .seconds(3))
+        let stream = try await loopbackNetwork.connect(to: endpoint, timeout: .seconds(3))
         let reading = Task { try await stream.receive(upTo: 16) }
         try await ContinuousClock().sleep(for: .milliseconds(50))
         reading.cancel()
@@ -222,6 +223,6 @@ private func savedCopy(_ report: DownloadReport?) -> LocalCopy? {
         await stream.close(); await stream.close()
         server.stop()
         let closed = try WiFiEndpoint(address: "127.0.0.1", port: 1) // nothing listens here
-        await #expect(throws: WiFiTransferFailure.self) { try await LocalNetworkConnector().connect(to: closed, timeout: .seconds(1)) }
+        await #expect(throws: WiFiTransferFailure.connectionRefused) { try await loopbackNetwork.connect(to: closed, timeout: .seconds(1)) }
     }
 }

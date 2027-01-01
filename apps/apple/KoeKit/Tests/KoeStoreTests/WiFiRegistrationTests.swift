@@ -70,5 +70,38 @@ private func wifiStoreWire(_ bytes: Data) -> Data {
             await queue.shutdown(); await fixture.cleanup()
         } catch { await queue.shutdown(); await fixture.cleanup(); throw error }
     }
+
+    // Libraries accept a closed set of issue codes. The new reason must not reach them,
+    // or the final history write would fail and change what is stored.
+    @Test func aReplyThatIsNotTheCardsIsStoredUnderTheExistingCode() async throws {
+        let fixture = try await PR46Fixture.make(count: 1), stable = ItemID(), batch = BatchID()
+        let store = TaskJournalStore(library: fixture.library)
+        let journal = TaskJournalDownloadJournal(store: store, batchID: batch)
+        let hotspot = HotspotController(link: WiFiMemoryHotspot())
+        let source = WiFiDownloadSource(
+            verifier: DownloadSelectionVerifier(sessions: fixture.sessions, lists: fixture.listing, baseline: fixture.choices[0].userSnapshot),
+            hotspot: hotspot, hotspotSession: fixture.sessions.context,
+            network: WiFiMemoryNetwork(wire: Data("HTTP/1.1 400 Bad Request".utf8)),
+            endpoint: { try WiFiEndpoint(address: "127.0.0.1", port: 9) })
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: fixture.audio), clock: PR46Clock(), lifecycleJournal: journal)
+        do {
+            let request = fixture.request()
+            let id = try await queue.enqueue(request)
+            try await journal.approve([try await c4DurableApproval(queue, fixture: fixture, stable: stable)])
+            #expect(await source.approve([request]) == .unchanged)
+            let run = await hotspot.run {
+                let stream = await queue.events(for: id)
+                try await queue.start()
+                return try await pr46Report(stream)
+            }
+            #expect(try run.result.get().download == .failed(.invalidContent))
+            #expect(await queue.failureHistory(for: id) == [.unexpectedReply])
+            let item = try #require(try await store.history(for: batch)?.items.first)
+            let last = try #require(item.attempts.first?.checkpoints.last)
+            #expect(last.phase == .settled)
+            #expect(last.issue == .invalidTransfer)
+            await queue.shutdown(); await fixture.cleanup()
+        } catch { await queue.shutdown(); await fixture.cleanup(); throw error }
+    }
 }
 #endif
