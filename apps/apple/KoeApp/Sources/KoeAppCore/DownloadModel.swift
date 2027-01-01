@@ -137,7 +137,8 @@ import Observation
         return step == .checking || step == .requesting || step == .receiving || step == .saving
     }
 
-    /// What the user can do about the current problem. Every one of them works now.
+    /// What the user can do about the current problem. Every one of them works now, except
+    /// Wi-Fi while it is being prepared: it keeps its place, so that no other takes it over.
     public var actions: [DownloadAction] {
         guard case .paused(let problem) = phase else { return [] }
         guard isOverWiFi else { return problem.actions }
@@ -145,7 +146,7 @@ import Observation
         let offered = problem.actions.flatMap { $0 == .retry ? [DownloadAction.useWiFi, .useBluetooth] : [$0] }
         return offered.filter { action in
             switch action {
-            case .useWiFi: network?.canOffer == true || isSimulated
+            case .useWiFi: canUseWiFi || network?.isPreparingLogin == true
             // The network is still being watched, and its result may ask the user to act.
             case .useBluetooth: network?.isSwitching != true
             case .skip: currentItem?.result == .failed || currentItem?.result == .unpublished
@@ -153,6 +154,12 @@ import Observation
             }
         }
     }
+
+    public func canPerform(_ action: DownloadAction) -> Bool {
+        actions.contains(action) && (action != .useWiFi || canUseWiFi)
+    }
+
+    private var canUseWiFi: Bool { network?.canOffer == true || isSimulated }
 
     /// A simulated batch has no switch of its own to ask.
     private var isSimulated: Bool {
@@ -173,6 +180,12 @@ import Observation
         canStart(from: card) && network.canOffer
     }
 
+    /// Whether Wi-Fi is the first choice for the connected card. Also while it is being
+    /// prepared, when it cannot be started again: Bluetooth must not take its place meanwhile.
+    public func offersWiFi(from card: CardModel, switching network: NetworkSwitchModel) -> Bool {
+        canStart(from: card) && (network.canOffer || network.isPreparingLogin)
+    }
+
     /// Downloads what is chosen on the connected card, over its hotspot. The user is asked
     /// for the hotspot's login if it is not stored yet, and before the network changes. Until
     /// the login is there nothing has begun.
@@ -182,6 +195,7 @@ import Observation
         if isDemo { launch(from: card, over: network); return }
         #endif
         guard case .verifiedSerial(let account)? = card.list.choice?.snapshot.session.identity else { return }
+        self.network = network // Bluetooth may be started instead
         network.prepareLogin(for: account) {
             self.account = account
             self.launch(from: card, over: network)
@@ -199,6 +213,7 @@ import Observation
         guard let library, let connection = card.beginDownload() else { return }
         self.card = card
         self.connection = connection
+        self.network?.withdrawLogin()
         self.network = network
         isOverWiFi = network != nil
         items = choice.entries.map(DownloadItem.init)
@@ -546,6 +561,7 @@ import Observation
     public func confirmBluetooth() {
         guard isConfirmingBluetooth, actions.contains(.useBluetooth) else { return }
         isConfirmingBluetooth = false
+        network?.withdrawLogin()
         #if DEBUG
         if isDemo { show(.running(.receiving)); return }
         #endif
@@ -571,13 +587,14 @@ import Observation
     /// Only the actions offered for the current problem do anything. Showing the folder is
     /// left to the view.
     public func perform(_ action: DownloadAction) {
-        guard actions.contains(action) else { return }
+        guard canPerform(action) else { return }
         if action == .useBluetooth { isConfirmingBluetooth = true; return }
         #if DEBUG
         if isDemo, action == .useWiFi { show(.running(.requesting), isOverWiFi: true); return }
         if isDemo { show(action == .end ? .finished(.partial) : .running(.receiving)); return }
         #endif
         let index = items.firstIndex { $0.id == current }
+        if action != .useWiFi { network?.withdrawLogin() }
         switch action {
         case .showFolder, .useBluetooth: break
         case .useWiFi:
@@ -644,7 +661,7 @@ import Observation
         if isDemo { show(.finished(.cancelled)); return }
         #endif
         if case .paused = phase {
-            if network?.phase == .enteringLogin { network?.cancel() }
+            network?.withdrawLogin()
             run(.confirming, phase: .stopping) { await self.finish(.cancelled) }
             return
         }

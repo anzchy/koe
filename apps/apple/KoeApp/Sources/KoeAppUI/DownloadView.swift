@@ -123,8 +123,9 @@ private struct DownloadButtons: View {
                         Button(action.button) { perform(action) }
                             .buttonStyle(KoePrimaryButtonStyle())
                             .keyboardShortcut(.defaultAction)
+                            .disabled(!downloads.canPerform(action))
                     } else {
-                        Button(action.button) { perform(action) }
+                        Button(action.button) { perform(action) }.disabled(!downloads.canPerform(action))
                     }
                 }
             case .finished:

@@ -98,6 +98,8 @@ import Observation
     public var canQuit: Bool { !isUnfinished }
     /// Whether a new switch can be offered. An earlier one has to be settled first.
     public var canOffer: Bool { phase == .idle && offered == nil && afterLogin == nil && !isQuitting }
+    /// Whether a transfer waits for the hotspot's login, which the keychain may ask the user about.
+    public var isPreparingLogin: Bool { afterLogin != nil }
     /// Whether a switch is going on, up to its result.
     public var isSwitching: Bool {
         switch phase {
@@ -195,6 +197,12 @@ import Observation
         guard phase == .enteringLogin, login.isUsable else { return }
         phase = .idle
         goOnAfterLogin()
+    }
+
+    /// Nobody waits for the login any more, whether it was asked for yet or not. A switch, also
+    /// an earlier one that is being looked at, goes on.
+    func withdrawLogin() {
+        if phase == .enteringLogin { reset() } else { afterLogin = nil }
     }
 
     private func goOnAfterLogin() {

@@ -623,6 +623,44 @@ import Testing
         #expect(fixture.report?.ending == .done)
     }
 
+    @Test func withdrawnLoginDoesNotTakeTheNextOneAlong() async {
+        let fixture = SwitchFixture(hasLogin: false), first = Beginnings(), second = Beginnings()
+        await fixture.store.hold(.read)
+        fixture.model.prepareLogin(for: SyntheticHotspot.account) { first.count += 1 }
+        #expect(fixture.model.isPreparingLogin)
+        while await fixture.store.waiting == 0, !Task.isCancelled { await Task.yield() } // being read
+        fixture.model.withdrawLogin()
+        #expect(!fixture.model.isPreparingLogin && fixture.model.canOffer)
+        fixture.model.prepareLogin(for: SyntheticHotspot.account) { second.count += 1 }
+        await fixture.store.release()
+        await fixture.settle()
+        #expect(fixture.model.phase == .enteringLogin && fixture.model.isPreparingLogin)
+        #expect(fixture.model.login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) == nil)
+        await fixture.model.login.settle()
+        fixture.model.useLogin()
+        #expect(first.count == 0 && second.count == 1 && !fixture.model.isPreparingLogin)
+    }
+
+    @Test func withdrawingTheLoginLeavesASwitchAlone() async {
+        let fixture = SwitchFixture(), hotspot = UnusedHotspot()
+        fixture.model.offer(hotspot, account: SyntheticHotspot.account)
+        fixture.model.withdrawLogin() // offered, and nothing is shown yet
+        await fixture.settle()
+        fixture.model.withdrawLogin()
+        #expect(fixture.model.phase == .confirming([]) && hotspot.count == 0)
+
+        // An earlier switch is found before the login is read.
+        let earlier = SwitchFixture(marker: MemorySwitchMarker(.joined)), begun = Beginnings()
+        await earlier.ticks.close()
+        earlier.model.prepareLogin(for: SyntheticHotspot.account) { begun.count += 1 }
+        await earlier.ticks.arrival()
+        earlier.model.withdrawLogin()
+        #expect(earlier.model.phase == .restoring)
+        await earlier.ticks.open()
+        await earlier.settle()
+        #expect(earlier.report?.ending == .lastTime && earlier.report?.left == .yes && begun.count == 0)
+    }
+
     // The user is gone already, so there is nobody to read why it was not begun.
     @Test func cancellingWhileTheRecordFailsNeedsNoAnswer() async {
         let saving = Gate(closed: true), hotspot = UnusedHotspot()
