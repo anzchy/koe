@@ -10,11 +10,16 @@ import KoeSession
 // Each old version is rebuilt by running exactly the steps that version had.
 // These fingerprints come from the commits that introduced each version, not
 // from today's code: tools/ticket43_schema_fingerprints.py recomputes them.
-private let c8Versions: [(identifier: String, schema: String)] = [
-    ("c1.initial.v1", "eab9f2799b0ac13aec7a902c3a73d2c75eec0a57cf420d78fe22c65930ac97a5"),
-    ("c2.download-registration.v1", "7a9951ce2e31fba61faf1e0d258a6d4881b323e218ccec92243501fac5ba2bb7"),
-    ("c5.retention-observations.v1", "4994a324c06c78d368ad853b540389f494286b1e5ba3c70329d3731607ec2156"),
-    ("c4.task-journal.v1", "350475c084789f5b11e8050be49259c8c626832b2e160f8619d11c1b4b62b5c7")
+// An upgraded library stores `checksum`, and is refused if it no longer matches.
+private let c8Versions: [(identifier: String, schema: String, checksum: String?)] = [
+    ("c1.initial.v1", "eab9f2799b0ac13aec7a902c3a73d2c75eec0a57cf420d78fe22c65930ac97a5",
+     nil),
+    ("c2.download-registration.v1", "7a9951ce2e31fba61faf1e0d258a6d4881b323e218ccec92243501fac5ba2bb7",
+     "2b13500028495b26a340cc91d951cf45de5e603d74f0e80f19b751d9ab69c360"),
+    ("c5.retention-observations.v1", "4994a324c06c78d368ad853b540389f494286b1e5ba3c70329d3731607ec2156",
+     "ea39cbf8ca46232d0a463a8438c7f5a491b7628ae2b3a9f39734216161b5e87f"),
+    ("c4.task-journal.v1", "350475c084789f5b11e8050be49259c8c626832b2e160f8619d11c1b4b62b5c7",
+     "659ef3ee3930211c6de9acc5c6f1a7e425f3d8870159f56ea298ca42aadbc509")
 ]
 
 private func c8Schema(_ root: ManagedLibraryRoot) throws -> String {
@@ -48,6 +53,8 @@ private func c8Backups(_ fixture: C5RetentionFixture, condition: LibraryConditio
         guard version > 1 else { return }
         let applied = try await fixture.sql("SELECT group_concat(identifier) FROM (SELECT identifier FROM business_migrations ORDER BY sequence)")
         #expect(applied == c8Versions.prefix(version).map { $0.identifier }.joined(separator: ","))
+        let stored = try await fixture.sql("SELECT group_concat(checksum) FROM (SELECT checksum FROM business_migrations WHERE sequence > 1 ORDER BY sequence)")
+        #expect(stored == c8Versions.prefix(version).compactMap { $0.checksum }.joined(separator: ","))
     }
 
     @Test func everyVersionUpgradesInOrderAndKeepsTheDataWrittenByEarlierVersions() async throws {

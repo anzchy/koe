@@ -2,8 +2,9 @@
 """Recompute the historical library schemas used by C8MigrationLadderTests.
 
 Reads each version's table definitions from the commit that introduced it, runs
-them in an in-memory SQLite and prints one SHA-256 per version. Read-only; it
-opens no library and needs the full git history.
+them in an in-memory SQLite and prints one SHA-256 per version, followed by the
+checksum an upgraded library stores for that step. Read-only; it opens no library
+and needs the full git history.
 """
 import hashlib
 import re
@@ -27,6 +28,18 @@ def definitions(source):
     return re.findall(r"CREATE (?:TABLE|INDEX) (?!IF )[a-z0-9_]+[ (][^;]*;", source)
 
 
+def stored_checksum(source):
+    # A migration stores the SHA-256 of its exact text, indentation included.
+    # Version 1 is created directly and stores none.
+    literals = []
+    for match in re.finditer(r'"""\n(.*?)\n( *)"""|"(CREATE [^"\n]*)"', source, re.S):
+        block, indent, line = match.groups()
+        text = line or "\n".join(row.removeprefix(indent) for row in block.split("\n"))
+        if text.startswith("CREATE "):
+            literals.append(text)
+    return hashlib.sha256("\n".join(literals).encode()).hexdigest()
+
+
 def fingerprint(database):
     rows = database.execute(
         "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"
@@ -46,7 +59,8 @@ def main():
         for statement in found:
             database.execute(statement)
         count, digest = fingerprint(database)
-        print(identifier, commit, "objects=%d" % count, "unchanged=%s" % str(unchanged).lower(), digest)
+        print(identifier, commit, "objects=%d" % count, "unchanged=%s" % str(unchanged).lower(), digest,
+              "-" if identifier.startswith("c1.") else stored_checksum(old))
     return 0 if same else 1
 
 
