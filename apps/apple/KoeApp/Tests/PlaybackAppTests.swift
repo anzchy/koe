@@ -16,6 +16,12 @@ import Testing
         return model
     }
 
+    // #115: the page has a button for the Finder right below the player.
+    @Test func damagedFileIsNotOfferedInTheFinderTwice() {
+        #expect(PlaybackProblem.undecodable.action == nil && PlaybackProblem.undecodable.message.contains("访达"))
+        for problem in PlaybackProblem.allCases where problem != .undecodable { #expect(problem.action != nil) }
+    }
+
     @Test func demoPagesShowEachPlaybackState() async throws {
         let playing = try await demo("playing").player
         #expect(playing.phase == .playing && playing.position > 0)

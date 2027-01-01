@@ -75,7 +75,7 @@ extension CardListModel {
     }
 
     public var summary: String {
-        newCount == 0 ? "卡上有 \(recordings.count) 条录音，没有可以新下载的。" : "卡上有 \(recordings.count) 条录音，其中 \(newCount) 条还没有下载。"
+        "卡上有 \(recordings.count) 条录音，" + (availableCount == 0 ? "没有可以下载的。" : "可以下载 \(availableCount) 条。")
     }
 
     public var selectionText: String {
@@ -85,11 +85,12 @@ extension CardListModel {
 
     // MARK: One recording
 
-    private static let limit = "\(ReceiveLimits.maximumFileBytes / 1_048_576) MiB"
+    /// In the same unit as the sizes in the list.
+    private static let limit = RecordingText().size(Int64(clamping: ReceiveLimits.maximumFileBytes))
 
     /// The download state, or why there is none. `nil` while the card is read.
     public func status(of recording: CardRecording) -> String? {
-        if recording.isTooLarge { return "超过 \(Self.limit)，不能下载" }
+        if recording.isTooLarge { return "超过大小上限，不能下载" }
         switch recording.copy {
         case .notDownloaded: return "未下载"
         case .inLibrary: return "已在录音库中"
@@ -124,11 +125,12 @@ extension CardListModel {
             let count = recordings.filter(matches).count
             if count > 0 { lines.append("有 \(count) 条" + text) }
         }
-        explain("超过 \(Self.limit)。koe 还不能下载这么大的录音，它们仍在卡上。") { $0.isTooLarge }
+        explain("超过大小上限 \(Self.limit)。koe 还不能下载这么大的录音，原件仍在卡上。") { $0.isTooLarge }
         explain("待核对：上次下载的结果还没有确认，本机可能已有完整文件。请先不要重复下载。") { $0.copy == .unsettled }
         explain("待重验：本机文件和保存时不一样。请先在录音库中查看，不用重新下载。") { $0.copy == .needsCheck }
-        explain("上次没有下载完。可以重新选择，会从头下载。") { $0.copy == .interrupted }
-        explain("的本机文件缺失。可以把文件放回录音文件夹，也可以选择重新下载。") { $0.copy == .fileMissing }
+        // Nothing is offered that the list does not allow now.
+        explain("上次没有下载完。" + (canSelect ? "可以重新选择，会从头下载。" : "")) { $0.copy == .interrupted }
+        explain("的本机文件缺失。可以把文件放回录音文件夹" + (canSelect ? "，也可以选择重新下载。" : "。")) { $0.copy == .fileMissing }
         explain("的录制时间晚于这台 Mac 的当前时间。录音卡的时钟或时区可能不对，koe 不会改动时间。") { $0.clockDoubt == .ahead }
         explain("的录制时间早于 \(ClockDoubt.earliestYear) 年。录音卡的时钟可能没有设置过，koe 不会改动时间。") { $0.clockDoubt == .tooEarly }
         return lines

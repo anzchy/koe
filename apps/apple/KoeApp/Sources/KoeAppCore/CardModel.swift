@@ -15,10 +15,23 @@ import Observation
     public private(set) var selected: NearbyCard?
     public private(set) var savedCards: [SavedCard] = []
     public private(set) var transport: TransportState = .unknown
-    public private(set) var notice: CardNotice?
+    public private(set) var notice: CardNotice? {
+        didSet {
+            if notice != nil { notices += 1 }
+            if let notice, notice.isFromKeychain { answer = KeychainAnswer(notice: notice, number: notices) }
+        }
+    }
+    /// Counts the notices, because the same one can come again.
+    private var notices = 0
+    /// The latest one, also when another notice has taken its place.
+    private var answer: KeychainAnswer?
+    /// The card has accepted a typed key, and the keychain has not answered yet.
+    private var isSavingKey = false
     public let isDemo: Bool
+    /// The main window is open and has `moment` read. Otherwise the settings do.
+    public var isReadByMainWindow = false
     /// A download uses this connection until it has ended.
-    public private(set) var isDownloading = false
+    public private(set) var isDownloading: Bool
     /// The recordings on the connected card.
     public let list: CardListModel
 
@@ -52,7 +65,7 @@ import Observation
 
     init(radio: any BluetoothRadio, store: any CredentialStore, library: (any CardCopySource)? = nil,
          candidates: any CandidateInventory = SuppliedCandidateInventory(), isDemo: Bool = false,
-         phase: CardPhase = .idle, cards: [NearbyCard] = []) {
+         phase: CardPhase = .idle, cards: [NearbyCard] = [], isDownloading: Bool = false) {
         self.radio = radio as? LimitedClosingRadio ?? LimitedClosingRadio(radio)
         self.candidates = candidates
         vault = CardVault(store: store)
@@ -60,6 +73,7 @@ import Observation
         self.isDemo = isDemo
         self.phase = phase
         self.cards = cards
+        self.isDownloading = isDownloading
         selected = cards.first
     }
 
@@ -83,6 +97,10 @@ import Observation
     }
     /// Whether a verified key is still in memory and can be written again.
     public var canRetrySave: Bool { unsaved != nil }
+    public var moment: CardMoment {
+        CardMoment(phase: phase, notice: notice, notices: notices, answer: answer, isSavingKey: isSavingKey,
+                   isDownloading: isDownloading)
+    }
     private var restingPhase: CardPhase { cards.isEmpty ? .idle : .choosing }
 
     // MARK: Stored values
@@ -132,10 +150,12 @@ import Observation
         let replaces = savedCards.contains { $0.serial == record.card.serial }
         do {
             try await vault.save(record)
+            isSavingKey = false
             unsaved = nil
             savedCards = (savedCards.filter { $0.serial != record.card.serial } + [record.card]).sorted { $0.name < $1.name }
             if connectedCard != nil { notice = replaces ? .keyReplaced : .keySaved }
         } catch {
+            isSavingKey = false
             guard connectedCard != nil else { return }
             unsaved = record
             notice = replaces ? .newKeyNotSaved : .keyNotSaved
@@ -262,6 +282,7 @@ import Observation
                 throw ConnectionIssue.identityChanged
             }
             self.attempt = nil
+            isSavingKey = attempt.typed != nil && card.marker != nil
             phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion, serial: serial))
             list.begin(with: access)
             watch(access)

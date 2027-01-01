@@ -368,6 +368,23 @@ import Testing
         await fixture.close()
     }
 
+    @Test func anotherSwitchIsAboutAllThatAreLeft() async throws {
+        let fixture = try await WiFiFixture(["one", "two", "three"], replies: ["two": .breaks(after: 10)])
+        #expect(await fixture.run())
+        #expect(fixture.downloads.phase == .paused(.interrupted))
+        #expect(fixture.downloads.shownTitle == fixture.downloads.items[1].title && fixture.downloads.shownCount == "还剩 2 条")
+        await fixture.finishSwitch()
+        fixture.downloads.perform(.useWiFi)
+        #expect(await fixture.isAsked())
+        #expect(fixture.downloads.phase == .running(.switching))
+        #expect(fixture.downloads.shownTitle == nil && fixture.downloads.shownCount == "还剩 2 条")
+        fixture.network.cancel()
+        await fixture.settle()
+        #expect(fixture.downloads.phase == .paused(.wifiNotUsed))
+        #expect(fixture.downloads.shownTitle == nil && fixture.downloads.shownCount == "还剩 2 条")
+        await fixture.close()
+    }
+
     // MARK: Bluetooth only when the user says so
 
     @Test func bluetoothNeedsItsOwnConsentAndSendsNothingTwice() async throws {

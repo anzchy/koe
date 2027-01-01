@@ -177,7 +177,7 @@ public struct CardChoice: Equatable, Sendable {
 
     // MARK: Selecting
 
-    private var canSelect: Bool { state == .complete && library == .known && !isLocked }
+    var canSelect: Bool { state == .complete && library == .known && !isLocked }
 
     public func canPick(_ recording: CardRecording) -> Bool {
         guard canSelect, !recording.isTooLarge else { return false }
@@ -197,11 +197,14 @@ public struct CardChoice: Equatable, Sendable {
 
     private var new: [CardRecording] { recordings.filter { $0.copy != .fileMissing && canPick($0) } }
     public var newCount: Int { new.count }
+    /// Also counts those whose file on this Mac is missing.
+    var availableCount: Int { recordings.filter(canPick).count }
 
-    /// Adds every recording that was not downloaded to the selection.
-    public func selectAllNew() {
-        guard canSelect else { return }
-        picked.formUnion(new.map(\.id))
+    /// Adds every recording that was not downloaded to the selection. Returns what VoiceOver
+    /// reads, because the focus stays where it was.
+    @discardableResult public func selectAllNew() -> String {
+        if canSelect { picked.formUnion(new.map(\.id)) }
+        return selectionText
     }
 
     /// `nil` when nothing is selected, and whenever nothing can be selected.

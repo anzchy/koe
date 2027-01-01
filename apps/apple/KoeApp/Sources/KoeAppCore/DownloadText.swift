@@ -47,7 +47,7 @@ public struct DownloadText: Sendable {
         case .running(.closing): "已入库的录音不受影响。关闭后会用蓝牙核对卡上原件。"
         case .running(.confirmingAll): confirmingAll(saved: saved, mayHotspotBeOpen: mayHotspotBeOpen)
         case .paused(.hotspotNotClosed) where canCloseHotspot:
-            "已入库的录音不受影响。请先在网络切换的结果里重新检查，koe 会再请录音卡关闭一次。也可以直接核对卡上原件，但热点可能还开着。"
+            "已入库的录音不受影响。可以核对卡上原件，但热点可能还开着，核对后 koe 也不能再关闭它。要让 koe 再请录音卡关闭一次，请先点“先处理上次的网络切换”，再点“重新检查”。"
         case .paused(let problem): problem.note
         case .finished(.failed(let problem)): problem.noteBeforeStart
         case .stopping: "已入库的录音不受影响。"
@@ -75,7 +75,9 @@ public struct DownloadText: Sendable {
     /// every recording.
     public func announcement(_ phase: DownloadPhase) -> String? {
         switch phase {
-        case .running(.recovering), .running(.preparing), .paused, .finished: title(phase)
+        case .running(.recovering), .running(.preparing), .paused, .finished(.completed), .finished(.failed(.connectionLost)): title(phase)
+        // Not that the card is disconnected: koe may have given up waiting for that.
+        case .finished: title(phase) + "。要继续下载，请重新连接录音卡。"
         case .idle, .running, .stopping: nil
         }
     }
@@ -94,6 +96,9 @@ public struct DownloadText: Sendable {
     public func bluetoothQuestion(_ titles: [String]) -> String {
         "将用蓝牙下载其余 \(titles.count) 条，没下载完的会从头下载。已入库的不会重传。只对这一批有效。\n\n" + titles.joined(separator: "\n")
     }
+
+    /// Leaves a batch that has ended. After a problem the card page is where to go on.
+    public func dismissButton(_ phase: DownloadPhase) -> String { phase.isProblem ? "返回录音卡" : "完成" }
 
     public func savedOf(_ saved: Int, total: Int) -> String { "已入库 \(saved) 条，共 \(total) 条" }
 
@@ -163,6 +168,19 @@ public struct DownloadText: Sendable {
     }
 }
 
+extension DownloadModel {
+    /// What an earlier run of the app left behind.
+    public var earlierText: String? { DownloadText().interrupted(interrupted, recovered: recovered, failed: recoveryFailed) }
+
+    /// The same for VoiceOver, once it can be reached: not behind the window of `network`, nor
+    /// during a batch. Only what was not read before; another failure to look counts as new.
+    public func earlierAnnouncement(behind network: NetworkSwitchModel) -> Announcement? {
+        guard phase == .idle, !isRecovering, !network.isPresented, let text = earlierText else { return nil }
+        let new = Announcement(text: text, isImportant: recoveryFailed, number: recoveryFailed ? failedRecoveries : 0)
+        return new == heardEarlier ? nil : new
+    }
+}
+
 extension DownloadProblem {
     public var title: String {
         switch self {
@@ -198,7 +216,7 @@ extension DownloadProblem {
     public var note: String {
         switch self {
         case .connectionLost: "还没有开始下载。请重新连接录音卡，再选择一次。"
-        case .libraryUnavailable: "没有开始下载这条录音。请先在“全部录音”中查看录音库，再重新连接录音卡。"
+        case .libraryUnavailable: "没有开始下载这条录音。请结束下载，在“全部录音”中查看录音库，再重新连接录音卡。"
         case .libraryChanged: "所选录音中，有的在录音库里已有记录或需要核对。请重新连接并读取清单，再选择一次。"
         case .listChanged: "没有请求后面的录音。录音卡可能录了新的录音。请结束后重新连接，读取清单，再选择一次。"
         case .differentCard: "没有请求后面的录音。请结束后连接原来的录音卡。"
@@ -216,14 +234,14 @@ extension DownloadProblem {
             "录音已入库，不用重新下载，但保存后的整理没有做完，可能是录音文件夹或磁盘暂时不可用。完成收尾后，才会核对卡上原件。"
         case .cannotRetry: "请结束下载，重新连接录音卡，再选择这条录音。"
         case .originalAbsent: "录音已入库，本机文件不受影响。有录音下载后不在卡上清单里，原因还不能确定。已停止后面的下载。"
-        case .originalAnomalous: "录音已入库，本机文件不受影响。有录音下载后还在卡上，再次读取时却不见了。已停止后面的下载，请先检查录音卡。"
+        case .originalAnomalous: "录音已入库，本机文件不受影响。有录音下载后还在卡上，再次读取时却不见了。已停止后面的下载。请结束下载，再检查录音卡。"
         case .originalUnknown: "录音已入库，本机文件不受影响。没能读完卡上清单，或没能记下核对结果，所以还不能确定原件是否仍在。确认之前不会下载后面的录音。"
         case .wifiNotUsed: "这次没有开始传输，网络没有改变。可以再试一次 Wi-Fi 快传，也可以改用蓝牙。"
         case .wifiStopped: "Wi-Fi 快传已停止。已入库的录音不受影响。koe 不会自己改用蓝牙，请选择怎样下载其余录音。"
         case .approvalExpired: "这不是传输中断。从核对清单到打开热点间隔太久，卡上可能已有变化，所以没有开始传输。请重新核对，再切换一次。"
         case .hotspotLost: "录音卡自己关闭了热点，或者和它的蓝牙连接断开了。已入库的录音不受影响，没传完的部分不会使用。"
         case .notTheCard: "连上的设备没有按录音卡的方式回应，所以没有保存任何内容。请在 Wi-Fi 菜单里核对热点名称，再试一次。"
-        case .hotspotNotClosed: "已入库的录音不受影响。koe 现在无法关闭卡热点，请自己确认它已关闭。也可以直接核对卡上原件，但热点可能还开着。"
+        case .hotspotNotClosed: "已入库的录音不受影响。卡热点可能还开着，koe 现在无法关闭它。请自己确认它已关闭，再核对卡上原件。"
         case .unpublished: "文件已经收完，但没能确认放进录音库，所以不算入库。它会保留在本机，koe 不会自动补上。可以跳过它，继续处理其余录音。"
         }
     }
@@ -232,6 +250,7 @@ extension DownloadProblem {
     /// retry, and the connection was closed.
     var noteBeforeStart: String {
         switch self {
+        case .libraryUnavailable: "还没有开始下载。返回后，请先在“全部录音”中查看录音库，再重新连接录音卡。"
         case .listChanged: "还没有开始下载。录音卡可能录了新的录音。请重新连接，读取清单，再选择一次。"
         case .differentCard: "还没有开始下载。请连接原来的录音卡，再选择一次。"
         case .checkFailed: "还没有开始下载，原因还不能确定。请重新连接录音卡，读取清单，再选择一次。"
@@ -248,10 +267,42 @@ extension DownloadAction {
         case .end: "结束下载"
         case .register: "重新登记"
         case .finishSaving: "重试收尾"
-        case .checkCard: "再核对一次"
+        case .checkCard: "核对卡上原件"
         case .showFolder: "在访达中显示"
         case .useWiFi: "重新核对并用 Wi-Fi 快传"
         case .useBluetooth: "改用蓝牙下载…"
         }
+    }
+}
+
+extension DownloadModel {
+    /// The recording that the page is about. `nil` while it is about the whole batch.
+    public var shownTitle: String? {
+        switch phase {
+        case .idle, .finished, .stopping, .running(.closing), .running(.confirmingAll), .paused(.hotspotNotClosed): nil
+        // Before a transfer over Wi-Fi, also if the current one has failed in an earlier transfer.
+        case .running(.approving), .running(.switching), .paused(.wifiNotUsed), .paused(.approvalExpired): nil
+        // Every check looks at all originals, so it may be another one than was downloaded last.
+        case .paused(.originalAbsent): title(.absent)
+        case .paused(.originalAnomalous): title(.anomalous)
+        case .paused(.originalUnknown): title(.unknown)
+        case .running, .paused: currentItem?.title
+        }
+    }
+
+    /// How far the batch is. `nil` before the first recording has its turn.
+    public var shownCount: String? {
+        switch phase {
+        case .idle, .finished: nil
+        case .stopping, .running(.closing), .running(.confirmingAll), .paused(.hotspotNotClosed):
+            DownloadText().savedOf(savedCount, total: items.count)
+        case .running, .paused: currentItem == nil ? nil : DownloadText().remaining(remainingCount)
+        }
+    }
+
+    private func title(_ original: CardOriginal) -> String? {
+        let found = items.filter { $0.original == original }
+        guard let first = found.first else { return currentItem?.title }
+        return found.count == 1 ? first.title : first.title + " 等 \(found.count) 条"
     }
 }

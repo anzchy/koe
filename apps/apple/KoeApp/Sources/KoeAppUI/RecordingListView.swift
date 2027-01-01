@@ -16,7 +16,7 @@ struct RecordingListView: View {
             List(selection: $library.selection) {
                 ForEach(library.groups) { group in
                     Section(group.title) {
-                        ForEach(group.recordings) { RecordingRow(recording: $0) }
+                        ForEach(group.recordings) { RecordingRow(recording: $0, isSelected: $0.id == library.selection) }
                     }
                 }
             }
@@ -30,6 +30,7 @@ struct RecordingListView: View {
 
 private struct RecordingRow: View {
     let recording: Recording
+    let isSelected: Bool
     private let text = RecordingText()
 
     var body: some View {
@@ -37,7 +38,7 @@ private struct RecordingRow: View {
             WaveformBadge()
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
                 Text(text.title(recording)).font(KoeFont.listTitle).lineLimit(1)
-                Text(text.subtitle(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text(text.subtitle(recording)).font(KoeFont.listSubtitle).foregroundStyle(KoeStyle.rowSubtitle(isSelected: isSelected))
             }
             if recording.file != .present {
                 Spacer()

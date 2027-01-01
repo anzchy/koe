@@ -17,13 +17,13 @@ struct LibraryProblemView: View {
                 .accessibilityHidden(true)
             VStack(spacing: KoeTokens.Spacing.tight) {
                 Text(problem.title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                Text(problem.advice).font(KoeFont.body).foregroundStyle(.secondary)
+                Text(problem.advice).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             .frame(maxWidth: KoeTokens.Size.guideWidth)
             if let folder {
                 Text("文件夹：" + (folder.path as NSString).abbreviatingWithTildeInPath)
                     .font(KoeFont.listSubtitle)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(KoeTokens.Palette.textSecondary.color)
                     .textSelection(.enabled)
             }
             HStack(spacing: KoeTokens.Spacing.sm) {

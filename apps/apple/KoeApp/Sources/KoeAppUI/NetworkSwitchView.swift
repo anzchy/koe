@@ -11,6 +11,7 @@ struct NetworkSwitchSheet: View {
         NetworkSwitchView(network: network, downloads: downloads)
             .frame(width: KoeTokens.Size.detailMin, height: KoeTokens.Size.detailMin) // fits the smallest window
             .interactiveDismissDisabled()
+            .presentationPreventsAppTermination(false) // `AppQuitter` asks; otherwise ⌘Q would do nothing
     }
 }
 
@@ -19,6 +20,7 @@ struct NetworkSwitchView: View {
     let network: NetworkSwitchModel
     let downloads: DownloadModel
     private let text = DownloadText()
+    @Environment(\.announce) private var announce
 
     var body: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.lg) {
@@ -36,17 +38,18 @@ struct NetworkSwitchView: View {
             }
         }
         .padding(KoeTokens.Spacing.xl)
-        .onChange(of: network.phase, initial: true) { old, new in announce(from: old, to: new) }
+        // The two are equal only when the window has just opened.
+        .onChange(of: network.moment, initial: true) { old, new in announce(new.announcement(after: old == new ? nil : old)) }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
             HStack(spacing: KoeTokens.Spacing.sm) {
                 if isBusy { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                Text(network.phase.title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
+                Text.wrapping(network.phase.title).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
             }
             if !network.phase.note.isEmpty {
-                Text(network.phase.note).font(KoeFont.body).foregroundStyle(.secondary)
+                Text.wrapping(network.phase.note).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
         }
     }
@@ -71,22 +74,18 @@ struct NetworkSwitchView: View {
         case .finished(let report):
             if let note = report.ending.note { NetworkNote(text: note, isWarning: true) }
             // The strip with the same words is behind this sheet.
-            if report.ending == .lastTime, let note = earlierDownload { NetworkNote(text: note, isWarning: true) }
+            if report.ending == .lastTime, let note = downloads.earlierText { NetworkNote(text: note, isWarning: true) }
             if network.mayLoginBeWrong {
                 NetworkNote(text: "如果加入时提示密码不对，或者找不到这个热点，可能是存错了。可以在这里重新输入。", isWarning: false)
                 HotspotLoginView(login: network.login)
             }
             SwitchReportView(report: report, recordings: recordings)
             if network.markerRemains {
-                NetworkNote(text: "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(Self.finishTitle(report))”。", isWarning: true)
+                NetworkNote(text: report.markerNote, isWarning: true)
             }
         case .preparing, .connected, .confirmed, .closing, .restoring: states
         case .idle, .looking, .refused: EmptyView()
         }
-    }
-
-    private var earlierDownload: String? {
-        text.interrupted(downloads.interrupted, recovered: downloads.recovered, failed: downloads.recoveryFailed)
     }
 
     /// `nil` when there is no batch, as after a restart.
@@ -101,7 +100,7 @@ struct NetworkSwitchView: View {
             if let recordings { state("录音", recordings) }
             if network.phase == .confirmed || network.phase == .connected, let item = downloads.currentItem {
                 state("正在下载", item.title)
-                if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress) }
+                if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress, alignment: .leading) }
             }
             if let text = network.networkText { state("Mac 网络", text) }
             if let text = network.hotspotText { state("卡热点", text) }
@@ -111,7 +110,7 @@ struct NetworkSwitchView: View {
     private func state(_ name: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
             Text(name).font(KoeFont.listTitle)
-            Text(value).font(KoeFont.body).foregroundStyle(.secondary)
+            Text.wrapping(value).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name + "：" + value)
@@ -131,23 +130,22 @@ struct NetworkSwitchView: View {
         case .joining(let status):
             cancel("取消")
             primary("我已加入", action: network.checkNow).disabled(status == .checking)
-        case .connected, .confirmed: cancel("停止传输")
+        // Ends the whole batch, so no Escape key either.
+        case .connected, .confirmed: Button("停止传输", action: network.cancel)
         case .restoring: cancel("不再等待")
         // The form has its own buttons, and the Return key belongs to it.
         case .finished where network.login.isEditing && network.mayLoginBeWrong: EmptyView()
         case .finished(let report):
+            if network.canPutAside { Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction) }
             if report.needsAttention {
-                Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction)
-                Button(Self.finishTitle(report), action: network.finish)
+                Button(report.finishTitle, action: network.finish)
                 primary("重新检查", action: network.recheck)
             } else {
                 Button("重新检查", action: network.recheck)
-                primary(Self.finishTitle(report), action: network.finish)
+                primary(report.finishTitle, action: network.finish)
             }
         }
     }
-
-    private static func finishTitle(_ report: SwitchReport) -> String { report.needsAttention ? "已处理好，结束" : "完成" }
 
     private func cancel(_ title: String) -> some View {
         // While the login is entered again, the Escape key only ends that.
@@ -157,22 +155,6 @@ struct NetworkSwitchView: View {
     private func primary(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action).buttonStyle(KoePrimaryButtonStyle()).keyboardShortcut(.defaultAction)
     }
-
-    /// Each step once. While waiting, only what the user has to act on.
-    private func announce(from old: SwitchPhase, to new: SwitchPhase) {
-        var words = new.title
-        switch new {
-        case .idle: return
-        case .joining(let status):
-            if case .joining = old, old != new {
-                guard status.isWarning else { return }
-                words = status.text
-            }
-        case .finished(let report): words += "。" + report.original.text
-        default: break
-        }
-        AccessibilityNotification.Announcement(words).post()
-    }
 }
 
 private struct NetworkNote: View {
@@ -180,7 +162,7 @@ private struct NetworkNote: View {
     let isWarning: Bool
 
     var body: some View {
-        Label(text, systemImage: isWarning ? "exclamationmark.triangle.fill" : "info.circle")
+        Label { Text.wrapping(text) } icon: { Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "info.circle") }
             .font(KoeFont.body)
             .foregroundStyle(isWarning ? KoeTokens.Palette.warningText.color : KoeTokens.Palette.textSecondary.color)
     }
@@ -197,7 +179,7 @@ private struct SwitchReportView: View {
                 HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
                     Image(systemName: "waveform").foregroundStyle(KoeTokens.Palette.textSecondary.color)
                     Text("录音").font(KoeFont.listTitle)
-                    Text(recordings).font(KoeFont.body).foregroundStyle(.secondary)
+                    Text(recordings).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("录音：" + recordings)
@@ -211,12 +193,12 @@ private struct SwitchReportView: View {
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
                 Text("接下来").font(KoeFont.listTitle).accessibilityAddTraits(.isHeader)
                 ForEach(Array(report.manualSteps.enumerated()), id: \.offset) { index, step in
-                    Text("\(index + 1). \(step)").font(KoeFont.body)
+                    Text.wrapping("\(index + 1). \(step)").font(KoeFont.body)
                 }
             }
         }
         if let advice = report.forgetAdvice {
-            Text(advice).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text.wrapping(advice).font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
     }
 
@@ -225,7 +207,7 @@ private struct SwitchReportView: View {
             Image(systemName: isGood ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(isGood ? KoeTokens.Palette.successGraphic.color : KoeTokens.Palette.warningGraphic.color)
             Text(name).font(KoeFont.listTitle)
-            Text(answer).font(KoeFont.body).foregroundStyle(.secondary)
+            Text.wrapping(answer).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(name + "：" + answer)

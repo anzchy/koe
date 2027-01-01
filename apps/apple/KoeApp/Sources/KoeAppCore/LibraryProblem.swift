@@ -40,7 +40,7 @@ public enum LibraryProblem: Error, Hashable, Sendable, CaseIterable {
         case .needsNewerApp: "录音仍在原来的文件夹里。请更新 koe 后再打开。"
         case .placeUnknown: "为了不丢失已有的录音，koe 没有新建录音库。请保留文件夹里的所有文件。"
         case .unfinishedCreation: "可能是第一次新建时中断了。请先在访达中确认里面没有录音，再把这个文件夹移到别处，然后重试。"
-        case .downloadNotFinished: "录音库还被 koe 自己的下载占用。已入库的录音不受影响。请退出 koe，再重新打开。"
+        case .downloadNotFinished: "录音库还被 koe 自己的下载占用。已入库的录音不受影响。请稍等再重试；如果还是不行，请退出 koe，再重新打开。"
         }
     }
 

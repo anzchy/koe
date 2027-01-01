@@ -19,15 +19,27 @@ enum DemoDownloads {
     ]
 
     @MainActor static func show(_ arguments: [String], in downloads: DownloadModel) {
-        let option = "--download="
-        guard let name = arguments.first(where: { $0.hasPrefix(option) })?.dropFirst(option.count) else { return }
+        guard let name = name(arguments) else { return }
         switch name {
         case "interrupted":
             downloads.show(interrupted: [InterruptedDownload(id: UUID(), title: "6月1日 09:30 的录音", isSaved: false),
                                          InterruptedDownload(id: UUID(), title: "6月1日 14:05 的录音", isSaved: true)], recovered: 0)
         case "recovered": downloads.show(interrupted: [], recovered: 2)
-        default: if let phase = phase(String(name)) { show(phase, name: String(name), in: downloads) }
+        default: if let phase = phase(name) { show(phase, name: name, in: downloads) }
         }
+    }
+
+    /// For the demo card, whose stored values are locked meanwhile.
+    static func isRunning(_ arguments: [String]) -> Bool {
+        switch name(arguments).flatMap(phase) {
+        case .running, .stopping: true
+        default: false
+        }
+    }
+
+    private static func name(_ arguments: [String]) -> String? {
+        let option = "--download="
+        return arguments.first { $0.hasPrefix(option) }.map { String($0.dropFirst(option.count)) }
     }
 
     private static func phase(_ name: String) -> DownloadPhase? {

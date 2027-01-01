@@ -39,6 +39,17 @@ import Testing
         #expect(contrast(accent.dark, text.dark) >= 4.5)
     }
 
+    // docs/design/design-style.md §3.4. The selected row keeps the system's own style.
+    @Test func secondaryTextIsReadableOnEveryBackground() throws {
+        let text = KoeTokens.Palette.textSecondary, palette = KoeTokens.Palette.self
+        for background in [palette.bgCanvas, palette.bgSurface, palette.bgElevated, palette.bgSidebar] {
+            #expect(contrast(text.light, background.light) >= 4.5 && contrast(text.dark, background.dark) >= 4.5)
+        }
+        for background in [NSColor.windowBackgroundColor, .textBackgroundColor, .controlBackgroundColor] {
+            #expect(try contrast(text.light, hex(background, .aqua)) >= 4.5 && contrast(text.dark, hex(background, .darkAqua)) >= 4.5)
+        }
+    }
+
     @Test func columnsFitTheSmallestWindow() {
         let size = KoeTokens.Size.self
         #expect(size.sidebarMin + size.listMin + size.detailMin <= size.windowMinWidth)

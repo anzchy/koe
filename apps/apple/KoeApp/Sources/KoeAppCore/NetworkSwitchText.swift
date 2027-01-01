@@ -8,12 +8,12 @@ extension SwitchPhase {
         case .confirming: "切换到录音卡热点？"
         case .refused: "没有开始切换"
         case .preparing: "正在打开卡热点"
-        case .joining: "请加入卡热点"
+        case .joining(let status): status.title
         case .connected: "可能已连上"
         case .confirmed: "已确认是录音卡"
         case .closing: "正在关闭卡热点"
         case .restoring: "正在检查网络"
-        case .finished(let report): report.ending.title
+        case .finished(let report): report.title
         }
     }
 
@@ -25,7 +25,7 @@ extension SwitchPhase {
         case .confirming: "Mac 会暂时离开当前网络。通话、远程连接和云同步可能中断。你需要自己在 Wi-Fi 菜单里加入热点，传完后 koe 会检查网络是否恢复。"
         case .refused(let refusal): refusal.note
         case .preparing: "先记下当前的网络状态，再让录音卡打开热点。"
-        case .joining: "点菜单栏的 Wi-Fi 图标，选择下面的热点并输入密码。连上后 koe 会检查能不能连到录音卡，需要时请你点“我已加入”。"
+        case .joining(let status): status.guide
         case .connected: "对方的文件端口可以连接，正在请求第一条录音。收到有效的回复，才能确认对方是录音卡。请不要切换网络。"
         case .confirmed: "正在通过卡热点传输。请不要切换网络。传完后会关闭热点，再用蓝牙核对卡上原件。"
         case .closing: "请稍等，随后会检查网络是否恢复。"
@@ -39,7 +39,7 @@ extension NetworkSwitchModel {
     public var networkText: String? {
         switch phase {
         case .preparing: "还没有改变"
-        case .joining: "等你加入卡热点"
+        case .joining(let status): status.networkText
         case .connected: "可能已连上卡热点"
         case .confirmed: "已连上卡热点"
         case .closing: "还没有检查是否恢复"
@@ -57,6 +57,30 @@ extension NetworkSwitchModel {
         case .restoring: hotspotEnd?.text ?? "不知道是否已关闭"
         case .idle, .enteringLogin, .looking, .confirming, .refused, .finished: nil
         }
+    }
+}
+
+extension SwitchMoment {
+    /// What VoiceOver reads when `earlier` has become this, or `nil`. Without an earlier one the
+    /// window has just opened. Each step once; while waiting, only what the user has to act on.
+    public func announcement(after earlier: SwitchMoment?) -> String? {
+        guard phase != earlier?.phase else {
+            guard failedClearings != earlier?.failedClearings, case .finished(let report) = phase else { return nil }
+            return report.markerNote
+        }
+        var parts = [phase.title]
+        switch phase {
+        case .idle: return nil
+        case .joining(let status):
+            if case .joining = earlier?.phase { return status.isWarning ? status.text : nil }
+        case .enteringLogin, .confirming:
+            if isLoginUnreadable { parts.append(HotspotLoginModel.unreadableText) }
+        case .finished(let report):
+            parts.append(report.original.text)
+            if markerRemains { parts.append(report.markerNote) }
+        default: break
+        }
+        return parts.joined(separator: "。")
     }
 }
 
@@ -83,6 +107,39 @@ extension SwitchRefusal {
 }
 
 extension JoinStatus {
+    var title: String {
+        switch self {
+        case .waiting, .wifiOff, .cannotTell: "请加入卡热点"
+        case .noAddress: "正在等待网络地址"
+        case .similarRange: "请确认加入的是卡热点"
+        case .checking: "正在检查连接"
+        case .refused, .timedOut, .notOverWiFi, .localNetworkDenied, .unreachable: "还没有连上录音卡"
+        }
+    }
+
+    var guide: String {
+        switch self {
+        case .waiting, .wifiOff, .cannotTell:
+            "点菜单栏的 Wi-Fi 图标，选择下面的热点并输入密码。连上后 koe 会检查能不能连到录音卡，需要时请你点“我已加入”。"
+        case .checking: "请不要切换网络。能连到录音卡，就会请求第一条录音。"
+        case .noAddress, .similarRange, .refused, .timedOut, .notOverWiFi, .localNetworkDenied, .unreachable:
+            "如果加入的不是下面的热点，请点菜单栏的 Wi-Fi 图标改选。"
+        }
+    }
+
+    /// The network of this Mac, on its own.
+    var networkText: String {
+        switch self {
+        case .waiting: "等你加入卡热点"
+        case .wifiOff: "Wi-Fi 是关闭的"
+        case .noAddress: "已加入一个网络，还没有地址"
+        case .cannotTell: "无法判断"
+        case .similarRange: "可能已加入卡热点，等你确认"
+        case .checking: "可能已加入卡热点"
+        case .refused, .timedOut, .notOverWiFi, .localNetworkDenied, .unreachable: "还没有连上录音卡"
+        }
+    }
+
     public var text: String {
         switch self {
         case .waiting: "还没有检测到卡热点。加入后请稍等，需要时再点“我已加入”。"
@@ -190,8 +247,14 @@ extension InternetAnswer {
 }
 
 extension SwitchReport {
+    /// When no command to open the hotspot can have reached the card, that is certain.
+    public var title: String { ending == .notOpened && hotspot == .notOpened ? "卡热点没有打开" : ending.title }
+
     /// Whether anything is left for the user to do.
     public var needsAttention: Bool { !manualSteps.isEmpty }
+
+    public var finishTitle: String { needsAttention ? "已处理好，结束" : "完成" }
+    public var markerNote: String { "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(finishTitle)”。" }
 
     /// What the user can do. koe does not switch by itself, and does not try again.
     public var manualSteps: [String] {
@@ -220,10 +283,21 @@ extension HotspotLoginProblem {
     }
 }
 
+extension HotspotLoginModel {
+    public nonisolated static let unreadableText = "读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。"
+
+    /// Read by VoiceOver when it changes.
+    public var announcement: Announcement? {
+        guard let text = state == .unreadable ? Self.unreadableText : notice?.text else { return nil }
+        return Announcement(text: text, isImportant: state == .unreadable || notice?.isWarning == true, number: results)
+    }
+}
+
 extension HotspotLoginNotice {
     public var text: String {
         switch self {
         case .copied: "密码已拷贝，1 分钟后从剪贴板清除。"
+        case .saved: "热点名称和密码已存入本机钥匙串。"
         case .notSaved: "没有保存。请确认登录钥匙串已解锁，再试一次。"
         case .replaced: "已换成新的热点名称和密码。"
         case .notReplaced: "没有保存，原来的热点名称和密码没有改动。请确认登录钥匙串已解锁，再试一次。"
@@ -241,4 +315,9 @@ extension HotspotLoginLock {
         case .transferring: "正在下载，现在不能修改热点名称和密码。下载暂停或结束后就可以。"
         }
     }
+}
+
+extension String {
+    /// A line may end after an ordinary hyphen, but not after this one.
+    public var keepingWiFiTogether: String { replacing("Wi-Fi", with: "Wi\u{2011}Fi") }
 }

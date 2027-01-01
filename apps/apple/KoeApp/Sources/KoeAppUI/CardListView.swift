@@ -50,7 +50,9 @@ private struct CardRecordingRow: View {
             WaveformBadge()
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
                 Text(recording.title).font(KoeFont.listTitle).lineLimit(1)
-                Text(list.subtitle(of: recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text(list.subtitle(of: recording))
+                    .font(KoeFont.listSubtitle)
+                    .foregroundStyle(KoeStyle.rowSubtitle(isSelected: list.selection.contains(recording.id)))
             }
             Spacer(minLength: 0)
             if let symbol {
@@ -75,12 +77,13 @@ private struct CardRecordingRow: View {
 /// How much is selected. The button that downloads it is in the detail column.
 private struct SelectionBar: View {
     let list: CardListModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         HStack(spacing: KoeTokens.Spacing.sm) {
             Text(list.selectionText).font(KoeFont.listSubtitle)
             Spacer(minLength: 0)
-            Button("全选未下载项", action: list.selectAllNew).disabled(list.newCount == 0)
+            Button("全选未下载项", action: { announce(list.selectAllNew()) }).disabled(list.newCount == 0)
         }
         .padding(.horizontal, KoeTokens.Spacing.md)
         .padding(.vertical, KoeTokens.Spacing.sm)
@@ -94,6 +97,7 @@ struct CardListPanel: View {
     let connected: ConnectedCard
     let downloads: DownloadModel
     let network: NetworkSwitchModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         let list = card.list
@@ -102,7 +106,7 @@ struct CardListPanel: View {
                 symbol(list.message)
                 VStack(spacing: KoeTokens.Spacing.tight) {
                     Text(connected.name).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                    Text("已连接 · 固件 \(connected.firmware)").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                    Text("已连接 · 固件 \(connected.firmware)").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
                 }
                 status(list)
                 if !list.explanations.isEmpty { explanations(list.explanations) }
@@ -130,7 +134,7 @@ struct CardListPanel: View {
             .frame(maxWidth: .infinity)
         }
         .onAppear(perform: list.load)
-        .onChange(of: announcement) { _, text in AccessibilityNotification.Announcement(text).post() }
+        .onChange(of: announcement) { _, text in announce(text) }
     }
 
     /// Wi-Fi first, where it can be used. It asks before anything changes.
@@ -140,7 +144,7 @@ struct CardListPanel: View {
                 .buttonStyle(KoePrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(!downloads.canStart(from: card, switching: network))
-            Text("需要让 Mac 临时加入卡热点。适合较长或较多的录音。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Text("需要让 Mac 临时加入卡热点。适合较长或较多的录音。").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             Button("用蓝牙下载 \(count) 条") { downloads.start(from: card) }
         } else {
             Button("用蓝牙下载 \(count) 条") { downloads.start(from: card) }
@@ -168,7 +172,7 @@ struct CardListPanel: View {
         if let message = list.message {
             VStack(spacing: KoeTokens.Spacing.tight) {
                 Text(message.title).font(KoeFont.listTitle)
-                Text(message.note).font(KoeFont.body).foregroundStyle(.secondary)
+                Text(message.note).font(KoeFont.body).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
         } else if list.state == .complete {
             Text(list.summary).font(KoeFont.body)
@@ -178,7 +182,7 @@ struct CardListPanel: View {
     private func explanations(_ lines: [String]) -> some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.sm) {
             ForEach(lines, id: \.self) { line in
-                Label(line, systemImage: "info.circle").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Label(line, systemImage: "info.circle").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
         }
         .multilineTextAlignment(.leading)
@@ -188,13 +192,14 @@ struct CardListPanel: View {
 /// The menu for the list of the connected card.
 struct CardListCommands: View {
     let list: CardListModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         Button("重新读取清单", action: list.refresh)
             .keyboardShortcut("r")
             .disabled(!list.canRefresh)
         Divider()
-        Button("全选未下载项", action: list.selectAllNew)
+        Button("全选未下载项") { announce(list.selectAllNew()) }
             .keyboardShortcut("a", modifiers: [.command, .shift])
             .disabled(list.newCount == 0)
         Button("取消选择") { list.selection = [] }

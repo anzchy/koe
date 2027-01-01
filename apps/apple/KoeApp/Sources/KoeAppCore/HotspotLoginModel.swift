@@ -6,7 +6,7 @@ typealias Pause = @Sendable (Duration) async -> Void
 
 public enum HotspotLoginState: Sendable { case unknown, missing, ready, unreadable }
 public enum HotspotLoginNotice: CaseIterable, Sendable {
-    case copied, notSaved
+    case copied, saved, notSaved
     /// A stored login was entered again.
     case replaced, notReplaced, kept
 }
@@ -20,8 +20,10 @@ public enum HotspotLoginLock: CaseIterable, Sendable { case switching, transferr
     /// Long enough to paste it into the system's question.
     static let clipboardTime = Duration.seconds(60)
 
-    public private(set) var state: HotspotLoginState = .unknown
-    public private(set) var notice: HotspotLoginNotice?
+    public private(set) var state: HotspotLoginState = .unknown { didSet { if state == .unreadable { results += 1 } } }
+    public private(set) var notice: HotspotLoginNotice? { didSet { if notice != nil { results += 1 } } }
+    /// Counts what is read, because the same can come again.
+    private(set) var results = 0
     public private(set) var isRevealed = false
     /// The user is entering the login, or entering it again.
     public private(set) var isEditing = false
@@ -133,7 +135,7 @@ public enum HotspotLoginLock: CaseIterable, Sendable { case switching, transferr
                     self.login = new
                     self.state = .ready
                     self.isEditing = false
-                    if replaces { self.notice = .replaced }
+                    self.notice = replaces ? .replaced : .saved
                 } catch {
                     guard self.account == account else { return }
                     self.notice = replaces ? .notReplaced : .notSaved

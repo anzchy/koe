@@ -22,7 +22,10 @@ import Observation
     public private(set) var interrupted: [InterruptedDownload] = []
     /// Complete files of an earlier run that were registered at this start.
     public private(set) var recovered = 0
-    public private(set) var recoveryFailed = false
+    public private(set) var recoveryFailed = false { didSet { if recoveryFailed { failedRecoveries += 1 } } }
+    private(set) var failedRecoveries = 0
+    /// What VoiceOver has read about the earlier run. Hidden and shown again, it is not news.
+    private(set) var heardEarlier: Announcement?
     /// Whether what an earlier run left behind is being looked at. This reads whole files,
     /// so it never runs during a batch: `start` waits for it, and `recover` for the batch.
     public private(set) var isRecovering = false
@@ -123,14 +126,18 @@ import Observation
         return network?.canCloseAgain == true
     }
     public var currentItem: DownloadItem? { items.first { $0.id == current } }
-    /// Includes the current one.
-    public var remainingCount: Int { items.filter { $0.result == .waiting || $0.result == .active }.count }
+    /// Includes the current one, also if it has just failed.
+    public var remainingCount: Int { remainingItems.count + items.filter { $0.result == .active }.count }
     public var savedCount: Int { items.filter(\.isInLibrary).count }
     public var unregisteredCount: Int { items.filter { $0.result == .savedNotRegistered }.count }
 
     public func canStart(from card: CardModel) -> Bool {
         !isActive && !isClosed && card.connectedCard != nil && card.list.choice != nil
     }
+
+    /// Whether the menu may end the batch. Not while the window of `network` is open: during the
+    /// transfer that has a button of its own, and otherwise the window has to be put aside first.
+    public func canCancelAll(behind network: NetworkSwitchModel) -> Bool { isActive && !network.isPresented }
 
     public var canCancelCurrent: Bool {
         guard !isCancellingCurrent, currentItem?.result == .active, case .running(let step) = phase else { return false }
@@ -853,6 +860,9 @@ import Observation
         waiting = nil
     }
 
+    /// `announcement` was given to VoiceOver.
+    public func hasRead(earlier announcement: Announcement) { heardEarlier = announcement }
+
     public func dismissRecovery() {
         interrupted = []
         recovered = 0
@@ -877,8 +887,9 @@ import Observation
         self.phase = phase
     }
 
-    func show(interrupted: [InterruptedDownload], recovered: Int) {
+    func show(interrupted: [InterruptedDownload], recovered: Int, failed: Bool = false) {
         isDemo = true
+        recoveryFailed = failed
         self.interrupted = interrupted
         self.recovered = recovered
     }

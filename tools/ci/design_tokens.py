@@ -101,6 +101,10 @@ _COLOR = re.compile(r'\b(?:NS)?Color\s*\(|\bNSColor\.|\bColor\.(?:' + _NAMED + r
                     r'(?:(?<=\s)\?{1,2}|:)\s*\.(?:' + _NAMED + r')\b|\b0x[0-9A-Fa-f]{6,8}\b|#colorLiteral')
 
 
+# Too pale for small text in light mode: docs/design/design-style.md §3.4.
+_PALE = re.compile(r'\bforeground(?:Style|Color)\s*\(\s*(?:Color)?\.secondary\s*\)')
+
+
 def _arguments(source, start):
     depth = 1
     for index in range(start, len(source)):
@@ -136,6 +140,8 @@ def hard_coded(source):
                 report(match.start(), 'BARE_NUMBER')
     for match in _COLOR.finditer(source):
         report(match.start(), 'BARE_COLOR')
+    for match in _PALE.finditer(source):
+        report(match.start(), 'PALE_TEXT')
     return sorted(found)
 
 

@@ -13,6 +13,7 @@ struct SecretForm: View {
     @State private var text = ""
     @State private var hint: String?
     @FocusState private var isFocused: Bool
+    @Environment(\.announce) private var announce
 
     /// `submit` returns false if the format was refused. Nothing can be submitted while `isBusy`.
     init(label: String, button: String, isDemo: Bool, isBusy: Bool = false, cancel: (@MainActor () -> Void)? = nil,
@@ -41,7 +42,7 @@ struct SecretForm: View {
             }
             #if DEBUG
             if isDemo {
-                Text("演示模式：填 32 个 0 即可通过，不会保存。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+                Text("演示模式：填 32 个 0 即可通过，不会保存。").font(KoeFont.listSubtitle).foregroundStyle(KoeTokens.Palette.textSecondary.color)
             }
             #endif
             HStack(spacing: KoeTokens.Spacing.sm) {
@@ -50,6 +51,7 @@ struct SecretForm: View {
                 Button(button, action: send).buttonStyle(KoePrimaryButtonStyle()).disabled(isBusy)
             }
         }
+        .multilineTextAlignment(.leading) // the page around it is centred
         .onAppear { isFocused = true }
         .onDisappear { text = "" }
     }
@@ -58,7 +60,7 @@ struct SecretForm: View {
         guard !isBusy else { return } // also reached with the Return key
         if let problem = CardText.formatHint(text) {
             hint = problem
-            AccessibilityNotification.Announcement(problem).post()
+            announce(problem)
         } else if submit(text) {
             text = ""
         }

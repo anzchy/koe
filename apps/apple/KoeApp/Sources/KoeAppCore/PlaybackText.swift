@@ -21,3 +21,11 @@ public struct PlaybackText: Sendable {
         return parts.isEmpty ? "0秒" : parts.map { "\($0.0)\($0.1)" }.joined()
     }
 }
+
+extension PlayerModel {
+    /// Read by VoiceOver when it appears.
+    public var announcement: Announcement? {
+        guard case .failed(let problem) = phase else { return nil }
+        return Announcement(text: problem.message, isImportant: true, number: failures)
+    }
+}

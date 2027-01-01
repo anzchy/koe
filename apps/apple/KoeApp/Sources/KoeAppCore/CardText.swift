@@ -101,9 +101,74 @@ extension CardNotice {
         case .newKeyNotSaved: "已用新密钥连接，但没能存入钥匙串。钥匙串里仍是原来的密钥。"
         case .oldKeyKept: "原来保存的密钥没有改动。"
         case .disconnected: "已断开录音卡。"
-        case .downloadEnded: "下载已结束，录音卡也已断开。要继续下载，请重新连接。"
+        case .downloadEnded: "下载已结束。要继续下载，请重新连接录音卡。"
+        }
+    }
+
+    /// The same when it is read only after the connection has ended.
+    var textWhenOver: String {
+        switch self {
+        case .keyNotSaved: "密钥没能存入钥匙串，下次连接需要重新输入。"
+        case .newKeyNotSaved: "新密钥没能存入钥匙串。钥匙串里仍是原来的密钥。"
+        default: text
         }
     }
 
     public var isWarning: Bool { [.transportNotSaved, .keyNotSaved, .newKeyNotSaved].contains(self) }
+}
+
+extension CardMoment {
+    /// "Connected" waits for the keychain's answer, so that both are one sentence.
+    private var isUndecided: Bool { isSavingKey && isConnected }
+    private var isConnected: Bool { if case .connected = phase { true } else { false } }
+    /// The list is read from the card at once, and what it says must not cut this off.
+    public var isImportant: Bool { isConnected || hasFailed || notice?.isWarning == true }
+    private var hasFailed: Bool { if case .problem = phase { true } else { false } }
+
+    /// The same for what is read when `earlier` has become this.
+    public func isImportant(after earlier: CardMoment) -> Bool { isImportant || missedAnswer(after: earlier)?.isWarning == true }
+
+    /// What VoiceOver reads when `earlier` has become this, or `nil`.
+    public func announcement(after earlier: CardMoment) -> String? {
+        let parts = [missedAnswer(after: earlier)?.textWhenOver, news(after: earlier)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined()
+    }
+
+    /// The keychain has answered since `earlier`, and something else has taken the place of that
+    /// already: between two updates of a view only the last state is seen.
+    private func missedAnswer(after earlier: CardMoment) -> CardNotice? {
+        guard let answer, answer != earlier.answer, notice == nil || answer.number != notices else { return nil }
+        return answer.notice
+    }
+
+    private func news(after earlier: CardMoment) -> String? {
+        let notice = notices == earlier.notices ? nil : notice
+        // A download uses up the connection, and tells how that ended. It does not tell what
+        // the keychain has answered meanwhile.
+        if isDownloading || earlier.isDownloading { return notice == .downloadEnded ? nil : notice?.text }
+        guard !isUndecided else { return nil }
+        let isNewPhase = phase != earlier.phase || earlier.isUndecided
+        guard isNewPhase, notice?.namesTheConnection != true else { return notice?.text }
+        return [phase == .choosing ? "请选择录音卡" : phase.status, notice?.text].compactMap { $0 }.joined(separator: "。")
+    }
+}
+
+extension CardNotice {
+    var isFromKeychain: Bool {
+        [.transportSaved, .transportNotSaved, .keySaved, .keyReplaced, .keyNotSaved, .newKeyNotSaved].contains(self)
+    }
+    /// Its text already says whether there is a connection.
+    fileprivate var namesTheConnection: Bool { [.keyNotSaved, .newKeyNotSaved, .disconnected, .downloadEnded].contains(self) }
+}
+
+extension CardEditLock {
+    public var text: String {
+        switch self {
+        case .busy: "正在扫描或连接录音卡，现在不能更换。可以先在“连接状态”里取消。"
+        case .downloading: "正在下载，现在不能更换。下载结束后就可以。"
+        case .reading: "正在读取本机钥匙串，读完才能更换。"
+        case .unreadable: "读不到本机钥匙串，现在不能更换。请先处理“连接状态”里的提示。"
+        case .noTransport: "还没有传输层配置。请先导入，再更换密钥。"
+        }
+    }
 }

@@ -28,6 +28,22 @@ enum KoeFont {
     static let badgeSymbol = Font.system(size: KoeTokens.Size.badgeList * KoeTokens.Size.badgeSymbolRatio)
 }
 
+/// The line around a card, whose own color hardly differs from the page.
+struct KoeCardBorder: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: KoeTokens.Radius.card)
+            .strokeBorder(Self.color(contrast).color, lineWidth: KoeTokens.Size.hairline)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+
+    static func color(_ contrast: ColorSchemeContrast) -> KoeColorValue {
+        contrast == .increased ? KoeTokens.Palette.textSecondary : KoeTokens.Palette.track
+    }
+}
+
 /// The one filled button a page may have. The system's filled style puts white
 /// text on the lighter dark-mode blue, which the design rules out as unreadable.
 struct KoePrimaryButtonStyle: ButtonStyle {
@@ -42,4 +58,17 @@ struct KoePrimaryButtonStyle: ButtonStyle {
             .background(KoeTokens.Palette.accent.color, in: .rect(cornerRadius: KoeTokens.Radius.control))
             .opacity(isEnabled ? (configuration.isPressed ? KoeTokens.Opacity.pressed : 1) : KoeTokens.Opacity.disabled)
     }
+}
+
+enum KoeStyle {
+    /// The second line of a row that can be selected. On the highlight only the system's own
+    /// style is certain to be readable; anywhere else it is too pale for small text.
+    static func rowSubtitle(isSelected: Bool) -> AnyShapeStyle {
+        isSelected ? AnyShapeStyle(.secondary) : AnyShapeStyle(KoeTokens.Palette.textSecondary.color)
+    }
+}
+
+extension Text {
+    /// For text that wraps and may name Wi-Fi. VoiceOver reads it as it was written.
+    static func wrapping(_ words: String) -> Text { Text(words.keepingWiFiTogether).accessibilityLabel(words) }
 }

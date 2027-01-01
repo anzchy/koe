@@ -164,8 +164,43 @@ import Testing
         fixture.list.selectAllNew()
         #expect(fixture.picked == ["most"])
         let shown = fixture.recording("more").flatMap { fixture.list.status(of: $0) }
-        #expect(shown == "超过 128 MiB，不能下载")
-        #expect(fixture.list.explanations.contains { $0.contains("128 MiB") })
+        #expect(shown == "超过大小上限，不能下载")
+        // The sizes in the list are in MB too, and the limit is the real one.
+        #expect(fixture.list.explanations.contains { $0.contains("上限 134.2 MB") } && !fixture.list.explanations.joined().contains("MiB"))
+        #expect(fixture.list.summary == "卡上有 2 条录音，可以下载 1 条。")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 2]) func sizeLimitReadsWellForOneAndForMore(count: Int) async {
+        let fixture = CardListFixture((0..<count).map { .synthetic("big-\($0)", bytes: ReceiveLimits.maximumFileBytes + 1) })
+        await fixture.open()
+        #expect(fixture.list.explanations == ["有 \(count) 条超过大小上限 134.2 MB。koe 还不能下载这么大的录音，原件仍在卡上。"])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func summaryCountsWhatCanBeDownloaded() async {
+        let names = ["new", "broken", "gone", "here", "open", "changed"]
+        let fixture = CardListFixture(names.map { .synthetic($0) }, copies: ["broken": .interrupted, "gone": .fileMissing, "here": .inLibrary,
+                                                                             "open": .unsettled, "changed": .needsCheck])
+        await fixture.open()
+        #expect(fixture.list.summary == "卡上有 6 条录音，可以下载 3 条。")
+        fixture.pick("new", "broken", "gone", "here", "open", "changed")
+        #expect(fixture.picked.count == 3)
+        await fixture.copies.answer(["here": .inLibrary])
+        await fixture.card.list([.synthetic("here")])
+        await fixture.refresh()
+        #expect(fixture.list.summary == "卡上有 1 条录音，没有可以下载的。")
+    }
+
+    // #115: the page says above that nothing can be selected.
+    @Test(.timeLimit(.minutes(1)), arguments: [ListingFailure.incomplete, .protocolFailure(.timeout)])
+    func incompleteListOffersNothingToSelect(failure: ListingFailure) async {
+        let entries = [RecordingEntry.synthetic("broken"), .synthetic("gone")]
+        let fixture = CardListFixture(entries, copies: ["broken": .interrupted, "gone": .fileMissing])
+        await fixture.open()
+        #expect(fixture.list.explanations.filter { $0.contains("选择") }.count == 2)
+        await fixture.card.stopAfter(entries, failure)
+        await fixture.refresh()
+        #expect(fixture.list.message?.isProblem == true && fixture.list.explanations.count == 2)
+        #expect(!fixture.list.explanations.joined().contains("选择"))
     }
 
     @Test(arguments: [

@@ -83,7 +83,7 @@ enum DemoLists {
         case "changed": return DemoRecordings(entries: mixed, fault: .changes)
         case "many": return DemoRecordings(entries: (0..<1_000).map { entry($0, CardCopy.allCases[$0 % 2], hoursAgo: $0 * 5) })
         case "large": return DemoRecordings(entries: [entry(1, .notDownloaded, hoursAgo: 1, bytes: limit),
-                                                      entry(2, .notDownloaded, hoursAgo: 2, bytes: limit + 1)])
+                                                      entry(2, .notDownloaded, hoursAgo: 2, bytes: limit + 20_000_000)])
         case "clock": return DemoRecordings(entries: [entry(1, .notDownloaded, hoursAgo: 1), entry(2, .notDownloaded, hoursAgo: -48),
                                                       entry(3, .notDownloaded, hoursAgo: 24 * 365 * 20)])
         default: return DemoRecordings(entries: mixed) // also "unavailable", "loading" and a mistyped one

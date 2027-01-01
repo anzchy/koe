@@ -94,6 +94,9 @@ import Testing
         await fixture.download()
         #expect(fixture.downloads.phase == .paused(.originalAnomalous))
         #expect(fixture.results == [.saved, .saved, .waiting] && fixture.originals == [.anomalous, .present, .notChecked])
+        // The page names the one that has gone, not the one downloaded last.
+        #expect(fixture.downloads.currentItem?.id == fixture.downloads.items[1].id)
+        #expect(fixture.downloads.shownTitle == fixture.downloads.items[0].title)
         #expect(await fixture.radio.files == ["one", "two"])
         await fixture.perform(.end)
         #expect(try await fixture.copies(["one", "two"]) == [.inLibrary, .inLibrary])
@@ -275,6 +278,23 @@ import Testing
             await fixture.perform(action)
             #expect(fixture.downloads.phase == .paused(.interrupted))
         }
+        await fixture.app.close()
+    }
+
+    @Test func failedRecordingIsLeftUntilItIsSkipped() async throws {
+        let single = try await DownloadFixture(transfer: .breaks(after: 10))
+        await single.download()
+        #expect(single.downloads.phase == .paused(.interrupted) && single.results == [.failed])
+        #expect(single.downloads.shownCount == "还剩 1 条")
+        await single.app.close()
+
+        let fixture = try await DownloadFixture(["one", "two"], transfer: .breaks(after: 10))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.interrupted) && fixture.results == [.failed, .waiting])
+        #expect(fixture.downloads.shownCount == "还剩 2 条")
+        await fixture.perform(.skip)
+        #expect(fixture.downloads.phase == .paused(.interrupted) && fixture.results == [.skipped, .failed])
+        #expect(fixture.downloads.shownCount == "还剩 1 条")
         await fixture.app.close()
     }
 

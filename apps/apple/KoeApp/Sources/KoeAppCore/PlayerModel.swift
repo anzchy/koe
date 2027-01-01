@@ -18,7 +18,9 @@ import Observation
     public nonisolated static let skipLength: TimeInterval = 15
 
     public private(set) var recording: Recording?
-    public private(set) var phase = Phase.empty
+    public private(set) var phase = Phase.empty { didSet { if case .failed = phase { failures += 1 } } }
+    /// Counts the failures, because the same one can come again.
+    private(set) var failures = 0
     public private(set) var position: TimeInterval = 0
     /// Where the slider is held. The sound moves when it is let go.
     public private(set) var held: TimeInterval?
