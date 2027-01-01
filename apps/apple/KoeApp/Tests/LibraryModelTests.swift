@@ -58,6 +58,15 @@ import Testing
         #expect(model.state == .ready && model.groups.first?.recordings.first?.title == "旧标题")
     }
 
+    // The title was stored and only reading it back failed.
+    @Test func titleStoredDespiteAFailureCountsAsSaved() async {
+        let stub = StubLibrary([.synthetic("one", title: "旧标题")]), model = LibraryModel(stub)
+        await model.load()
+        await stub.failAfterStoringTitles()
+        #expect(await model.rename("one", to: "新标题"))
+        #expect(model.groups.first?.recordings.first?.title == "新标题")
+    }
+
     // A slow read that started before the title was changed must not undo it.
     @Test func olderReadDoesNotReplaceANewerOne() async {
         let stub = StubLibrary([.synthetic("one", title: "旧标题")]), model = LibraryModel(stub)

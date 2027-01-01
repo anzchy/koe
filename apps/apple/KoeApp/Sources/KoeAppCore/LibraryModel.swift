@@ -60,7 +60,8 @@ import Observation
         var saved = true
         do { try await source.setTitle(title, for: id) } catch { saved = false }
         await load() // shows the stored title, or why the library is unavailable
-        return saved
+        // Saving can fail after the title was stored; what was read decides.
+        return saved || recording(id).map { $0.title == title } ?? false
     }
 
     /// What to show in Finder. `nil` after a failure, which is then visible here.

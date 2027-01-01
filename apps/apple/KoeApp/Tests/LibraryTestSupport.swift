@@ -28,6 +28,16 @@ final class TestFolder: Sendable {
     /// Every path under the folder, to show that a refused start changed nothing.
     func contents() throws -> [String] { try FileManager.default.subpathsOfDirectory(atPath: url.path).sorted() }
 
+    /// Changes the database's bytes and keeps the same file: a new file in its
+    /// place would be reported as another library.
+    func overwriteDatabase(_ bytes: Data, at offset: UInt64 = 0, keepingRest: Bool = false) throws {
+        let file = try FileHandle(forWritingTo: database)
+        defer { try? file.close() }
+        if !keepingRest { try file.truncate(atOffset: offset) }
+        try file.seek(toOffset: offset)
+        try file.write(contentsOf: bytes)
+    }
+
     func write(_ text: String, to file: URL) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(text.utf8).write(to: file)
@@ -73,6 +83,7 @@ actor StubLibrary: LibrarySource {
     private var shown: [Recording]
     private var problem: LibraryProblem?
     private var refusesTitles = false
+    private var failsAfterStoringTitles = false
     private var holdsNext = false
     private var held: CheckedContinuation<Void, Never>?
     private(set) var writes = 0
@@ -82,6 +93,7 @@ actor StubLibrary: LibrarySource {
 
     func answer(_ recordings: [Recording] = [], problem: LibraryProblem? = nil) { shown = recordings; self.problem = problem }
     func refuseTitles() { refusesTitles = true }
+    func failAfterStoringTitles() { failsAfterStoringTitles = true }
     func holdNextRead() { holdsNext = true }
     var isHolding: Bool { held != nil }
     func release() { held?.resume(); held = nil }
@@ -99,6 +111,7 @@ actor StubLibrary: LibrarySource {
         writes += 1
         if refusesTitles { throw LibraryProblem.noAccess }
         if let index = shown.firstIndex(where: { $0.id == id }) { shown[index].title = title }
+        if failsAfterStoringTitles { throw LibraryProblem.noAccess }
     }
     func revealTarget(for id: Recording.ID) async throws -> RevealTarget? {
         if let problem { throw problem }

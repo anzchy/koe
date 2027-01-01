@@ -9,6 +9,8 @@ public struct LibraryPlace: Sendable {
     let recordFile: URL
     /// Tests make saving fail here. Never set by the app.
     var beforeSaving: (@Sendable (LibraryRecord) throws -> Void)?
+    /// Tests hold `LibraryAccess` between two steps here. Never set by the app.
+    var duringStep: (@Sendable (LibraryStep) async -> Void)?
 
     public init(directory: URL, recordFile: URL) {
         self.directory = directory
@@ -24,6 +26,11 @@ public struct LibraryPlace: Sendable {
     var record: LibraryRecordFile { LibraryRecordFile(url: recordFile, beforeSaving: beforeSaving) }
 }
 
+/// `opened`: a library was opened and no caller has it yet.
+/// `closed`: a failed library was closed and is checked next.
+/// `waiting`: another call waits until that opening or check is over.
+enum LibraryStep: Sendable { case opened, closed, waiting }
+
 /// The remembered location and identity. It is saved before the library is made
 /// and confirmed afterwards, so an interrupted first start can be told apart
 /// from a library that has gone missing.
@@ -37,14 +44,15 @@ struct LibraryRecordFile: Sendable {
     let url: URL
     var beforeSaving: (@Sendable (LibraryRecord) throws -> Void)?
 
-    /// `nil` only when there is no file. Any other failure is `placeUnknown`, never a first start.
+    /// `nil` only when nothing is there. Any other failure is `placeUnknown`, never
+    /// a first start. A link to a missing file is something, so links are not followed.
     func read() throws -> LibraryRecord? {
+        var info = stat()
+        if lstat(url.path, &info) != 0, errno == ENOENT { return nil }
         do {
             let record = try JSONDecoder().decode(LibraryRecord.self, from: Data(contentsOf: url))
             guard record.version == 1 else { throw LibraryProblem.placeUnknown }
             return record
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
         } catch {
             throw LibraryProblem.placeUnknown
         }

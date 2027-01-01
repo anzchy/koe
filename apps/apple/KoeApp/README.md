@@ -9,7 +9,7 @@
 | `Sources/KoeAppUI` | 窗口、页面和样式 |
 | `Tests/` | `KoeAppTests` |
 
-App 沙盒保持关闭，因为后续切换网络需要它。
+App 沙盒保持关闭：后续切换网络需要在沙盒之外进行。
 
 ## 设计值
 
@@ -32,10 +32,11 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 | 读不出来 | 任意 | 同上，不当成首次启动 |
 | 未确认 | 没有 | 建库前中断：用记录里的编号继续新建 |
 | 未确认 | 完整 | 建库成功但记录没写成：打开这个库并补上确认 |
-| 未确认 | 不完整 | 提示“录音库没有建完”，不删除任何文件 |
-| 已确认 | 任意 | 只打开原库；缺失、被替换或损坏时进入修复页 |
+| 未确认 | 不完整，或是别的录音库 | 提示“录音库可能没有建完”，不删除任何文件 |
+| 已确认 | 任意 | 只打开原库；缺失、缺少文件、被替换或损坏时进入修复页 |
 
 `LibraryAccess` 是整个 App 唯一打开录音库的对象，下载和播放也从它取用。
+打开后出错时，它先关闭录音库再查明原因；这期间的其他调用会等待，然后重新打开。
 退出时先结束下载队列，再关闭录音库。
 
 ## 演示模式
@@ -46,7 +47,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 
 - `--demo=many`：1000 条录音，用来检查滚动。
 - `--demo=loading`：一直停在读取中。
-- `--demo=missing`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
+- `--demo=missing`、`incomplete`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
 
 文件缺失和待核对的录音在 `--demo=library` 中。
 Release 构建不含演示代码和数据，CI 会检查。

@@ -88,13 +88,16 @@ def stale_files(root):
 
 _TEXT = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _CALL = re.compile(r'\b(padding|frame|cornerRadius|opacity|lineSpacing|offset|shadow|defaultSize|'
-                   r'navigationSplitViewColumnWidth|CGFloat|font)\s*\(')
-_LABEL = re.compile(r'\b(?:spacing|cornerRadius|lineWidth|duration)\s*:\s*([^,()\n]*)|\bCGFloat\s*=\s*([^\n]*)')
+                   r'navigationSplitViewColumnWidth|contentMargins|safeAreaPadding|EdgeInsets|CGFloat|font)\s*\(')
+_LABEL = re.compile(r'\b(?:spacing|cornerRadius|lineWidth|duration|minLength|top|leading|bottom|trailing)\s*:\s*([^,()\n]*)|'
+                    r'\bCGFloat\s*=\s*([^\n]*)')
 _NUMBER = re.compile(r'(?<![\w.])(?!0+(?:\.0+)?(?![\w.]))\d[\w.]*')
 _NAMED = 'black|blue|brown|cyan|gray|green|indigo|mint|orange|pink|purple|red|teal|white|yellow'
-_COLOR = re.compile(r'\b(?:NS)?Color\s*\(|\bColor\.(?:' + _NAMED + r')\b|'
+_COLOR = re.compile(r'\b(?:NS)?Color\s*\(|\bNSColor\.|\bColor\.(?:' + _NAMED + r')\b|'
                     r'\b(?:foregroundStyle|foregroundColor|tint|fill|stroke|strokeBorder|background|border)\s*\(\s*\.(?:'
-                    + _NAMED + r')\b|\b0x[0-9A-Fa-f]{6,8}\b|#colorLiteral')
+                    + _NAMED + r')\b|'
+                    # A color chosen by a condition, or passed or returned after a colon.
+                    r'(?:(?<=\s)\?{1,2}|:)\s*\.(?:' + _NAMED + r')\b|\b0x[0-9A-Fa-f]{6,8}\b|#colorLiteral')
 
 
 def _arguments(source, start):
@@ -124,7 +127,7 @@ def hard_coded(source):
         if call == 'font':
             if 'KoeFont.' not in arguments:
                 report(match.start(), 'BARE_FONT')
-        elif _NUMBER.search(arguments) or call == 'padding' and 'KoeTokens.' not in arguments:
+        elif _NUMBER.search(arguments) or call in ('padding', 'safeAreaPadding') and 'KoeTokens.' not in arguments:
             report(match.start(), 'BARE_NUMBER')
     for match in _LABEL.finditer(source):
         if _NUMBER.search(match.group(1) or match.group(2) or ''):
