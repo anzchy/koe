@@ -333,10 +333,11 @@ import Observation
 
     public func disconnect() {
         guard connectedCard != nil else { return }
-        endConnection()
+        // At once: the running step may be waiting for an answer to the keychain's question.
+        let closing = Task { [access = releaseAccess()] in await access?.disconnect() }
         notice = .disconnected
         phase = restingPhase
-        start { await self.closeAccess() }
+        start { await closing.value }
     }
 
     /// The step offered for a problem. Opening System Settings is left to the view.
@@ -365,13 +366,15 @@ import Observation
         await closeAccess()
     }
 
-    private func closeAccess() async {
+    private func closeAccess() async { await releaseAccess()?.disconnect() }
+
+    /// Gives up `access`, so that no later step can use it or close it again.
+    private func releaseAccess() -> BluetoothCardAccess? {
         endConnection()
         canConnect = false
         boundCard = nil
-        let access = access
-        self.access = nil
-        await access?.disconnect()
+        defer { access = nil }
+        return access
     }
 
     /// Cancels the running step and begins the next one after it has ended.

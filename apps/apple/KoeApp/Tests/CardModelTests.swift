@@ -288,6 +288,28 @@ import Testing
         #expect(await fixture.radio.scans == 1) // the same card needs no new scan
     }
 
+    @Test(arguments: [CardProblem.bluetoothOff, .permissionDenied])
+    func losingBluetoothWhileConnectedIsReportedAndCanBeScannedAgain(problem: CardProblem) async {
+        let fixture = await CardFixture()
+        await fixture.pair()
+        let isOff = problem == .bluetoothOff
+        await fixture.radio.update { $0.availability = isOff ? .poweredOff : .denied }
+        await fixture.radio.dropLinks(isOff ? .poweredOff : .permissionLost)
+        #expect(await fixture.wait { fixture.model.phase == .problem(problem) })
+        #expect(fixture.model.connectedCard == nil && fixture.model.notice == nil)
+        #expect(fixture.model.phase.status == (isOff ? "蓝牙已关闭" : "koe 没有蓝牙权限"))
+        #expect(problem.button == "打开设置")
+        fixture.model.perform(.scanAgain) // still without Bluetooth
+        await fixture.model.settle()
+        #expect(fixture.model.phase == .problem(problem))
+        await fixture.radio.update { $0.availability = .available }
+        fixture.model.perform(.scanAgain)
+        await fixture.model.settle()
+        #expect(fixture.model.phase == .choosing)
+        await fixture.connect()
+        #expect(fixture.model.connectedCard != nil)
+    }
+
     @Test func lockedKeychainIsReportedInsteadOfAskingForEverythingAgain() async {
         let paired = await CardFixture()
         await paired.pair()
@@ -398,19 +420,76 @@ import Testing
 
     @Test func lateLossOfAnEndedConnectionIsIgnored() async {
         let fixture = await CardFixture()
+        await fixture.pair()
+        fixture.dropLinksBeforeTheModelHearsOfIt()
+        fixture.model.disconnect()
+        let changed = await fixture.wait(tries: 30) { fixture.model.phase != .choosing }
+        #expect(!changed)
+        await fixture.model.settle()
+        #expect(fixture.model.phase == .choosing && fixture.model.notice == .disconnected)
+    }
+
+    /// Two cards are nearby. The first is connected, and its key is still being written.
+    private func connectedWhileTheKeychainWaits() async throws -> CardFixture {
+        let fixture = await CardFixture(cards: [Synthetic.card, Synthetic.second])
         await fixture.scan()
+        fixture.model.select(try #require(fixture.model.cards.first { $0.name == "Get-Synthetic" }))
         await fixture.connect()
         await fixture.store.hold(.write)
         fixture.model.submitKey(Synthetic.key)
         #expect(await fixture.wait { await fixture.store.waiting == 1 })
         #expect(fixture.model.connectedCard != nil)
-        fixture.model.disconnect() // the link is closed only after the write has ended
-        await fixture.radio.dropLinks()
-        let changed = await fixture.wait(tries: 30) { fixture.model.phase != .choosing }
-        #expect(!changed)
+        #expect(await fixture.radio.openLinks == 1)
+        return fixture
+    }
+
+    @Test(arguments: [false, true])
+    func disconnectingClosesTheLinkWhileTheKeychainStillWaits(writeFails: Bool) async throws {
+        let fixture = try await connectedWhileTheKeychainWaits()
+        fixture.model.disconnect()
+        #expect(await fixture.wait(tries: 100) { await fixture.radio.openLinks == 0 })
+        #expect(await fixture.store.waiting == 1)
+        #expect(fixture.model.phase == .choosing && fixture.model.notice == .disconnected)
+        await fixture.store.set(failsWrites: writeFails)
         await fixture.store.release()
         await fixture.model.settle()
         #expect(fixture.model.phase == .choosing && fixture.model.notice == .disconnected)
+        #expect(!fixture.model.canRetrySave)
+        #expect(try await fixture.savedKey() == (writeFails ? nil : Synthetic.key)) // the card had accepted it
+    }
+
+    enum NextStep: CaseIterable, Sendable { case reconnect, anotherCard, scan, cancel }
+
+    @Test(arguments: NextStep.allCases)
+    func stepAfterDisconnectingWaitsAndUsesANewConnection(next: NextStep) async throws {
+        let fixture = try await connectedWhileTheKeychainWaits()
+        fixture.model.disconnect()
+        switch next {
+        case .reconnect, .cancel:
+            fixture.model.connectSelected()
+            #expect(fixture.model.submitKey(Synthetic.key))
+            if next == .cancel { fixture.model.cancel() }
+        case .anotherCard:
+            fixture.model.select(try #require(fixture.model.cards.first { $0.name == "Get-Second" }))
+            fixture.model.connectSelected()
+            #expect(fixture.model.submitKey(Synthetic.otherKey))
+        case .scan: fixture.model.scan()
+        }
+        #expect(await fixture.wait(tries: 100) { await fixture.radio.openLinks == 0 })
+        let started = await fixture.wait(tries: 30) { await fixture.radio.scans > 1 }
+        #expect(!started) // one step at a time
+        await fixture.store.release()
+        await fixture.model.settle()
+        switch next {
+        case .reconnect: #expect(fixture.model.connectedCard?.name == "Get-Synthetic")
+        case .anotherCard: #expect(fixture.model.connectedCard?.name == "Get-Second")
+        case .scan, .cancel: #expect(fixture.model.phase == .choosing)
+        }
+        let connects = next == .reconnect || next == .anotherCard
+        #expect(await fixture.radio.openLinks == (connects ? 1 : 0))
+        #expect(await fixture.radio.scans == (next == .cancel ? 1 : 2))
+        #expect(try await fixture.savedKey() == Synthetic.key)
+        #expect(try await fixture.savedKey(Synthetic.second) == (next == .anotherCard ? Synthetic.otherKey : nil))
     }
 
     @Test func lateLossOfTheOldConnectionDoesNotEndAReplacement() async throws {

@@ -58,7 +58,7 @@ actor DemoRadio: BluetoothRadio {
     }
 
     /// The card goes away without being asked to.
-    func dropLinks() async { for link in links { await link.drop() } }
+    func dropLinks(_ reason: BluetoothNotice = .disconnected) async { for link in links { await link.drop(reason) } }
 
     func availability() -> BluetoothAvailability { behavior.availability }
     func waitForAuthorization() -> BluetoothAvailability { behavior.availability }
@@ -124,9 +124,9 @@ private actor DemoLink: BluetoothConnection {
         notice.continuation.finish()
     }
 
-    func drop() {
+    func drop(_ reason: BluetoothNotice) {
         isOpen = false
-        notice.continuation.yield(.disconnected)
+        notice.continuation.yield(reason)
     }
 
     private func padded(_ data: Data) -> Data { data + Data(count: 16 - data.count) }
