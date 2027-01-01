@@ -2,19 +2,19 @@
 
 ## 结论
 
-**合并 #73 并整改后的代码还没有编译，测试还没有运行。从未连接真实录音卡，也从未真实切换网络。** 下表的实跑结果由 Root 填写。
+全部本机离线检查通过。**从未连接真实录音卡，也从未真实切换网络。**
 
 首轮（`35626cc`）：共享包 753、App 410、命令行 15、Python 690 个测试通过，各平台都能编译。18 项失败对照中 17 项按预期失败，W05 让测试一直等下去，本轮已修。
 
 | 项目 | 结果 |
 |---|---|
-| 执行源码 | 待填 |
-| App 测试 | 待填 |
-| 共享包、命令行、Python | 待填 |
-| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 待填 |
-| 凭据检查 | 待填 |
-| 失败对照 | 待填 |
-| 环境 | 待填；目标 macOS 26 CI 尚未运行 |
+| 执行源码 | `6b8d903`，排在 #95、#90、#71、#73 之后的合并版本；之后只改了本文档 |
+| App 测试 | 447 个通过 |
+| 共享包、命令行、Python | 410 + 356、15、690 个测试通过 |
+| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 都能编译；Release 中没有演示内容 |
+| 凭据检查 | 通过 |
+| 失败对照 | 91 项（含 #73 的 60 项），全部按预期失败 |
+| 环境 | macOS 27.0.1；目标 macOS 26 CI 尚未运行，以 PR 上的结果为准 |
 
 ## 方案
 
@@ -50,6 +50,7 @@ KoeKit 每读一次清单都新建物理连接，一条物理连接只做一件�
 | 热点与清单属于同一次授权 | `aHotspotOfAnotherConnectionToTheSameCardIsNotApproved`、`aHotspotEndsWithItsAuthorization`（KoeKit） |
 | 连续“开、关”不算打开 | `offRightAfterOnIsNotAnOpenHotspot`（KoeKit）、`hotspotThatTurnsOffAtOnceIsNotUsed` |
 | 首次先录入热点密码，再核对；取消时什么都不发生 | `loginIsEnteredBeforeTheListIsChecked`、`cancellingTheLoginChangesNothing`、`anotherTryAlsoAsksForTheLoginFirst` |
+| 热点在用户加入之前就关了，立即说明，不再等约 5 分钟 | `hotspotThatEndsBeforeTheMacJoinsIsNotWaitedFor`、`hotspotThatTurnsOffAtOnceIsNotUsed` |
 | 写入一直不返回时，关闭和退出仍会结束 | `closingGoesOnWhenAWriteNeverReturns`；KoeKit 的 `openingWriteThatNeverReturnsCountsAsPossiblySent`、`closingWriteThatNeverReturnsIsUnknownAndCanBeAskedAgain`、`cancellingDuringAStuckWriteEndsWithinItsLimit`、`lateWriteResultDoesNotAnswerForTheNextCommand`、`givingUpTheHotspotConnectionEndsWithinItsLimit` |
 | 各种没有回应合计 3 次就停；网关晚到不重复检查 | `unansweredChecksEndByThemselves`、`lateGatewayDoesNotRepeatARefusedCheck`（`NetworkSwitchModelTests`） |
 | 批准过期单独显示，重新核对后成功，不重启 | `expiredCheckIsNotAnInterruptionAndCanBeRepeated`、`anExpiredApprovalIsReplacedByANewOneWithoutARestart`（KoeKit） |
@@ -70,6 +71,10 @@ KoeKit 每读一次清单都新建物理连接，一条物理连接只做一件�
 - **网络恢复检查没有结束时，不能开始蓝牙下载。** 卡的连接要等热点关闭才空出来，用户也可能要处理网络。
 - **没有承诺速度。** #8 的测量没有完成，界面只说适合较长或较多的录音。
 - **传输中蓝牙断开时，** 正在传的一条可以完成并入库，后面的不再请求。
+
+## 界面静态检查
+
+Faber 只做了静态检查（`STATIC_ONLY_PARTIAL`），运行时未测。与 #73 相比没有新增提示。
 
 ## 未验证
 
