@@ -31,7 +31,10 @@ private final class NativeConnection: BluetoothConnection, Sendable {
     }
     func writeAuthentication(_ bytes: Data) async throws -> SendOutcome { try await driver.writeAuthentication(generation, bytes) }
     func readAuthentication() async throws -> BluetoothPacket { try await driver.readAuthentication(generation) }
-    func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data] { try await driver.readWindow(generation, command: command, body: body) }
+    func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data] { try await readOnlyWindow(command: command, body: body, until: nil).replies }
+    func readOnlyWindow(command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?) async throws -> BluetoothWindowReply {
+        try await driver.readWindow(generation, command: command, body: body, until: isComplete)
+    }
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart {
         guard request.generation == generation else { throw BluetoothFailure.staleGeneration }
         return try await driver.download(generation, request: request)
@@ -84,9 +87,9 @@ private final class NativeState: BluetoothOwnedConnection {
     var reader: CheckedContinuation<BluetoothPacket, any Error>? {
         get { pending.reader } set { pending.reader = newValue }
     }
-    var control: BluetoothControlReceiver
-    var windowReply: CheckedContinuation<[Data], any Error>? {
-        get { pending.window } set { pending.window = newValue }
+    let window: BluetoothWindowReader
+    var control: BluetoothControlReceiver {
+        get { window.control } set { window.control = newValue }
     }
     var usedWindow = false
     var downloadReceiver: BluetoothDownloadReceiver?
@@ -99,7 +102,7 @@ private final class NativeState: BluetoothOwnedConnection {
     init(_ peripheral: CBPeripheral, generation: UUID, driver: BluetoothDriver, acquisition: CheckedContinuation<any BluetoothConnection, any Error>, diagnosticToken: UUID?) {
         self.peripheral = peripheral; self.generation = generation; self.diagnosticToken = diagnosticToken
         delegate = PeripheralDelegate(generation, driver: driver)
-        control = BluetoothControlReceiver(generation: generation)
+        window = BluetoothWindowReader(generation: generation, pending: pending)
         self.acquisition = acquisition
     }
 }
@@ -398,7 +401,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
     }
-    func readWindow(_ generation: UUID, command: UInt16, body: Data) async throws -> [Data] {
+    func readWindow(_ generation: UUID, command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?) async throws -> BluetoothWindowReply {
         try Task.checkCancellation()
         let cancellation = NativeCancellation()
         // Check before entering the queue or touching a characteristic.
@@ -410,17 +413,17 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                 guard let state = self.current(generation), let char = state.channels["9101"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
                 guard !state.usedWindow, !state.awaitingAuthentication, state.authentication == nil, state.reader == nil else { c.resume(throwing: BluetoothFailure.busy); return }
                 guard state.peripheral.canSendWriteWithoutResponse else { c.resume(throwing: BluetoothFailure.unconfirmedWrite); return }
-                do { try state.control.beginWindow(command: command, body: body) }
+                do { try state.window.begin(command: command, body: body, until: isComplete, reply: c) }
                 catch { c.resume(throwing: error); return }
-                state.usedWindow = true; state.windowReply = c
+                state.usedWindow = true
                 state.peripheral.writeValue(encoded, for: char, type: .withoutResponse)
                 // Explicit 3s collection window. No protocol terminator or idle
-                // heuristic. A later request requires a disconnect barrier.
-                self.queue.asyncAfter(deadline: .now() + 3) {
-                    guard let active = self.current(generation), let reply = active.windowReply else { return }
-                    active.windowReply = nil
-                    do { reply.resume(returning: try active.control.finishWindow(windowEnded: true)) }
-                    catch { reply.resume(throwing: error); self.fail(active, error) }
+                // heuristic; only the requester's check can end it sooner. A later
+                // request requires a disconnect barrier, so this timer can only
+                // ever find its own generation.
+                self.queue.asyncAfter(deadline: .now() + BluetoothWindowReader.limitSeconds) {
+                    guard let active = self.current(generation) else { return }
+                    do { try active.window.expire() } catch { self.fail(active, error) }
                 }
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
@@ -436,7 +439,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                       state.channels.count == 4, state.subscribed == ["9002", "9102"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
                 guard state.authenticationReplies == 4 else { c.resume(throwing: BluetoothFailure.invalidAuthentication); return }
                 guard !state.usedWindow, !state.awaitingAuthentication, state.authentication == nil, state.reader == nil,
-                      state.windowReply == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
+                      state.pending.window == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
                 guard state.peripheral.canSendWriteWithoutResponse else { c.resume(throwing: BluetoothFailure.unconfirmedWrite); return }
                 do { state.downloadReceiver = try state.control.takeDownload(request) }
                 catch { c.resume(throwing: error); return }
@@ -460,7 +463,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                   state.channels.count == 4, state.subscribed == ["9002", "9102"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
             guard state.authenticationReplies == 4 else { c.resume(throwing: BluetoothFailure.invalidAuthentication); return }
             guard !state.usedWindow, !state.awaitingAuthentication, state.authentication == nil, state.reader == nil,
-                  state.windowReply == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
+                  state.pending.window == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
             do { state.hotspotReceiver = try state.control.takeHotspot() }
             catch { c.resume(throwing: error); return }
             let pair = AsyncThrowingStream<HotspotReply, Error>.makeStream(bufferingPolicy: .bufferingNewest(8))
@@ -528,7 +531,7 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                     let replies = try receiver.append(BluetoothPacket(generation: generation, bytes: bytes))
                     state.hotspotReceiver = receiver
                     for reply in replies { state.pending.hotspot?.yield(reply) }
-                } else { try state.control.append(BluetoothPacket(generation: generation, bytes: bytes)) }
+                } else { try state.window.append(BluetoothPacket(generation: generation, bytes: bytes)) }
             } catch { fail(state, error) }
         } else { fail(state, BluetoothFailure.staleGeneration) }
     }
