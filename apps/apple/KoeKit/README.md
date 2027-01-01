@@ -36,6 +36,24 @@ The three independent stub tests demonstrate that tickets 02, 03 and 04 can star
 without waiting on each other's implementations. Paths and digest labels used by
 the stubs are synthetic descriptors; no recording files are opened.
 
+## Wi-Fi transfer (#72)
+
+- `HotspotController` switches the card hotspot over one reserved, authenticated
+  Bluetooth connection. `HotspotCommandPolicy` allows only on, off and status; the
+  close result is `closed`, `stillOpen`, `unknown` or `notOpened`, never assumed.
+- `WiFiDownloadSource` is a `DownloadSource`, so selection, size, Ogg, digest,
+  publication, registration and cancellation stay in the existing queue. Call
+  `approve` before opening the hotspot; each file then uses its own TCP connection.
+- The card's list cannot be read while the hotspot is open. Pass `approvedBatch` from
+  that successful check to `DownloadRegistrationPolicy(library:selections:approvedBatch:)`.
+  Each file is then held to the approved selection, the same card and an open hotspot.
+  A newer check, a late opening or a lost or closed hotspot refuses before any file
+  request. The Bluetooth initializers still read the live list for each file.
+- The Wi-Fi frames have no checksum. A same-size, structurally valid but wrong file
+  cannot be detected from this channel alone.
+- KoeKit never joins a network and contains no hotspot name, secret or address; the
+  protocol port is a constant. The caller supplies a literal local `WiFiEndpoint`; its value is redacted when printed.
+
 ## Verification from the repository root
 
 ```sh
