@@ -7,7 +7,7 @@ import KoeSession
 @testable import KoeStore
 
 struct C4ColdProcessRequest: Codable, Sendable {
-    enum Action: String, Codable, Sendable { case retry, noGrant, failedLiveVerification, persistentRetry }
+    enum Action: String, Codable, Sendable { case retry, noGrant, failedLiveVerification, persistentRetry, reconciledRetry }
     let schema: Int
     let action: Action
     let root: ManagedLibraryRoot
@@ -154,8 +154,10 @@ enum C4ColdProcessDriver {
             return .init(pid: getpid(), issue: nil, saved: false, registered: false,
                          initialBytes: [], sourceBegins: 0, history: history)
         }
+        // The specified startup order: local reconciliation, then a user retry.
+        if request.action == .reconciledRetry { _ = try await DownloadRegistrationHandoff(library: library).reconcile() }
         let listing: C4ProcessListing // genuinely new full user view/session
-        if request.action == .persistentRetry {
+        if request.action == .persistentRetry || request.action == .reconciledRetry {
             do {
                 listing = try await C4ProcessListing.make(inventory: c4RetryInventory(library: library, batch: request.batch,
                     item: request.stable, replacing: request.previous))

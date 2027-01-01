@@ -332,7 +332,10 @@ extension LibraryDatabase {
             let receiptObservation: DownloadRegistrationReceiptObservation
             if current.receipt != nil {
                 receiptObservation = .receiptPresent
-            } else if current.state == .intended, resolution.state == .intended, resolution.registered == nil {
+            } else if current.state == .intended || current.state == .pendingReview, resolution.registered == nil {
+                // reconcile() marks a receipt-less intent pendingReview. The managed
+                // policy publishes only after its receipt is durable, so nothing
+                // was published; savedPendingRegistration claims a copy instead.
                 receiptObservation = .noReceiptForBoundIntent
             } else {
                 receiptObservation = .unknown

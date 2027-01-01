@@ -2,6 +2,7 @@
 import Foundation
 import Darwin
 import Testing
+import GRDB
 import KoeDownload
 import KoeProtocol
 import KoeSession
@@ -262,6 +263,97 @@ import KoeStore
             partObject: .init(device: UInt64(truncatingIfNeeded: object.st_dev), inode: UInt64(object.st_ino)), disposition: .publishNew))
         #expect(await refuses(c4RetryInventory(library: f.library, batch: old.batch, item: old.stable, replacing: current)))
         #expect(try Data(contentsOf: foreign) == f.bytes && Data(contentsOf: part) == f.bytes)
+        await old.cleanup()
+    }
+
+    private func refuses(_ inventory: LibraryCandidateInventory, _ old: C4RetryOld) async -> Bool {
+        let choice = old.fixture.choices[0]
+        do { _ = try await inventory.copies(for: choice.entry, source: choice.source); return false }
+        catch { return error as? LibraryCandidateIssue == .needsRevalidation }
+    }
+    private func scoped(_ old: C4RetryOld, _ replacing: AttemptID) -> LibraryCandidateInventory {
+        c4RetryInventory(library: old.fixture.library, batch: old.batch, item: old.stable, replacing: replacing)
+    }
+
+    @Test func registeredReplacementNeverExcusesAnEarlierRetainedPart() async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true), f = old.fixture
+        let first = try await old.currentAttempt(), before = try partials(f)
+        let second = try await C4RetryNew.make(old, selection: try await old.fresh())
+        try await second.authorize(old)
+        guard case .saved(let copy) = try await second.run().download else { throw PR46SetupFailure.incompleteControl }
+        let registered = try await old.currentAttempt()
+        #expect(registered != first)
+        #expect(await refuses(scoped(old, registered), old))
+        #expect(await refuses(scoped(old, first), old))
+        // Losing the registered copy must not reopen the finished item either.
+        try FileManager.default.moveItem(at: copy.location, to: f.parent.appendingPathComponent("registered-copy-kept.ogg"))
+        #expect(await refuses(scoped(old, registered), old))
+        let after = try partials(f)
+        for (name, bytes) in before { #expect(after[name] == bytes) }
+        await second.queue.shutdown(); await old.cleanup()
+    }
+
+    @Test(arguments: C4RetryPartFault.allCases, [false, true])
+    func earlierPartIsReviewedAgainByWarmAuthorizationAndFirstCheckpoint(fault: C4RetryPartFault, authorizedFirst: Bool) async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true), earlier = try await old.receipt()
+        let second = try await C4RetryNew.make(old, selection: try await old.fresh(), stopPublication: true)
+        try await second.authorize(old)
+        guard case .failed = try await second.run().download else { throw PR46SetupFailure.incompleteControl }
+        let previous = try await old.currentAttempt()
+        let (selection, _) = await choose(try await old.persistentListing(), old.fixture.choices[0].entry)
+        let third = try await C4RetryNew.make(old, selection: try #require(selection))
+        if authorizedFirst {
+            try await third.authorize(after: second)
+            try old.disturb(earlier, fault)
+            #expect(try await third.run().download == .failed(.storageFailure))
+        } else {
+            try old.disturb(earlier, fault)
+            #expect(await c2Issue { try await third.authorize(after: second) } == .operationConflict)
+        }
+        let counts = await third.source.counts(), item = try await old.item()
+        #expect(counts.0 == 0 && counts.1.isEmpty)
+        #expect(item.currentAttemptID == previous && item.attempts.count == 2)
+        await third.queue.shutdown(); await second.queue.shutdown(); await old.cleanup()
+    }
+
+    @Test func reconciledReceiptlessAttemptRetriesFromZeroThroughThePersistentInventory() async throws {
+        let old = try await C4RetryOld.make(managed: true), f = old.fixture, attempt = try await old.currentAttempt()
+        let settled = try await DownloadRegistrationHandoff(library: f.library).reconcile()
+        #expect(settled.first(where: { $0.attemptID == attempt })?.state == .pendingReview)
+        #expect(await refuses(LibraryCandidateInventory(library: f.library), old)) // C3 default is unchanged
+        let (selection, refusal) = await choose(try await old.persistentListing(), f.choices[0].entry)
+        #expect(refusal == nil && selection != nil)
+        if let selection {
+            let next = try await C4RetryNew.make(old, selection: selection)
+            try await next.authorize(old)
+            guard case .saved(let copy) = try await next.run().download else { throw PR46SetupFailure.incompleteControl }
+            #expect(try Data(contentsOf: copy.location) == f.bytes)
+            #expect(await next.source.counts().2 == [0])
+            let item = try await old.item()
+            #expect(item.attempts.map(\.ordinal) == [1, 2])
+            #expect(item.attempts[0].checkpoints.last?.effectiveBytes == 21)
+            await next.queue.shutdown()
+        }
+        await old.cleanup()
+    }
+
+    @Test(arguments: [false, true])
+    func sameItemSavedOrPublishedWorkStillRefusesThePersistentRetry(receipted: Bool) async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: receipted), f = old.fixture
+        let attempt = try await old.currentAttempt(), inventory = scoped(old, attempt)
+        #expect(await !refuses(inventory, old)) // the same item before either fault
+        if receipted {
+            let receipt = try await old.receipt()
+            try old.disturb(receipt, .published)
+            #expect(await refuses(inventory, old))
+            try FileManager.default.removeItem(at: f.reference.location.appendingPathComponent(receipt.proposedCopy.relativePath.value))
+            #expect(await !refuses(inventory, old))
+        }
+        try c4Database(f.reference) { db in
+            try db.execute(sql: "UPDATE download_registration_handoffs SET state='savedPendingRegistration' WHERE attempt_id=?",
+                           arguments: [attempt.rawValue.uuidString.lowercased()])
+        }
+        #expect(await refuses(inventory, old))
         await old.cleanup()
     }
 

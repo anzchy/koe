@@ -30,23 +30,40 @@ public struct TaskJournalColdCommit: Sendable {
 }
 
 extension LibraryDatabase {
-    // This item's attempts whose complete part C2 proves, right now, to be
-    // unpublished. Any mismatch excludes nothing, so C3 keeps blocking.
-    func taskJournalRetainedAttempts(_ scope: TaskJournalRetryScope, target: LibraryCandidateTarget, library: LibraryID) throws -> Set<AttemptID> {
+    private func taskJournalSame(_ source: RecordingSource, _ expected: TaskJournalSource) throws -> Bool {
+        let time = try ListResponse.normalizedRecordingTime(source.recordedTime)
+        return source.verifiedSerial == expected.verifiedSerial && source.originalName == expected.originalName
+            && source.byteCount == expected.byteCount && time == expected.recordedTime
+    }
+    // Reads every given attempt again, now. Nil means at least one is registered,
+    // saved, published or unproven, and then none of them may be relied on.
+    func taskJournalUnpublishedAttempts(_ attempts: some Sequence<TaskJournalAttemptHistory>, source: TaskJournalSource,
+                                        batch: BatchID, library: LibraryID) throws -> Set<AttemptID>? {
+        var proven = Set<AttemptID>()
+        for attempt in attempts {
+            try Task.checkCancellation()
+            guard attempt.recordingID == nil else { return nil }
+            switch try downloadAttemptReview(attempt.id) {
+            case .unknown, .registered: return nil
+            case .noBoundOperation(let id):
+                guard id == attempt.id, attempt.operationID == nil else { return nil }
+            case .bound(let intent, let review):
+                guard intent.libraryID == library, intent.batchID == batch, intent.attemptID == attempt.id,
+                      attempt.operationID == nil || attempt.operationID == intent.operationID,
+                      try taskJournalSame(intent.source, source),
+                      review.receiptObservation == .noReceiptForBoundIntent || review.retainedUnpublished != nil else { return nil }
+            }
+            proven.insert(attempt.id)
+        }
+        return proven
+    }
+    // Any mismatch excludes nothing, so C3 keeps blocking.
+    func taskJournalRetryExclusions(_ scope: TaskJournalRetryScope, target: LibraryCandidateTarget, library: LibraryID) throws -> Set<AttemptID> {
         guard let item = try taskJournalHistory(scope.batchID, library: library)?.items.first(where: { $0.id == scope.itemID }),
               item.currentAttemptID == scope.replacing,
               item.source == TaskJournalSource(verifiedSerial: target.verifiedSerial, originalName: target.originalName,
                                                recordedTime: target.normalizedRecordedTime, byteCount: target.byteCount) else { return [] }
-        var retained = Set<AttemptID>()
-        for attempt in item.attempts {
-            try Task.checkCancellation()
-            guard case .bound(let intent, let review) = try downloadAttemptReview(attempt.id),
-                  intent.libraryID == library, intent.batchID == scope.batchID, intent.attemptID == attempt.id,
-                  attempt.operationID == nil || attempt.operationID == intent.operationID,
-                  review.retainedUnpublished != nil else { continue }
-            retained.insert(attempt.id)
-        }
-        return retained
+        return try taskJournalUnpublishedAttempts(item.attempts, source: item.source, batch: scope.batchID, library: library) ?? []
     }
     func taskJournalColdReference(_ batch: BatchID, item: TaskJournalItemSeed, replacing: AttemptID,
                                   library: LibraryID) throws -> TaskJournalColdReference {
@@ -62,6 +79,10 @@ extension LibraryDatabase {
         let current = try taskJournalColdReference(expected.batch, item: item, replacing: expected.attempt, library: library)
         guard current.epoch == expected.epoch, current.sequence == expected.sequence,
               current.operation == expected.operation, current.source == expected.source else { throw StoreIssue.operationConflict }
+        // A selection may have relied on earlier attempts too; review them again.
+        guard let stored = try taskJournalHistory(expected.batch, library: library)?.items.first(where: { $0.id == expected.item }),
+              try taskJournalUnpublishedAttempts(stored.attempts.dropLast(), source: stored.source,
+                                                 batch: expected.batch, library: library) != nil else { throw StoreIssue.operationConflict }
         // B opens its own canonical reads. Never call it inside validatedWrite.
         switch try downloadAttemptReview(expected.attempt) {
         case .unknown, .registered: throw StoreIssue.operationConflict
@@ -71,10 +92,7 @@ extension LibraryDatabase {
             guard intent.libraryID == library, intent.batchID == expected.batch, intent.attemptID == expected.attempt,
                   intent.itemID.rawValue != newRuntime,
                   expected.operation == nil || expected.operation == intent.operationID,
-                  intent.source.verifiedSerial == item.source.verifiedSerial,
-                  intent.source.originalName == item.source.originalName,
-                  intent.source.byteCount == item.source.byteCount,
-                  try ListResponse.normalizedRecordingTime(intent.source.recordedTime) == item.source.recordedTime,
+                  try taskJournalSame(intent.source, item.source),
                   let resolution = review.resolution, resolution.operationID == intent.operationID,
                   resolution.attemptID == expected.attempt,
                   resolution.state != .registered, resolution.state != .savedPendingRegistration else { throw StoreIssue.operationConflict }

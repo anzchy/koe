@@ -174,6 +174,32 @@ import GRDB
         await old.cleanup()
     }
 
+    @Test(arguments: C4RetryPartFault.allCases, [false, true])
+    func earlierPartIsReviewedAgainByColdAuthorizationAndFirstCheckpoint(fault: C4RetryPartFault, authorizedFirst: Bool) async throws {
+        let old = try await C4RetryOld.make(managed: true, knownPart: true), earlier = try await old.receipt()
+        let second = try await C4RetryNew.make(old, selection: try await old.fresh(), stopPublication: true)
+        try await second.authorize(old)
+        guard case .failed = try await second.run().download else { throw PR46SetupFailure.incompleteControl }
+        try await second.queue.retireLifecycle()
+        let next = try await C4RuntimeColdNew.make(old), previous = try await c4RuntimePrevious(old)
+        if authorizedFirst {
+            try await next.journal.authorizeColdRetry(approval: next.approval, replacing: previous)
+            try old.disturb(earlier, fault)
+            #expect(try await next.run().download == .failed(.storageFailure))
+        } else {
+            try old.disturb(earlier, fault)
+            #expect(await c2Issue { try await next.journal.authorizeColdRetry(approval: next.approval, replacing: previous) } == .operationConflict)
+        }
+        let counts = await next.source.counts(), item = try await old.item()
+        #expect(counts.0 == 0 && counts.1.isEmpty)
+        #expect(item.currentAttemptID == previous && item.attempts.count == 2)
+        if authorizedFirst {
+            try await next.journal.resolveUnconfirmedJournal()
+            try await next.queue.retireLifecycle()
+        } else { await next.queue.shutdown() }
+        await old.cleanup()
+    }
+
     @Test func cancelledAuthorizationTaskCannotReservePromoteOrAskTheSource() async throws {
         let old = try await C4RetryOld.make(managed: true, knownPart: true)
         try await old.queue.retireLifecycle()

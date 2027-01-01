@@ -66,7 +66,7 @@ import KoeStore
     }
 
     @Test(arguments: ["pendingReview", "savedPendingRegistration"])
-    func receiptlessUncertainOrSavedStateIsNotNoReceiptPermission(_ state: String) async throws {
+    func receiptlessStateIsNoReceiptOnlyWhileNothingWasSaved(_ state: String) async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let intent = c2Intent(fixture), handoff = DownloadRegistrationHandoff(library: library)
         try await handoff.persistIntent(intent)
@@ -75,7 +75,9 @@ import KoeStore
         }
         let before = try c4Files(fixture.root, includingModificationDates: true)
         let review = try await handoff.localReview(for: intent.operationID)
-        #expect(review.receiptObservation == .unknown)
+        // Startup reconcile() turns a receipt-less intent into pendingReview.
+        // A saved state claims a physical copy, so it must remain unknown.
+        #expect(review.receiptObservation == (state == "pendingReview" ? .noReceiptForBoundIntent : .unknown))
         #expect(review.resolution?.state.rawValue == state && review.retainedUnpublished == nil)
         #expect(try c4Files(fixture.root, includingModificationDates: true) == before)
         await library.close()

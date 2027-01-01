@@ -52,6 +52,9 @@ extension LibraryDatabase {
               let last = attempt.checkpoints.last, last.sequence == previous.journalSequence + 1,
               last.effectiveBytes == previous.receivedBytes,
               previous.targetBytes == item.source.byteCount else { throw StoreIssue.operationConflict }
+        // A selection may have relied on earlier attempts too; review them again.
+        guard try taskJournalUnpublishedAttempts(stored.attempts.dropLast(), source: stored.source,
+                                                 batch: batch, library: library) != nil else { throw StoreIssue.operationConflict }
         if let operation = previous.operationID {
             let review = try downloadLocalReview(OperationID(operation))
             guard let resolution = review.resolution, resolution.operationID.rawValue == operation,

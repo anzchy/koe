@@ -38,7 +38,7 @@ extension KoeLibrary: LibraryCandidateRevalidating {
                 let rows = try database.candidateRows(serial: target.verifiedSerial, name: target.originalName,
                     times: (target.normalizedRecordedTime, target.formattedRecordedTime), bytes: target.byteCount,
                     cooperateWithCancellation: true)
-                let reviewed = try scope.map { try database.taskJournalRetainedAttempts($0, target: target, library: libraryID) } ?? []
+                let reviewed = try scope.map { try database.taskJournalRetryExclusions($0, target: target, library: libraryID) } ?? []
                 let pendingOutcome = try database.candidateTargetRequiresReview(serial: target.verifiedSerial, name: target.originalName,
                     normalizedTime: target.normalizedRecordedTime, bytes: target.byteCount, excluding: reviewed)
                 if pendingOutcome { return LibraryCandidateSnapshot(target: target, candidates: rows, hasUnsettledDownload: true) }

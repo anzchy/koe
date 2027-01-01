@@ -151,7 +151,7 @@ private struct C2AttemptSetup {
         case "pendingReview", "savedPendingRegistration":
             try setup.execute("UPDATE download_registration_handoffs SET state='\(state)'")
             expected = try #require(DownloadRegistrationState(rawValue: state))
-            observation = .unknown
+            observation = state == "pendingReview" ? .noReceiptForBoundIntent : .unknown
         case "receipt":
             receipt = try await setup.saveReceipt(intent)
             expected = .receiptDurable

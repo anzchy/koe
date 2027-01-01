@@ -62,6 +62,9 @@ actor C4RetryPublicationStop: ManagedDownloadPolicy, ManagedDownloadResourceRele
     func releaseResources(_ c: ManagedDownloadContext) async { await base.releaseResources(c) }
 }
 
+// What can happen to an earlier attempt's part while a newer retry is pending.
+enum C4RetryPartFault: String, CaseIterable, Sendable { case moved, published }
+
 struct C4RetryOld: Sendable {
     let fixture: PR46Fixture
     let queue: DownloadQueue
@@ -104,6 +107,18 @@ struct C4RetryOld: Sendable {
         guard let id = history?.items.first(where: { $0.id == stable })?.attempts.last?.id.rawValue,
               let receipt = await policy.observation(for: id)?.receipt else { throw PR46SetupFailure.incompleteControl }
         return receipt
+    }
+    func disturb(_ receipt: DownloadPublicationReceipt, _ fault: C4RetryPartFault) throws {
+        let root = fixture.reference.location, part = root.appendingPathComponent(receipt.part.value)
+        switch fault {
+        case .moved: try FileManager.default.moveItem(at: part, to: fixture.parent.appendingPathComponent("retained-earlier-part"))
+        case .published: try FileManager.default.linkItem(at: part, to: root.appendingPathComponent(receipt.proposedCopy.relativePath.value))
+        }
+    }
+    func item() async throws -> TaskJournalItemHistory {
+        let history = try await TaskJournalStore(library: fixture.library).history(for: batch)
+        guard let value = history?.items.first(where: { $0.id == stable }) else { throw PR46SetupFailure.incompleteControl }
+        return value
     }
     func fresh(_ index: Int = 0) async throws -> ListingSelection {
         let refreshed = try await fixture.listing.refresh()

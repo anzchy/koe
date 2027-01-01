@@ -81,6 +81,28 @@ import KoeStore
         for (name, value) in files { #expect(currentFiles[name] == value) }
     }
 
+    @Test(arguments: [C4ProcessStage.receiving, .publishing])
+    func startupReconciliationStillAllowsAnExplicitColdRetryFromZero(stage: C4ProcessStage) async throws {
+        await C4ColdProcessDriver.performIfRequested()
+        let fixture = try C4ProcessFixture()
+        _ = try await C4ProcessChild.produceAndKill(fixture, at: stage)
+        let before = try await history(fixture), files = try fixture.audio(), traffic = try fixture.traffic()
+        let old = try #require(before.items[1].attempts.last)
+        let result = try await C4ColdProcessDriver.run(request(fixture, previous: old.id, action: .reconciledRetry), fixture: fixture)
+        #expect(result.issue == nil && result.saved && result.registered)
+        #expect(result.initialBytes == [0] && result.sourceBegins == 1)
+        let after = try #require(result.history), target = after.items[1]
+        #expect(after.items[0] == before.items[0] && after.items[2] == before.items[2])
+        #expect(target.attempts.map(\.ordinal) == [1, 2])
+        #expect(target.attempts.first?.id == old.id && target.attempts.first?.checkpoints == old.checkpoints)
+        #expect(target.attempts.first?.factState == "pendingReview") // reconciliation really ran first
+        let currentFiles = try fixture.audio()
+        for (name, value) in files { #expect(currentFiles[name] == value) }
+        if result.sourceBegins == 1 {
+            #expect(try fixture.traffic() == traffic + ["cold-verify " + c4ProcessNames[1], "cold-begin " + c4ProcessNames[1]])
+        }
+    }
+
     @Test func noNewAuthorizationReopensOnlyHistoryWithZeroRequests() async throws {
         await C4ColdProcessDriver.performIfRequested()
         let fixture = try C4ProcessFixture()
