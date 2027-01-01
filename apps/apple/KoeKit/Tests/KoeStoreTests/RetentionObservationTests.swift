@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import KoeStore
 
-@Suite struct RetentionObservationTests {
+@Suite(.storeExecutor) struct RetentionObservationTests {
     private func observation(_ stage: RetentionObservationStage,
                              _ evidence: RetentionObservationEvidence) -> RetentionObservation {
         RetentionObservation(stage: stage, evidence: evidence)

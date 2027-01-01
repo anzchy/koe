@@ -82,7 +82,7 @@ private struct LostCommitPolicy: ManagedDownloadPolicy {
     }
     func lookup(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement { try await base.lookup(context, permit: permit, plan: plan) }
 }
-@Suite struct DownloadManagedHandoffTests {
+@Suite(.storeExecutor) struct DownloadManagedHandoffTests {
     @Test func realManagedQueueRequiresDurableReceiptAndRegisteredAcknowledgement() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (policy, requests) = try await managedSetup(fixture, library: library), source = try ManagedTestSource(fixture.bytes)

@@ -21,35 +21,23 @@ private enum C7Child {
         _ = try? FileHandle.standardInput.readToEnd() // also ends if the parent disappears
         _exit(70)
     }
-    static func killAtBoundary(_ scenario: String, root: ManagedLibraryRoot) throws {
+    static func killAtBoundary(_ scenario: String, root: ManagedLibraryRoot) async throws {
         let arguments = CommandLine.arguments
         guard let flag = arguments.firstIndex(of: "--test-bundle-path"), arguments.indices.contains(flag + 1) else { throw C7Setup.helperMissing }
-        let child = Process(), input = Pipe(), output = Pipe()
-        child.executableURL = URL(fileURLWithPath: arguments[0])
-        child.arguments = ["--test-bundle-path", arguments[flag + 1], "--filter", "C7ProcessKillTests", arguments[flag + 1], "--testing-library", "swift-testing"]
-        child.environment = ProcessInfo.processInfo.environment.merging(
+        let sandbox = root.location.deletingLastPathComponent()
+        var launch = StoreParentLaunch(executable: URL(fileURLWithPath: arguments[0]),
+            arguments: ["--test-bundle-path", arguments[flag + 1], "--filter", "C7ProcessKillTests", arguments[flag + 1], "--testing-library", "swift-testing"],
+            sandbox: sandbox, seconds: 20)
+        launch.environment = ProcessInfo.processInfo.environment.merging(
             [variable: String(decoding: try JSONEncoder().encode(Request(scenario: scenario, root: root)), as: UTF8.self)]) { $1 }
-        child.standardInput = input; child.standardOutput = output; child.standardError = FileHandle.nullDevice
-        try child.run()
-        try output.fileHandleForWriting.close(); try input.fileHandleForReading.close()
-        let pid = child.processIdentifier
-        let deadline = DispatchWorkItem { Darwin.kill(pid, SIGKILL) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: deadline)
-        var seen = Data(), reached = false
-        while !reached {
-            let bytes = output.fileHandleForReading.availableData
-            if bytes.isEmpty { break }
-            seen.append(bytes); reached = seen.range(of: c7Ready) != nil
-        }
-        deadline.cancel()
-        if child.isRunning { Darwin.kill(pid, SIGKILL) }
-        child.waitUntilExit()
+        launch.killAtReady = c7Ready
+        let observation = try await StoreParentProcessSupport.run(launch)
         // An early exit or timeout is a setup failure, never crash coverage.
-        guard reached, child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGKILL else { throw C7Setup.childNotReady }
+        guard observation.reason == .uncaughtSignal, observation.status == SIGKILL else { throw C7Setup.childNotReady }
     }
 }
 
-@Suite(.serialized) struct C7ProcessKillTests {
+@Suite(.serialized, .storeExecutor) struct C7ProcessKillTests {
     @Test(arguments: ["copied", "verified", "hotJournal", "committed"])
     func killedUpgradeKeepsTheOriginalFactsAndCanBeRepeated(scenario: String) async throws {
         if let request = C7Child.request {
@@ -74,7 +62,7 @@ private enum C7Child {
         let fixture = try C5RetentionFixture()
         try await c7OldLibrary(fixture)
         let before = try Data(contentsOf: fixture.layout.databaseLocation)
-        try C7Child.killAtBoundary(scenario, root: fixture.root)
+        try await C7Child.killAtBoundary(scenario, root: fixture.root)
         let report = await LibraryRecovery.inspect(fixture.root)
         #expect(report.verifiedBackups.count == (scenario == "copied" ? 0 : 1))
         if scenario == "hotJournal" {
@@ -111,7 +99,7 @@ private enum C7Child {
         try await c7Upgrade(fixture)
         try fixture.overwrite(0, Data(repeating: 0xA5, count: 4096))
         let damaged = try Data(contentsOf: fixture.layout.databaseLocation)
-        try C7Child.killAtBoundary(scenario, root: fixture.root)
+        try await C7Child.killAtBoundary(scenario, root: fixture.root)
         let report = await LibraryRecovery.inspect(fixture.root)
         #expect(report.condition == (scenario == "replaced" ? .upgradeAvailable : .damaged))
         if scenario != "replaced" { _ = try await LibraryRecovery.restore(fixture.root, backup: 1) }

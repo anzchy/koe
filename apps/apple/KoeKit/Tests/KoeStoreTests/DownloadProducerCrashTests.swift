@@ -6,8 +6,8 @@ import Testing
 
 private struct ProducerCrashSetupFailure: Error {}
 private struct CrashProducerIdentity: Decodable { let operationID: UUID? }
-private struct CrashRecovery: Decodable {
-    struct Operation: Decodable, Equatable { let operationID: UUID; let attemptID: UUID; let state: String; let recordingID: UUID?; let copyID: UUID? }
+private struct CrashRecovery: Decodable, Sendable {
+    struct Operation: Decodable, Equatable, Sendable { let operationID: UUID; let attemptID: UUID; let state: String; let recordingID: UUID?; let copyID: UUID? }
     let sourceStarts: Int
     let registeredRecords: Int
     let registeredCopies: Int
@@ -16,12 +16,6 @@ private struct CrashRecovery: Decodable {
     let allBytesMatch: Bool
     let titlePreserved: Bool
     let operations: [Operation]
-}
-private final class ProducerCapture: @unchecked Sendable {
-    private let lock = NSLock()
-    private var bytes = Data()
-    func append(_ data: Data) { lock.lock(); bytes.append(data); lock.unlock() }
-    func value() -> Data { lock.lock(); defer { lock.unlock() }; return bytes }
 }
 private final class ProducerCrashFixture {
     let root: URL
@@ -44,54 +38,38 @@ private final class ProducerCrashFixture {
         try FileManager.default.setAttributes([.posixPermissions:0o600], ofItemAtPath: next.path)
         guard rename(next.path, target.path) == 0 else { throw ProducerCrashSetupFailure() }
     }
-    func killAtActualBoundary(_ scenario: String, boundary: String) throws {
+    func killAtActualBoundary(_ scenario: String, boundary: String, isolation: isolated (any Actor)? = #isolation) async throws {
         try request(scenario)
-        let child = Process(), input = Pipe(), output = Pipe(), errors = Pipe()
-        let capture = ProducerCapture(), activity = DispatchSemaphore(value: 0), ended = DispatchSemaphore(value: 0)
-        child.executableURL = executable; child.arguments = ["--c2-managed-publication-test-v1",root.path]
-        child.standardInput = input; child.standardOutput = output; child.standardError = errors
-        output.fileHandleForReading.readabilityHandler = { handle in
-            let bytes = handle.availableData; capture.append(bytes); activity.signal()
-            if bytes.isEmpty { handle.readabilityHandler = nil }
-        }
-        child.terminationHandler = { _ in ended.signal(); activity.signal() }
-        try child.run(); try input.fileHandleForReading.close(); try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close()
-        let expected = Data("C2_MANAGED_READY \(boundary)\n".utf8)
-        let deadline = DispatchTime.now() + 10
-        while capture.value().range(of: expected) == nil && child.isRunning {
-            if activity.wait(timeout: deadline) != .success { break }
-        }
-        let reached = capture.value().range(of: expected) != nil && child.isRunning
-        if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) } // only the owned producer
-        guard ended.wait(timeout: .now() + 5) == .success else { throw ProducerCrashSetupFailure() }
-        output.fileHandleForReading.readabilityHandler = nil; try? input.fileHandleForWriting.close()
-        // A timeout/early exit is a setup failure, NEVER accepted crash coverage.
-        guard reached, child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGKILL else { throw ProducerCrashSetupFailure() }
+        var launch = StoreParentLaunch(executable: executable,
+            arguments: ["--c2-managed-publication-test-v1",root.path], sandbox: root, seconds: 10)
+        launch.killAtReady = Data("C2_MANAGED_READY \(boundary)\n".utf8)
+        launch.exitSecondsAfterReady = 5
+        defer { withExtendedLifetime(self) {} }
+        let observation = try await StoreParentProcessSupport.run(launch)
+        guard observation.reason == .uncaughtSignal, observation.status == SIGKILL else { throw ProducerCrashSetupFailure() }
     }
-    func recover(_ ordinal: Int) throws -> CrashRecovery {
+
+    func recover(_ ordinal: Int, isolation: isolated (any Actor)? = #isolation) async throws -> CrashRecovery {
         try request(ordinal == 1 ? "recover1" : "recover2")
-        let child = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
-        child.executableURL = executable; child.arguments = ["--c2-managed-publication-test-v1",root.path]
-        child.standardOutput = output; child.standardError = errors
-        child.terminationHandler = { _ in ended.signal() }
-        try child.run(); try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close()
-        guard ended.wait(timeout: .now() + 10) == .success else {
-            if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }; throw ProducerCrashSetupFailure()
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile(), error = errors.fileHandleForReading.readDataToEndOfFile()
-        guard child.terminationStatus == 0, error.isEmpty, data == Data("C2_MANAGED status=reconciled\n".utf8) else { throw ProducerCrashSetupFailure() }
-        return try JSONDecoder().decode(CrashRecovery.self, from: Data(contentsOf: root.appendingPathComponent("recovery-\(ordinal).json")))
+        let launch = StoreParentLaunch(executable: executable,
+            arguments: ["--c2-managed-publication-test-v1",root.path], sandbox: root, seconds: 10)
+        let resultURL = root.appendingPathComponent("recovery-\(ordinal).json")
+        defer { withExtendedLifetime(self) {} }
+        let observation = try await StoreParentProcessSupport.run(launch)
+        let data = observation.stdout, error = observation.stderr
+        guard observation.status == 0, error.isEmpty, data == Data("C2_MANAGED status=reconciled\n".utf8) else { throw ProducerCrashSetupFailure() }
+        return try JSONDecoder().decode(CrashRecovery.self, from: Data(contentsOf: resultURL))
     }
 }
-@Suite(.serialized) struct DownloadProducerCrashTests {
+@Suite(.serialized, .storeExecutor) struct DownloadProducerCrashTests {
     @Test(arguments: ["crashIntentBefore","crashIntentAfter","crashReceiptBefore","crashReceiptAfter","crashBeforePublication","crashLinkedBeforeUnlink","crashDirectorySynced","crashReuseBeforeDiscard","crashTransactionBeforeCommit","crashTransactionCommitted","crashCompletionBefore","crashCompletionAfter"])
-    func actualProducerIsKilledAtTheProductionBoundaryAndTwoNewProcessesConverge(scenario: String) throws {
+    func actualProducerIsKilledAtTheProductionBoundaryAndTwoNewProcessesConverge(scenario: String) async throws {
         let boundaries = ["crashIntentBefore":"intentBefore","crashIntentAfter":"intentAfter","crashReceiptBefore":"receiptBefore","crashReceiptAfter":"receiptAfter","crashBeforePublication":"beforePublication","crashLinkedBeforeUnlink":"linkedBeforeUnlink","crashDirectorySynced":"directorySynced","crashReuseBeforeDiscard":"reuseBeforeDiscard","crashTransactionBeforeCommit":"transactionBeforeCommit","crashTransactionCommitted":"transactionCommitted","crashCompletionBefore":"beforeCompletion","crashCompletionAfter":"completionAfter"]
         let fixture = try ProducerCrashFixture()
-        try fixture.killAtActualBoundary(scenario, boundary: try #require(boundaries[scenario]))
+        try await fixture.killAtActualBoundary(scenario, boundary: try #require(boundaries[scenario]))
         let producer = try JSONDecoder().decode(CrashProducerIdentity.self, from: Data(contentsOf: fixture.root.appendingPathComponent("producer.json")))
         let expectedOperation = try #require(producer.operationID)
-        let first = try fixture.recover(1), second = try fixture.recover(2)
+        let first = try await fixture.recover(1), second = try await fixture.recover(2)
         #expect(first.sourceStarts == 0 && second.sourceStarts == 0)
         #expect(first.operations == second.operations)
         #expect(first.registeredRecords == second.registeredRecords && first.registeredCopies == second.registeredCopies)

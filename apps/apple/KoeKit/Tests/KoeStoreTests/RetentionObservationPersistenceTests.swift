@@ -3,7 +3,7 @@ import Foundation
 import Testing
 import KoeStore
 
-@Suite struct RetentionObservationPersistenceTests {
+@Suite(.storeExecutor) struct RetentionObservationPersistenceTests {
     @Test func publicPrepareAppliesRealC2ThenC5SchemaAndKeepsFormatOne() async throws {
         let fixture = try C5RetentionFixture()
         let library = try await KoeLibrary.open(.createNew(fixture.root))

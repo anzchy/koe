@@ -31,7 +31,7 @@ func c2Receipt(_ fixture: C1Fixture, intent: DownloadRegistrationIntent,
         partObject: object, disposition: disposition)
 }
 
-@Suite struct DownloadRegistrationBoundaryTests {
+@Suite(.storeExecutor) struct DownloadRegistrationBoundaryTests {
     @Test func durableIntentIsQueryableAfterClosingAndReopeningTheRealLibrary() async throws {
         let fixture = try C1Fixture()
         let owned = c2Intent(fixture)

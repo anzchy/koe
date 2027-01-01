@@ -12,7 +12,7 @@ private let c7InspectControls: [(C7LedgerFault, LibraryCondition)] = [
 // A library whose migration table has the wrong shape or value types must be
 // refused by the public entry points, not end the process that opened it.
 // Serialized: a child process stops after the first test it enters.
-@Suite(.serialized) struct C7HeaderRefusalTests {
+@Suite(.serialized, .storeExecutor) struct C7HeaderRefusalTests {
     // Controls: the same child and request reach both public entries and return
     // a real answer, for a valid library and for faults already refused.
     @Test(arguments: c7OpenControls)
