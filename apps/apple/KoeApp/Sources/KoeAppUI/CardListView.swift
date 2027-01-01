@@ -93,6 +93,7 @@ struct CardListPanel: View {
     let card: CardModel
     let connected: ConnectedCard
     let downloads: DownloadModel
+    let network: NetworkSwitchModel
 
     var body: some View {
         let list = card.list
@@ -108,9 +109,7 @@ struct CardListPanel: View {
                 VStack(spacing: KoeTokens.Spacing.sm) {
                     // A list with a message has nothing selected, so there is never a second main button.
                     if let choice = list.choice, downloads.canStart(from: card) {
-                        Button("下载 \(choice.count) 条到本机") { downloads.start(from: card) }
-                            .buttonStyle(KoePrimaryButtonStyle())
-                            .keyboardShortcut(.defaultAction)
+                        start(choice.count)
                     }
                     if let message = list.message, let action = message.action, let title = message.button {
                         Button(title) { list.perform(action) }
@@ -132,6 +131,23 @@ struct CardListPanel: View {
         }
         .onAppear(perform: list.load)
         .onChange(of: announcement) { _, text in AccessibilityNotification.Announcement(text).post() }
+    }
+
+    /// Wi-Fi first, where it can be used. It asks before anything changes.
+    @ViewBuilder private func start(_ count: Int) -> some View {
+        if downloads.offersWiFi(from: card, switching: network) {
+            Button("用 Wi-Fi 快传 \(count) 条…") { downloads.start(from: card, switching: network) }
+                .buttonStyle(KoePrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(!downloads.canStart(from: card, switching: network))
+            Text("需要让 Mac 临时加入卡热点。适合较长或较多的录音。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            Button("用蓝牙下载 \(count) 条") { downloads.start(from: card) }
+        } else {
+            Button("用蓝牙下载 \(count) 条") { downloads.start(from: card) }
+                .buttonStyle(KoePrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+            NetworkResultLink(network: network)
+        }
     }
 
     private var announcement: String { card.list.message?.title ?? card.list.summary }

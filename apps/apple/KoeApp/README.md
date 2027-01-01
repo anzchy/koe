@@ -73,6 +73,8 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 进行中：`recovering`（等待本机检查）、`preparing`、`checking`、`receiving`、`no-time`（剩余时间未知）、`saving`、`confirming`、`cancelling`、`stopping`。
 - 已暂停：`check-failed`、`not-answered`、`failed`、`bad-content`、`list-changed`、`other-card`、`no-space`、`not-writable`、`storage`、
   `not-published`、`not-registered`（已保存待登记）、`cleanup-unfinished`（已入库，本机收尾没完成）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
+- Wi-Fi 快传：`wifi-approving`、`wifi-switching`、`wifi-requesting`、`wifi-receiving`、`wifi-closing`、`wifi-confirming`、`wifi-not-used`、
+  `wifi-stopped`、`wifi-expired`、`hotspot-lost`、`not-the-card`、`hotspot-open`、`hotspot-not-closable`（热点没确认关闭，koe 也不能再请卡关闭）、`wifi-unpublished`、`use-bluetooth`（改用蓝牙前的确认）。
 - 已结束：`completed`、`partial`、`cancelled`、`not-started`、`start-check-failed`、`library-changed`、`library-unavailable`。
 - 上次运行留下的：`interrupted`（中断）、`recovered`（已补登记）。
 
@@ -80,11 +82,14 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 
 切换网络的各种状态用 `--demo=connect --network=名称` 查看，速度约为实际的 10 倍，不读取也不改变本机网络：
 
-- 过程：`looking`、`confirm`、`notes`、`similar-confirm`、`import`、`unreadable`、`preparing`、`joining`、`wifi-off`、`no-address`、
-  `similar`、`cannot-tell`、`checking`、`not-card`、`denied`、`unreachable`、`connected`、`closing`、`restoring`。
+- 过程：`login`（先录入热点名称和密码）、`looking`、`confirm`、`notes`、`similar-confirm`、`import`、`unreadable`、`preparing`、`joining`、`wifi-off`、`no-address`、
+  `similar`、`cannot-tell`、`checking`、`refused`、`timed-out`、`no-wifi-route`、`denied`、`unreachable`、`connected`（可能已连上）、
+  `card-confirmed`（已确认是录音卡）、`closing`、`restoring`。
+- 重新输入热点名称和密码：`login-again`（正在输入）、`login-kept`（取消）、`login-replaced`（已替换）、`login-not-replaced`（没能保存）。没有连上录音卡的提示看 `not-joined`。
+- 设置里的同一入口：用 `--demo=connect --card=connected` 启动后按 ⌘,。加 `--network=no-login` 看没有保存过，加 `--download=receiving` 看下载中不能修改。
 - 没有开始：`no-adapter`、`several`、`unsettled`、`not-recorded`。
 - 结果：`likely`、`confirmed`、`different`、`on-card`、`not-connected`、`no-ipv4`、`wifi-still-off`、`wifi-still-on`、`unknown`、`offline`、
-  `cancelled`、`not-opened`、`not-joined`、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
+  `cancelled`、`not-opened`、`not-joined`、`expired`（核对已过期）、`hotspot-lost`（热点提前关闭）、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
 
 Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会检查。
 
@@ -128,29 +133,64 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 - 下载时只阻止空闲休眠。等待用户处理、结束或取消时立即放开；合盖仍会休眠，下载显示为中断。
 - 下载期间关闭窗口不退出 App。点 Dock 图标或用“前往”菜单可以重新打开窗口。
 
+## Wi-Fi 快传
+
+和蓝牙下载共用 `DownloadModel`：登记、重试、休眠、收尾和关库都是同一套，只有文件来源和核对清单的时机不同。
+热点与传输在 `WiFiTransfer.swift`，切换网络仍归 `NetworkSwitchModel`。
+
+顺序：先存好热点名称和密码（只有首次需要输入）→ 蓝牙核对整批清单 → 用户确认 → 打开热点 → 加入 → 检查端口 → 逐条传输 → 关闭热点 → 蓝牙核对整批原件。
+
+- **核对只做两次。** 热点占用卡的唯一一条蓝牙连接，传输中读不到清单。关闭热点并核对之前，原件一律显示“待核对”，留存记录也只记“已保存”。
+- **“可能已连上”不等于“已确认是录音卡”。** 端口能连上只是可能；收到第一条录音的有效回复才算确认。
+- **先录入，再核对。** 钥匙串里没有热点名称和密码时，先请用户输入，这时还没有开始下载，也不向录音卡请求任何内容。取消录入，选择和连接都不变。
+- **读取钥匙串时不换主按钮。** 系统可能要先问用户，时间不定。这期间 Wi-Fi 按钮留在原位并停用，再点或按回车都不会开始蓝牙下载；不想等可以直接点蓝牙按钮。
+  取消、结束下载或改用蓝牙，都会撤回这次请求，之后不再弹出录入窗口。
+- **核对会过期。** 从核对到打开热点默认限 2 分钟，用户停在确认页也计时，录入的时间不算。过期显示“核对已过期”，不说成中断；重新核对后可以直接再试。
+- **不会自己改用蓝牙。** 用户点“改用蓝牙下载…”并再次确认后才开始。取消后不保留这个意图。已入库的不重传。
+- **检查网络恢复期间不能开始蓝牙下载。** 蓝牙本身不依赖 Mac 的网络，但卡的连接要等热点关闭才空出来，这时用户也可能要处理网络。有了结果就可以开始，网络没恢复也行。
+- **热点没有确认关闭时** 停下，保留连接。连接还在时，在切换结果里“重新检查”会再请卡关闭一次；也可以放弃这条连接，直接核对原件。
+  放弃、结束下载或蓝牙断开之后，或者用户已经点了“已处理好，结束”，koe 不能再请卡关闭，只提示热点可能还开着，请用户自己确认。
+- **“热点可能还开着”只有录音卡确认关闭后才清除。** 用户点“已处理好，结束”不算确认，所以下一批核对原件时可能还会这样提示。
+- **收完但没有入库的文件** 显示“已收完、待核对”，保留在本机，不自动发布。已入库、没登记的只在本机补登记。
+- **结束和退出时，和蓝牙有关的等待都有时限。** 蓝牙写入一直不返回时，5 秒后按“可能已发送”处理，不说成没发送；热点没有确认关闭就如实说明。
+  连接一直关不掉时，最多等 10 秒就继续结束批次、退出或关库，普通蓝牙下载也一样。时限在 KoeKit 的 `LimitedClosingRadio`，调用方不要另加。
+  到时不算已释放：关完之前，扫描和连接都不会开始，页面显示“没有完成连接”；关完之后再扫描一次即可。
+  为此 `CardModel` 的每次连接共用一个 `LimitedClosingRadio`。本机文件、数据库和钥匙串的等待不在此列。
+- **取消和退出** 先停止传输，再关热点，再结束队列，最后关库。这期间不主动断开蓝牙，因为只有它能关热点。
+  结束已经暂停的批次时，迟到的热点回复只更新切换结果，不再影响这一批。
+
 ## 切换到卡热点
 
 按 #79 的结论，采用手动引导加自动检测。koe 不加入、不断开网络，也不开关 Wi-Fi；不读网络名称，所以不需要定位权限。
 规则在 `NetworkSwitchModel`，判断在 `NetworkReading.swift`，只有 `SystemNetworkReader` 向系统读取状态。
 
-顺序：用户确认 → 记录原状态并写标记 → 打开热点 → 用户加入 → 核对是卡 → 传输 → 关闭热点 → 检查是否恢复。
+顺序：用户确认 → 记录原状态并写标记 → 打开热点 → 用户加入 → 检查端口 → 传输 → 关闭热点 → 检查是否恢复。
 开始之后，无论成功、失败还是取消，都会走最后两步。
 
-- **地址只决定何时去核对。** 只有录音卡按文件协议作出回应，才算连上。
-  koe 只在原来连着其他网段时自动核对。原网络和卡同网段，或者原来 Wi-Fi 关闭、未加入时，新地址可能就是用户自己的网络，
-  所以一律等用户点“我已加入”。自动核对连续 3 次没有回应，也改为等用户点。
-- **点一次“我已加入”只核对一次，只对当时连着的网络有效。** 已加入但还没有地址时，先保留这次请求；
+- **地址只决定何时去检查端口。** 端口能连上只说“可能已连上”，收到有效回复才算确认是录音卡。
+  koe 只在原来连着其他网段时自动检查。原网络和卡同网段，或者原来 Wi-Fi 关闭、未加入时，新地址可能就是用户自己的网络，
+  所以一律等用户点“我已加入”。
+- **检查失败各有提示。** 拒绝、超时、不是经 Wi-Fi、原因不明都算没有回应，合计 3 次后不再自动检查，改为等用户点；换了地址也不重新计数。
+  没有本地网络权限时不自动重试，等用户允许后点“我已加入”。网络可能变了才会丢弃上次的结果；只是网关晚到，不会再检查一次。
+- **点一次“我已加入”只检查一次，只对当时连着的网络有效。** 已加入但还没有地址时，先保留这次请求；
   点的时候没有连上网络，或之后断开、换了地址，请求就作废，需要重新点。
 - **读不到不等于没有。** 网卡列表、网卡或地址读不出来时按“读不到”处理：不开始切换，结束时写“无法判断”，不清除标记。
   系统说 Wi-Fi 关闭或未加入、网卡却还有地址时，也按读不到处理。缺少网关时，不断定换了网络。
 - **四项结果分开报告：** 卡热点、是否离开、原网络、互联网。没有网络名称，所以连着网络时最多说“很可能已恢复”。
 - **互联网只看系统的判断**（`NWPathMonitor`）。koe 不访问网站，也不发送内容。还连着或可能连着卡热点时，写“无法判断”。
-- **没有恢复时** 显示手动步骤和“重新检查”。重新检查只读状态；热点没有确认关闭时，会再请录音卡关闭一次。
+- **没有恢复时** 显示手动步骤和“重新检查”。重新检查只读状态；热点没有确认关闭、和卡的热点连接也还在时，会再请录音卡关闭一次。
 - **标记** 在 `~/Library/Application Support/koe/network-switch.json`，只记原来 Wi-Fi 是关闭、未加入还是已加入。写不下来就不开始，读不出来按未结束处理。
   确认网络恢复、并且确认卡热点已关闭，或用户点“完成”“已处理好，结束”后才清除；“很可能已恢复”不算确认，重启后也不知道热点是否关闭。
 - **没有结束时退出** 会先询问。提示按当时的状态说明会做什么：正在进行的步骤会停止并请录音卡关闭热点；
-  热点没有确认关闭时再请求一次；上次遗留的切换没有连接可用，请用户自己确认。标记都会保留。此时关闭窗口不会退出 App。
+  热点没有确认关闭、连接也还在时再请求一次；连接已经放弃或断开，或者是上次遗留的切换，都请用户自己确认。标记都会保留。此时关闭窗口不会退出 App。
+  录音卡已确认关闭、koe 还在断开蓝牙时，也按“已经关闭”提示。
 - **热点名称和密码** 由用户输入一次，按录音卡存入钥匙串。名称直接显示，因为要在 Wi-Fi 菜单里找它；密码默认遮住。
+- **重新输入热点名称和密码** 在切换前的确认页、没有连上录音卡的结果页，和“设置 > 录音卡 > 当前录音卡的热点”里。规则都在 `HotspotLoginModel`，设置和快传共用同一份：
+  - 钥匙串接受之后才替换。取消或保存失败时原来的不变，并说明没有改动。只写当前这张卡的条目。
+  - 替换后，剪贴板里还没清除的旧密码立即清除。
+  - 正在切换网络或下载时不能修改，页面说明原因。确认页还没有开始切换，可以修改；下载暂停时也可以。表单开着或钥匙串还没答复时，不能开始切换。
+  - 在确认页重新输入，时间算在核对清单的 2 分钟有效期内。
+- **热点打开后 Mac 一直没有连上录音卡** 时，结果页提示可能是名称或密码存错了，并可以直接重新输入。koe 看不到系统提示的密码错误，所以不断定原因，也不清除已保存的内容。核对过期、热点自己关闭或蓝牙断开时，原因已经清楚，不提示。
 - **拷贝的密码** 1 分钟后、连上录音卡后、切换结束或正常退出时从剪贴板清除；用户又拷贝了别的内容就不动。剪贴板对所有 App 可见，所以不长期保留。
   它不会传到用户的其他设备，并带有剪贴板工具约定的“保密”标记。强制退出时来不及清除。
 
@@ -164,6 +204,8 @@ KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
 也可以把身份写在 `apps/apple/KoeApp/.signing.local` 的第一行，git 会忽略它。两者都没有时，脚本直接报错。
 脚本不显示身份，但本机的构建日志可能含有它，不要外传。CI 仍用不签名的构建，不经过这个脚本。
 
+这个版本带有你的证书信息，只在自己的 Mac 上使用，不要发布。
+
 ### 钥匙串实测
 
 只在 Debug 构建中存在，不带参数就不会运行。它只读写合成值，并使用单独的服务名。
@@ -171,3 +213,19 @@ KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
 ```sh
 koe.app/Contents/MacOS/koe --keychain-check=write   # 还有 update、read、delete
 ```
+
+## 公开安装包
+
+```sh
+bash tools/package_release.sh
+```
+
+结果在 `apps/apple/KoeApp/.build/release/koe-版本号/`：一个 zip 和它的 SHA-256。全部检查通过后，这个文件夹才会出现；已有同版本的包时不覆盖。
+
+- 只用临时签名。签名中有证书或团队编号就失败，两个架构都查。
+- 编译产物的调试符号含有本机路径，所以先去掉它，再签名。
+- 检查规则在 `tools/ci/release_check.py`。它只输出固定代码，不显示命中的内容。App 里多出或缺少文件都会失败；确实要增加文件时，改其中的 `EXPECTED`。
+- 第三方许可声明在 `App/ThirdPartyLicenses.txt`，随 App 分发。依赖源码里提到版权的每一行都要在声明中，缺一行就失败：从源码中补上原文；新依赖还要加进 `THIRD_PARTY`。检查不能代替人：升级依赖时要重新核对许可。
+- `unfinished.*` 文件夹里有日志和调试符号，含本机路径，不要外传。不需要时手动删除。
+
+给用户的说明见 [`docs/install-0.0.1.md`](../../../docs/install-0.0.1.md)。

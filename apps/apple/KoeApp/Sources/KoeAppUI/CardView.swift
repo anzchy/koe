@@ -31,10 +31,11 @@ struct NearbyCardList: View {
 struct CardView: View {
     let card: CardModel
     let downloads: DownloadModel
+    let network: NetworkSwitchModel
 
     var body: some View {
         Group {
-            if downloads.phase == .idle { content } else { DownloadPanel(downloads: downloads) }
+            if downloads.phase == .idle { content } else { DownloadPanel(downloads: downloads, network: network) }
         }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear(perform: card.load)
@@ -64,7 +65,7 @@ struct CardView: View {
             case .connecting:
                 CardPanel(title: "正在连接 \(name)", note: "正在连接并验证密钥。", isBusy: true, card: card) { cancel }
             case .connected(let connected):
-                CardListPanel(card: card, connected: connected, downloads: downloads)
+                CardListPanel(card: card, connected: connected, downloads: downloads, network: network)
             case .problem(let problem):
                 CardPanel(title: problem.title, note: problem.note, isProblem: true, card: card) {
                     CardProblemButtons(card: card, problem: problem)

@@ -23,7 +23,7 @@ public actor BluetoothCardAccess {
     public nonisolated let sessions: SessionCoordinator
     /// The latest list and the recordings selected from it.
     public nonisolated let listing: RecordingListing
-    private let radio: any BluetoothRadio
+    private let radio: LimitedClosingRadio
     private let credentials: CardCredentials
     private let readFailures: CardReadFailureCollector
     private let adapter: BluetoothConnectionAdapter
@@ -77,6 +77,7 @@ public actor BluetoothCardAccess {
     }
     @_spi(CardAccess) public init(radio: any BluetoothRadio, inventory: any CandidateInventory = SuppliedCandidateInventory(),
                                   credentials: CardCredentials) throws {
+        let radio = radio as? LimitedClosingRadio ?? LimitedClosingRadio(radio)
         let readFailures = CardReadFailureCollector()
         let adapter = BluetoothConnectionAdapter(radio: radio, credentials: credentials, readFailures: readFailures)
         let sessions = try SessionCoordinator(adapter: adapter)
@@ -94,7 +95,7 @@ public actor BluetoothCardAccess {
     /// Scans and returns the nearby cards.
     public func discover() async throws -> [AdvertisedCard] { try await discover(observer: nil) }
     @_spi(CardAccess) public func discover(observer: (any CardAccessObserver)?) async throws -> [AdvertisedCard] {
-        guard grant == nil, !connecting, !discovering, cleanupCount == 0 else { throw ConnectionIssue.busy }
+        guard grant == nil, !connecting, !discovering, cleanupCount == 0, !radio.isStuck else { throw ConnectionIssue.busy }
         readFailures.reset()
         discovering = true; defer { discovering = false }
         if (try? await sessions.currentSession()) != nil { throw ConnectionIssue.busy }
@@ -114,7 +115,7 @@ public actor BluetoothCardAccess {
     }
     @_spi(CardAccess) public func connect(_ id: UUID, device: String, transport: String,
                                           observer: (any CardAccessObserver)?) async throws -> SessionContext {
-        guard !connecting, !discovering, cleanupCount == 0, grant == nil else { throw ConnectionIssue.busy }
+        guard !connecting, !discovering, cleanupCount == 0, grant == nil, !radio.isStuck else { throw ConnectionIssue.busy }
         readFailures.reset()
         let intent = UUID(); connectIntent = intent; connecting = true
         defer {
@@ -158,15 +159,21 @@ public actor BluetoothCardAccess {
     public func readFailure() -> CardReadFailure? { readFailures.snapshot() }
 
     /// Ends every transfer, closes the connection and drops the keys and any download authorization.
+    ///
+    /// Returns within the limit of `LimitedClosingRadio`. What is dropped here is gone at once,
+    /// also if Bluetooth has not let go by then. Until it has, everything that needs the card is
+    /// refused as busy.
     public func disconnect() async {
         connectionAttempt = nil
         readFailures.reset()
         connectIntent = nil; cleanupCount += 1; defer { cleanupCount -= 1 }
         grant = nil; operation = nil; selectedCard = nil
         let opening = self.opening; self.opening = nil; opening?.cancel()
-        let physical = self.physical; self.physical = nil; await physical?.close()
+        let physical = self.physical; self.physical = nil
+        await credentials.clear() // before the first wait for Bluetooth
+        await physical?.close()
         if let late = try? await opening?.value { await late.connection.close() }
-        await listing.invalidate(); await sessions.disconnect(); await credentials.clear()
+        await listing.invalidate(); await sessions.disconnect()
     }
 
     private func observeSession() async {
@@ -231,6 +238,20 @@ public actor BluetoothCardAccess {
         return CardDownloadReview(access: self, authorization: authorization)
     }
 
+    /// Returns the card's hotspot for one Wi-Fi transfer under this authorization. Nothing is
+    /// sent until its controller opens, so the list can still be checked before. From then on
+    /// it holds the card's only connection: call `end()` before the list is read again.
+    /// Call it after `makeDownloadSource(_:)`, once for every opening.
+    public func makeHotspot(_ authorization: CardDownloadAuthorization, timing: HotspotTiming = HotspotTiming()) throws -> CardHotspotConnection {
+        try validate(authorization, session: authorization.snapshot.session)
+        return CardHotspotConnection(access: self, authorization: authorization, timing: timing)
+    }
+    // Refuses an ended authorization and a changed list before anything is connected.
+    func acquireHotspot(_ authorization: CardDownloadAuthorization) async throws -> CardDownloadLease {
+        try validate(authorization, session: authorization.snapshot.session)
+        return try await acquire(authorization, attempt: nil, observer: nil)
+    }
+
     /// Lists the card again. Under a download authorization every request uses a new,
     /// re-authenticated connection; a complete list that changed stops further downloads.
     public func snapshot() async throws -> ListSnapshot { try await snapshot(observer: nil) }
@@ -245,7 +266,7 @@ public actor BluetoothCardAccess {
     fileprivate func relist(_ authorization: CardDownloadAuthorization, observer: (any CardAccessObserver)?,
                             forReview: Bool = true) async throws -> ListSnapshot {
         try validate(authorization)
-        guard operation == nil else { throw CardDownloadFailure.busy }
+        guard operation == nil, !radio.isStuck else { throw CardDownloadFailure.busy }
         let adapter = BluetoothListingAdapter { _, command, body, isComplete in
             try await self.read(authorization, command: command, body: body, until: isComplete, observer: observer)
         }
@@ -299,7 +320,7 @@ public actor BluetoothCardAccess {
     @_spi(CardAccess) public func acquire(_ authorization: CardDownloadAuthorization, attempt: UUID?,
                                           observer: (any CardAccessObserver)?) async throws -> CardDownloadLease {
         try validate(authorization)
-        guard operation == nil, let grant else { throw CardDownloadFailure.busy }
+        guard operation == nil, !radio.isStuck, let grant else { throw CardDownloadFailure.busy }
         let owner = UUID(); operation = owner
         if !logicalDrained {
             logicalDrained = true
@@ -360,7 +381,7 @@ public actor BluetoothCardAccess {
                 try await observer.record(stage, attempt: attempt, began: point, ended: point, succeeded: nil, occurred: false)
             }
         }
-        switch await radio.availability() {
+        switch try await cardDeadline(.seconds(30), operation: { await radio.availability() }) {
         case .available: break
         case .poweredOff: throw ConnectionIssue.bluetoothOff
         case .pending, .denied: throw ConnectionIssue.permissionDenied

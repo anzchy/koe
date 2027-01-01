@@ -27,7 +27,7 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .library: LibraryDetailView(model: model)
-                case .card: CardView(card: card, downloads: model.downloads)
+                case .card: CardView(card: card, downloads: model.downloads, network: network)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.detailMin, ideal: KoeTokens.Size.detailIdeal)
@@ -37,7 +37,7 @@ struct MainView: View {
         .navigationSubtitle(model.isDemo ? "演示模式 · 模拟数据" : "")
         .tint(KoeTokens.Palette.accent.color)
         .sheet(item: $library.renaming) { TitleEditor(library: library, recording: $0) }
-        .sheet(isPresented: isSwitching) { NetworkSwitchSheet(network: network) }
+        .sheet(isPresented: isSwitching) { NetworkSwitchSheet(network: network, downloads: model.downloads) }
         .alert(library.notice ?? "", isPresented: hasNotice) {}
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()

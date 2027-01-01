@@ -120,7 +120,8 @@ actor StubHotspot: CardHotspot {
     private var returned: WiFiReading?
     private var answers: [CardCheck]
     private var closures: [HotspotClosure]
-    private let refusesToOpen: Bool
+    private let refusal: (any Error)?
+    nonisolated let canClose: Bool
     private(set) var events: [Event] = []
     /// What the marker said when the hotspot was about to open.
     private(set) var markerAtOpening: OriginalKind?
@@ -128,14 +129,16 @@ actor StubHotspot: CardHotspot {
 
     /// The last of `answers` and `closures` is repeated.
     init(_ network: StubNetwork, marker: MemorySwitchMarker, joined: WiFiReading? = .card, returned: WiFiReading? = .home,
-         answers: [CardCheck] = [.card], closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false, gates: [Gate]) {
+         answers: [CardCheck] = [.reachable], closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil,
+         canClose: Bool = true, gates: [Gate]) {
         self.network = network
         self.marker = marker
         self.joined = joined
         self.returned = returned
         self.answers = answers
         self.closures = closures
-        self.refusesToOpen = refusesToOpen
+        self.refusal = refusal
+        self.canClose = canClose
         self.gates = gates
     }
 
@@ -147,6 +150,10 @@ actor StubHotspot: CardHotspot {
         case .close: gates[3]
         }
     }
+    /// Before the first reply that shows the card.
+    nonisolated var reply: Gate { gates[4] }
+    /// While the connection ends, after the closing was answered.
+    nonisolated var ending: Gate { gates[5] }
 
     func count(_ event: Event) -> Int { events.filter { $0 == event }.count }
     func returns(to reading: WiFiReading?) { returned = reading }
@@ -155,7 +162,7 @@ actor StubHotspot: CardHotspot {
         events.append(.open)
         markerAtOpening = await marker.read()
         await gate(.open).pass()
-        if refusesToOpen { throw Refused() }
+        if let refusal { throw refusal }
         if let joined { await network.show(joined) }
     }
 
@@ -165,8 +172,10 @@ actor StubHotspot: CardHotspot {
         return answers.count > 1 ? answers.removeFirst() : answers[0]
     }
 
-    func use() async {
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {
         events.append(.use)
+        await reply.pass()
+        await onCard()
         await gate(.use).pass()
     }
 
@@ -176,6 +185,37 @@ actor StubHotspot: CardHotspot {
         if let returned { await network.show(returned) }
         return closures.count > 1 ? closures.removeFirst() : closures[0]
     }
+
+    func closed(_ closure: HotspotClosure) async { await ending.pass() }
+}
+
+/// A transfer whose first reply comes after it was cancelled.
+struct LateHotspot: CardHotspot {
+    let network: StubNetwork
+    let beforeReply = DownloadGate(), afterReply = DownloadGate()
+    init(_ network: StubNetwork) { self.network = network }
+
+    func open() async throws { await network.show(.card) }
+    func check() async -> CardCheck { .reachable }
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {
+        await beforeReply.pass()
+        await onCard()
+        await afterReply.pass()
+    }
+    func close() async -> HotspotClosure {
+        await network.show(.home)
+        return .closed
+    }
+}
+
+/// Counts how often it is told that it will not be used.
+@MainActor final class UnusedHotspot: CardHotspot {
+    private(set) var count = 0
+    func open() async throws {}
+    func check() async -> CardCheck { .unreachable }
+    func use(onCard: @escaping @MainActor @Sendable () -> Void) async {}
+    func close() async -> HotspotClosure { .notOpened }
+    func unused() { count += 1 }
 }
 
 /// Remembers what was copied, without the clipboard of this Mac.
@@ -197,6 +237,8 @@ enum SyntheticHotspot {
     static let account = "SYNTHETIC-01"
     static let name = "Synthetic-Hotspot"
     static let phrase = "synthetic phrase"
+    static let newName = "Synthetic-Hotspot-2"
+    static let newPhrase = "synthetic phrase 2"
 }
 
 @MainActor struct SwitchFixture {
@@ -205,12 +247,13 @@ enum SyntheticHotspot {
     let pasteboard = StubPasteboard()
     /// Every wait of the model stops here while this is closed.
     let ticks = Gate()
-    /// For the steps of the hotspot: open, check, use and close.
-    private let steps = [Gate(), Gate(), Gate(), Gate()]
+    /// For the steps of the hotspot: open, check, use and close, for the first reply, and for
+    /// the end of the connection.
+    private let steps = [Gate(), Gate(), Gate(), Gate(), Gate(), Gate()]
     let store: MemoryCredentialStore
     let model: NetworkSwitchModel
 
-    init(_ now: WiFiReading = .home, marker: MemorySwitchMarker = MemorySwitchMarker(), hasLogin: Bool = true) {
+    init(_ now: WiFiReading = .home, marker: MemorySwitchMarker = MemorySwitchMarker(), hasLogin: Bool = true, joinLimit: Int = 300) {
         network = StubNetwork(now)
         self.marker = marker
         var values: [CredentialKind: [String: CredentialValue]] = [:]
@@ -222,13 +265,13 @@ enum SyntheticHotspot {
         let pause: Pause = { _ in await ticks.pass() }
         // The clipboard waits for real here, so only its own tests see it run out.
         let login = HotspotLoginModel(store: store, pasteboard: pasteboard) { try? await Task.sleep(for: $0) }
-        model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause)
+        model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause, joinLimit: joinLimit)
     }
 
-    func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.card],
-                 closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) -> StubHotspot {
+    func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.reachable],
+                 closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil, canClose: Bool = true) -> StubHotspot {
         StubHotspot(network, marker: marker, joined: joined, returned: returned, answers: answers, closures: closures,
-                    refusesToOpen: refusesToOpen, gates: steps)
+                    refusal: refusal, canClose: canClose, gates: steps)
     }
 
     /// Waits until the steps asked for so far have ended. To be used instead of waiting for

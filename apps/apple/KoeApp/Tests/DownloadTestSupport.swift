@@ -28,12 +28,13 @@ import KoeStore
 
     /// The first name is the newest recording, so the order is also that of the download.
     init(_ names: [String] = ["one"], in folder: TestFolder? = nil, transfer: DemoTransfer = .whole,
-         storage: DownloadStorage = DownloadStorage()) async throws {
+         storage: DownloadStorage = DownloadStorage(), wifi: WiFiRoute = WiFiRoute(), closing: StuckClosing? = nil) async throws {
         self.folder = try folder ?? TestFolder()
-        app = AppModel(.standard, place: self.folder.place, controls: nil, sleep: sleep, storage: storage)
+        app = AppModel(.standard, place: self.folder.place, controls: nil, sleep: sleep, storage: storage, wifi: wifi)
         var simulated = Synthetic.card
         simulated.recordings = Self.recordings(names)
-        card = await CardFixture(cards: [simulated], library: app.cardCopies, candidates: app.downloads.candidates)
+        card = await CardFixture(cards: [simulated], library: app.cardCopies, candidates: app.downloads.candidates,
+                                 closing: closing)
         await card.radio.update { $0.transfer = transfer }
         await app.library.load()
         await card.pair()
@@ -139,6 +140,12 @@ actor DownloadGate {
     }
 
     func close() { isOpen = false }
+
+    /// Waits for the first one, for a limited time.
+    func isReached() async -> Bool {
+        for _ in 0..<1_000 where arrivals == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        return arrivals > 0
+    }
 
     func open() {
         isOpen = true

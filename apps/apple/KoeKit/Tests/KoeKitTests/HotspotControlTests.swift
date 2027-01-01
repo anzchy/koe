@@ -39,6 +39,11 @@ extension CommandSafety {
     }
 }
 
+private extension HotspotController {
+    /// Without a suspension in between, which the stream alone cannot guarantee.
+    func receiveTogether(_ replies: [HotspotReply]) { for reply in replies { receive(reply) } }
+}
+
 @Suite struct HotspotControlTests {
     private let on = Data([1]), off = Data([0])
 
@@ -111,6 +116,69 @@ extension CommandSafety {
         await link.answer(false, write: 0)
         try await downloadEventually { await !hotspot.isOpen }
         #expect(await hotspot.close() == .closed)
+    }
+    // Both notices are handled before the opening call gets to run again. The later one counts.
+    @Test func offRightAfterOnIsNotAnOpenHotspot() async throws {
+        let link = HotspotLinkStub([.hold, .reply(false)])
+        let hotspot = HotspotController(link: link, timing: steadyHotspot)
+        let opening = Task { try await hotspot.open() }
+        try await downloadEventually { await link.captured().count == 1 }
+        let submission = await link.submission(0)
+        await hotspot.receiveTogether([HotspotReply(submission: submission, isOn: true), HotspotReply(submission: submission, isOn: false)])
+        await #expect(throws: HotspotFailure.refused) { try await opening.value }
+        #expect(await !hotspot.isOpen)
+        #expect(await hotspot.close() == .closed) // still asked to close
+        #expect(await link.bodies() == [on, off])
+    }
+    // Nobody knows whether the command reached the card, so it must not be called "not sent".
+    @Test func openingWriteThatNeverReturnsCountsAsPossiblySent() async throws {
+        let link = HotspotLinkStub([.stuck, .reply(false)]), watchdog = link.releasingWritesLater()
+        defer { watchdog.cancel() }
+        let hotspot = HotspotController(link: link, timing: stuckHotspot)
+        await #expect(throws: HotspotFailure.sendUnconfirmed) { try await hotspot.open() }
+        #expect(await !hotspot.isOpen)
+        await link.finishWrite(0, .notSent) // too late to be believed
+        #expect(await hotspot.close() == .closed)
+        #expect(await link.bodies() == [on, off])
+    }
+    @Test func closingWriteThatNeverReturnsIsUnknownAndCanBeAskedAgain() async throws {
+        let link = HotspotLinkStub([.reply(true), .stuck, .stuck, .reply(false)]), watchdog = link.releasingWritesLater()
+        defer { watchdog.cancel() }
+        let hotspot = HotspotController(link: link, timing: stuckHotspot)
+        try await hotspot.open()
+        #expect(await hotspot.close() == .unknown(.sendUnconfirmed))
+        #expect(await link.bodies() == [on, off, off])
+        #expect(await hotspot.close() == .closed)
+        #expect(await link.bodies() == [on, off, off, off])
+        await link.releaseWrites()
+    }
+    @Test func cancellingDuringAStuckWriteEndsWithinItsLimit() async throws {
+        let link = HotspotLinkStub([.stuck, .reply(false)]), watchdog = link.releasingWritesLater()
+        defer { watchdog.cancel() }
+        // Waiting for the answer alone would take a minute.
+        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(60), close: .seconds(5), write: .seconds(3)))
+        let opening = Task { try await hotspot.open() }
+        try await downloadEventually { await link.captured().count == 1 }
+        opening.cancel()
+        await #expect(throws: HotspotFailure.sendUnconfirmed) { try await opening.value }
+        #expect(await hotspot.close() == .closed)
+        #expect(await link.bodies() == [on, off])
+        await link.releaseWrites()
+    }
+    // Both writes are stuck. The first one's result arrives while the second one is waited for.
+    @Test func lateWriteResultDoesNotAnswerForTheNextCommand() async throws {
+        let link = HotspotLinkStub([.stuck, .stuck, .reply(false)]), watchdog = link.releasingWritesLater()
+        defer { watchdog.cancel() }
+        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(4)))
+        await #expect(throws: HotspotFailure.sendUnconfirmed) { try await hotspot.open() }
+        let closing = Task { await hotspot.close() }
+        try await downloadEventually { await link.captured().count == 2 }
+        await link.finishWrite(0, .notSent)
+        try await ContinuousClock().sleep(for: .milliseconds(100)) // time for a wrong turn
+        await link.finishWrite(1, .sent)
+        await link.answer(false, write: 1)
+        #expect(await closing.value == .closed)
+        #expect(await link.bodies() == [on, off]) // and not asked a second time
     }
     @Test func cancellationStillWaitsForAConfirmedClose() async throws {
         let link = HotspotLinkStub([.reply(true), .hold])

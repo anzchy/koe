@@ -17,6 +17,11 @@ public struct DownloadText: Sendable {
         case .running(.receiving): "正在下载"
         case .running(.saving): "正在校验并入库"
         case .running(.confirming): "正在核对卡上原件"
+        case .running(.approving): "正在用蓝牙核对清单"
+        case .running(.switching): "等待切换网络"
+        case .running(.requesting): "正在向录音卡请求"
+        case .running(.closing): "正在关闭卡热点"
+        case .running(.confirmingAll): "正在核对整批原件"
         case .paused(let problem): problem.title
         case .stopping: "正在停止下载"
         case .finished(.completed): "下载完成"
@@ -26,7 +31,8 @@ public struct DownloadText: Sendable {
         }
     }
 
-    public func note(_ phase: DownloadPhase, saved: Int, unregistered: Int, total: Int) -> String {
+    public func note(_ phase: DownloadPhase, saved: Int, unregistered: Int, total: Int, mayHotspotBeOpen: Bool = false,
+                     canCloseHotspot: Bool = false) -> String {
         switch phase {
         case .idle: ""
         case .running(.recovering): "koe 正在检查上次保存在本机的录音，完成后会自动开始这次下载。"
@@ -35,12 +41,26 @@ public struct DownloadText: Sendable {
         case .running(.receiving): "请让录音卡留在附近。"
         case .running(.saving): "文件已经收完，正在本机检查、登记和整理。"
         case .running(.confirming): "录音已入库。确认原件仍在卡上之后，才会继续下一条。"
+        case .running(.approving): "Wi-Fi 快传前先读一遍卡上清单，确认没有变化，再请你确认是否切换网络。还没有开始传输。"
+        case .running(.switching): "请按弹出的窗口操作。还没有开始传输。"
+        case .running(.requesting): "热点开着时读不到卡上清单，原件要等热点关闭后统一核对。"
+        case .running(.closing): "已入库的录音不受影响。关闭后会用蓝牙核对卡上原件。"
+        case .running(.confirmingAll): confirmingAll(saved: saved, mayHotspotBeOpen: mayHotspotBeOpen)
+        case .paused(.hotspotNotClosed) where canCloseHotspot:
+            "已入库的录音不受影响。请先在网络切换的结果里重新检查，koe 会再请录音卡关闭一次。也可以直接核对卡上原件，但热点可能还开着。"
         case .paused(let problem): problem.note
         case .finished(.failed(let problem)): problem.noteBeforeStart
         case .stopping: "已入库的录音不受影响。"
         case .finished(.completed): "\(total) 条录音都在录音库中。"
         case .finished(.partial), .finished(.cancelled): summary(saved: saved, unregistered: unregistered, total: total)
         }
+    }
+
+    /// Also shown when nothing was saved, or when the card did not confirm the closing.
+    private func confirmingAll(saved: Int, mayHotspotBeOpen: Bool) -> String {
+        (saved > 0 ? "已入库的录音不受影响。" : "还没有录音入库。")
+            + (mayHotspotBeOpen ? "koe 已不再使用热点连接，但卡热点可能还开着。" : "koe 已不再使用热点连接。")
+            + (saved > 0 ? "正在用蓝牙读取清单，确认原件是否仍在卡上。" : "正在用蓝牙重新读取卡上清单。")
     }
 
     /// A complete file without its registration is neither in the library nor to be downloaded again.
@@ -69,6 +89,13 @@ public struct DownloadText: Sendable {
         case .idle, .finished: nil
         }
     }
+
+    /// Before anything is sent over Bluetooth instead. Names every recording it is about.
+    public func bluetoothQuestion(_ titles: [String]) -> String {
+        "将用蓝牙下载其余 \(titles.count) 条，没下载完的会从头下载。已入库的不会重传。只对这一批有效。\n\n" + titles.joined(separator: "\n")
+    }
+
+    public func savedOf(_ saved: Int, total: Int) -> String { "已入库 \(saved) 条，共 \(total) 条" }
 
     public func remaining(_ count: Int) -> String { "还剩 \(count) 条" }
 
@@ -99,6 +126,7 @@ public struct DownloadText: Sendable {
         case .saved: "已入库"
         case .alreadySaved: "录音库中已有"
         case .savedNotRegistered: "已保存、待登记"
+        case .unpublished: "已收完、待核对"
         case .failed: "没有下载完"
         case .cancelled: "已取消"
         case .skipped: "已跳过"
@@ -108,6 +136,7 @@ public struct DownloadText: Sendable {
     public func original(_ original: CardOriginal) -> String? {
         switch original {
         case .notChecked: nil
+        case .pending: "卡上原件待核对"
         case .present: "卡上原件仍在"
         case .absent: "卡上已找不到原录音"
         case .anomalous: "卡上原件状态异常"
@@ -156,6 +185,13 @@ extension DownloadProblem {
         case .originalAbsent: "卡上已找不到原录音"
         case .originalAnomalous: "卡上原件状态异常"
         case .originalUnknown: "卡上状态待确认"
+        case .wifiNotUsed: "没有切换网络"
+        case .wifiStopped: "还有录音没有下载"
+        case .approvalExpired: "核对已过期"
+        case .hotspotLost: "卡热点提前关闭"
+        case .notTheCard: "对方不是录音卡"
+        case .hotspotNotClosed: "不能确认卡热点已关闭"
+        case .unpublished: "文件已收完、待核对"
         }
     }
 
@@ -182,6 +218,13 @@ extension DownloadProblem {
         case .originalAbsent: "录音已入库，本机文件不受影响。有录音下载后不在卡上清单里，原因还不能确定。已停止后面的下载。"
         case .originalAnomalous: "录音已入库，本机文件不受影响。有录音下载后还在卡上，再次读取时却不见了。已停止后面的下载，请先检查录音卡。"
         case .originalUnknown: "录音已入库，本机文件不受影响。没能读完卡上清单，或没能记下核对结果，所以还不能确定原件是否仍在。确认之前不会下载后面的录音。"
+        case .wifiNotUsed: "这次没有开始传输，网络没有改变。可以再试一次 Wi-Fi 快传，也可以改用蓝牙。"
+        case .wifiStopped: "Wi-Fi 快传已停止。已入库的录音不受影响。koe 不会自己改用蓝牙，请选择怎样下载其余录音。"
+        case .approvalExpired: "这不是传输中断。从核对清单到打开热点间隔太久，卡上可能已有变化，所以没有开始传输。请重新核对，再切换一次。"
+        case .hotspotLost: "录音卡自己关闭了热点，或者和它的蓝牙连接断开了。已入库的录音不受影响，没传完的部分不会使用。"
+        case .notTheCard: "连上的设备没有按录音卡的方式回应，所以没有保存任何内容。请在 Wi-Fi 菜单里核对热点名称，再试一次。"
+        case .hotspotNotClosed: "已入库的录音不受影响。koe 现在无法关闭卡热点，请自己确认它已关闭。也可以直接核对卡上原件，但热点可能还开着。"
+        case .unpublished: "文件已经收完，但没能确认放进录音库，所以不算入库。它会保留在本机，koe 不会自动补上。可以跳过它，继续处理其余录音。"
         }
     }
 
@@ -207,6 +250,8 @@ extension DownloadAction {
         case .finishSaving: "重试收尾"
         case .checkCard: "再核对一次"
         case .showFolder: "在访达中显示"
+        case .useWiFi: "重新核对并用 Wi-Fi 快传"
+        case .useBluetooth: "改用蓝牙下载…"
         }
     }
 }

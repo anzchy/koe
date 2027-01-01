@@ -70,6 +70,9 @@ final class SystemWiFi: WiFiControl {
 
     func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
 
+    /// 包含电脑睡眠的时间，不受修改系统时间影响。
+    func uptime() -> Double { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
+
     /// 只确认 TCP 能建立，随即断开，不发送数据。
     func cardPort() -> PortResult {
         let parameters = NWParameters.tcp
