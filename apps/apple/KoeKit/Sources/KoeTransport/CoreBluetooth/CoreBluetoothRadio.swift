@@ -39,8 +39,21 @@ private final class NativeConnection: BluetoothConnection, Sendable {
     func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart {
         try await driver.download(generation, request: request, onSubmitted: onSubmitted)
     }
+    func hotspotLink() async throws -> any HotspotLink {
+        NativeHotspotLink(generation: generation, driver: driver, stream: try await driver.beginHotspot(generation))
+    }
     func notices() async -> AsyncStream<BluetoothNotice> { stream }
     func close() async { await driver.close(generation) }
+}
+
+private struct NativeHotspotLink: HotspotLink {
+    let generation: UUID
+    let driver: BluetoothDriver
+    let stream: AsyncThrowingStream<HotspotReply, Error>
+    func replies() async throws -> AsyncThrowingStream<HotspotReply, Error> { stream }
+    func write(command: UInt16, body: Data, submission: UUID) async throws -> SendOutcome {
+        try await driver.writeHotspot(generation, command: command, body: body, submission: submission)
+    }
 }
 
 private final class PeripheralDelegate: NSObject, CBPeripheralDelegate {
@@ -78,6 +91,7 @@ private final class NativeState: BluetoothOwnedConnection {
     var usedWindow = false
     var downloadReceiver: BluetoothDownloadReceiver?
     var downloadClosing = false
+    var hotspotReceiver: BluetoothHotspotReceiver?
     var closing = false
     var closers: [CheckedContinuation<Void, Never>] {
         get { pending.closers } set { pending.closers = newValue }
@@ -440,6 +454,33 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
             } }
         } onCancel: { cancellation.cancel(); self.queue.async { if let state = self.current(generation) { self.fail(state, CancellationError()) } } }
     }
+    func beginHotspot(_ generation: UUID) async throws -> AsyncThrowingStream<HotspotReply, Error> {
+        try await withCheckedThrowingContinuation { c in queue.async {
+            guard let state = self.current(generation), state.acquisition == nil,
+                  state.channels.count == 4, state.subscribed == ["9002", "9102"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
+            guard state.authenticationReplies == 4 else { c.resume(throwing: BluetoothFailure.invalidAuthentication); return }
+            guard !state.usedWindow, !state.awaitingAuthentication, state.authentication == nil, state.reader == nil,
+                  state.windowReply == nil, state.pending.download == nil else { c.resume(throwing: BluetoothFailure.busy); return }
+            do { state.hotspotReceiver = try state.control.takeHotspot() }
+            catch { c.resume(throwing: error); return }
+            let pair = AsyncThrowingStream<HotspotReply, Error>.makeStream(bufferingPolicy: .bufferingNewest(8))
+            state.pending.hotspot = pair.continuation; state.usedWindow = true
+            c.resume(returning: pair.stream)
+        } }
+    }
+    // Unlike the other operations, a cancelled caller does NOT retire the
+    // connection: it is still needed to switch the hotspot off.
+    func writeHotspot(_ generation: UUID, command: UInt16, body: Data, submission: UUID) async throws -> SendOutcome {
+        let encoded = try HotspotCommandPolicy.encoded(command: command, body: body)
+        return try await withCheckedThrowingContinuation { c in queue.async {
+            guard let state = self.current(generation), state.hotspotReceiver != nil,
+                  let char = state.channels["9101"] else { c.resume(throwing: BluetoothFailure.disconnected); return }
+            guard state.peripheral.canSendWriteWithoutResponse else { c.resume(returning: .notSent); return }
+            state.hotspotReceiver?.submitted(submission)
+            state.peripheral.writeValue(encoded, for: char, type: .withoutResponse)
+            c.resume(returning: .sent)
+        } }
+    }
     private func finishDownloadClose(_ state: NativeState) {
         guard !state.closing else { return }
         state.closing = true; state.downloadClosing = true
@@ -483,6 +524,10 @@ private final class BluetoothDriver: NSObject, CBCentralManagerDelegate, @unchec
                     state.downloadReceiver = receiver
                     for frame in frames { state.pending.download?.yield(.packet(generation: generation, attempt: receiver.request.attempt, bytes: frame)) }
                     if receiver.completed { self.finishDownloadClose(state) }
+                } else if var receiver = state.hotspotReceiver {
+                    let replies = try receiver.append(BluetoothPacket(generation: generation, bytes: bytes))
+                    state.hotspotReceiver = receiver
+                    for reply in replies { state.pending.hotspot?.yield(reply) }
                 } else { try state.control.append(BluetoothPacket(generation: generation, bytes: bytes)) }
             } catch { fail(state, error) }
         } else { fail(state, BluetoothFailure.staleGeneration) }
