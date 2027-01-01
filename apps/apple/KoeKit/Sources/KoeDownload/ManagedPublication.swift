@@ -79,6 +79,10 @@ public struct ManagedPhysicalPublication: Sendable {
 }
 public enum ManagedPublicationWriteFailure: Error, Sendable { case physicalSaved(ManagedPhysicalPublication) }
 
+// Internal test seam for the capacity check. Nil, the default, uses the volume's
+// own figure; a value can only lower that figure, never admit a download.
+enum ManagedCapacityTesting { @TaskLocal static var availableBytes: UInt64? }
+
 // Independent immutable parent FD; identity validation supplied by Store never
 // exports its lease/queue/FD. All mutations use *at on THIS descriptor, not URLs.
 public final class ManagedPublicationDirectory: @unchecked Sendable {
@@ -119,7 +123,8 @@ public final class ManagedPublicationDirectory: @unchecked Sendable {
         try validateNow()
         var info = statfs()
         guard fstatfs(fd, &info) == 0, let blocks = UInt64(exactly: info.f_bavail), let size = UInt64(exactly: info.f_bsize) else { throw DownloadIssue.storageFailure }
-        let (available, overflow) = blocks.multipliedReportingOverflow(by: size)
+        let (actual, overflow) = blocks.multipliedReportingOverflow(by: size)
+        let available = min(actual, ManagedCapacityTesting.availableBytes ?? actual)
         // Conservative reserve for library state writes, not a guarantee of actual capacity.
         let (required, requiredOverflow) = bytes.addingReportingOverflow(DownloadStorageAllowance.stateWriteBytes)
         guard !overflow, !requiredOverflow, available >= required else { throw DownloadIssue.storageFailure }

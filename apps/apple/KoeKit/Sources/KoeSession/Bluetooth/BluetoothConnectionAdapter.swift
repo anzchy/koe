@@ -159,7 +159,7 @@ import KoeTransport
         events.continuation.finish()
         await owned?.close()
     }
-    public func read(session: SessionContext, command: UInt16, body: Data) async throws -> [Data] {
+    public func read(session: SessionContext, command: UInt16, body: Data, until isComplete: BluetoothWindowCheck? = nil) async throws -> [Data] {
         try Task.checkCancellation()
         try ReadOnlyCommandPolicy.validate(command: command, body: body)
         guard session.generation == generation, !closed, !reading else { throw ConnectionIssue.notReady }
@@ -201,11 +201,18 @@ import KoeTransport
             guard !closed, physical?.generation == next.generation else { throw ConnectionIssue.staleReply }
             readDiagnosticPhase = command == 0x42 ? .readCountWindow : command == 0x43 ? .readListWindow : .readStatusWindow
             observe()
-            let result = try await next.readOnlyWindow(command: command, body: body)
+            let result = try await next.readOnlyWindow(command: command, body: body, until: isComplete)
             try Task.checkCancellation()
             guard !closed, physical?.generation == next.generation else { throw ConnectionIssue.staleReply }
+            if result.endedEarly {
+                // The card may still be sending. Detach the observer first: this planned
+                // disconnect must not end the logical session.
+                watcher?.cancel(); watcher = nil; physical = nil
+                await next.close()
+                guard !closed else { throw ConnectionIssue.staleReply }
+            }
             readFailures.succeeded(diagnosticOperation)
-            return result
+            return result.replies
         } catch {
             // Capture before the coordinator compresses this into interrupted.
             // A physical-notice fallback outranks cancellation from UI cleanup.

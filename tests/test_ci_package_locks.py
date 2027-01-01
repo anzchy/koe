@@ -73,7 +73,7 @@ class PackageLockTests(unittest.TestCase):
     def test_koe_app_declares_only_the_kit_products_it_needs(self):
         manifest=(ROOT/'apps/apple/KoeApp/Package.swift').read_text()
         self.assertEqual(re.findall(r'\.package\(([^)]*)\)',manifest),['path: "../KoeKit"'])
-        self.assertEqual(sorted(re.findall(r'\.product\(name: "(\w+)", package: "KoeKit"\)',manifest)),['KoeDownload','KoeSession','KoeStore'])
+        self.assertEqual(sorted(re.findall(r'\.product\(name: "(\w+)", package: "KoeKit"\)',manifest)),['KoeDownload','KoeSession','KoeStore','KoeTransport'])
 
     def test_missing_version_revision_provider_extra_and_branch_pins_fail(self):
         with tempfile.TemporaryDirectory() as temp:

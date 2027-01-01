@@ -11,6 +11,8 @@ from verify_package_locks import production_packages,verify_production_locks,ver
 
 # Text carried by every demo recording; a Release app must not contain it.
 DEMO_MARKER=b"koe-demo-content-synthetic-only"
+# The Debug-only launch option for trying the real keychain.
+KEYCHAIN_CHECK_OPTION=b"--keychain-check="
 
 def command(name,argv,count=None):return dict(name=name,argv=argv,count=count)
 
@@ -155,7 +157,9 @@ def build_koe_app(repo,logs,run,probe_build):
     contents=logs/"derived/Build/Products/Release/koe.app/Contents"
     with (contents/"Info.plist").open("rb") as stream:info=plistlib.load(stream)
     if info.get("CFBundleIdentifier")!="com.anzchy.koe":raise ValueError("koe_app_identity_differs")
-    if DEMO_MARKER in (contents/"MacOS/koe").read_bytes():raise ValueError("koe_app_contains_demo_content")
+    binary=(contents/"MacOS/koe").read_bytes()
+    if DEMO_MARKER in binary:raise ValueError("koe_app_contains_demo_content")
+    if KEYCHAIN_CHECK_OPTION in binary:raise ValueError("koe_app_contains_keychain_check")
 
 def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
     repo=Path(plan["repo"]);out={k:v for k,v in plan.items() if k!="checks"};out["checks"]=[]
