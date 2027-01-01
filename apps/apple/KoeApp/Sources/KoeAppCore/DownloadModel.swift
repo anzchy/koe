@@ -130,7 +130,9 @@ import Observation
             await finish(.completed)
             return
         } catch {
-            await finish(.failed(Self.problem(beforeStart: error, isConnected: card?.holds(connection) == true)))
+            // While stopping, the connection is closed on purpose.
+            let isConnected = isStopping ? card?.holds(connection) == true : await card?.stillHolds(connection) == true
+            await finish(.failed(Self.problem(beforeStart: error, isConnected: isConnected)))
             return
         }
         // From here on KoeKit closes the card's session itself. Until here a lost
