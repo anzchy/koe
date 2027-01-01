@@ -7,7 +7,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[4]/"tools/ci"))
 from prepare_pr46_host import build_host as build_pr46_host, applicable as pr46_applicable, HostPreparationFailure
 from verify_swift_execution import verify_execution
 from native_package_graph import native_requires_grdb,verify_native_lock
-from verify_package_locks import verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
+from verify_package_locks import production_packages,verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
 
 # Text carried by every demo recording; a Release app must not contain it.
 DEMO_MARKER=b"koe-demo-content-synthetic-only"
@@ -83,7 +83,7 @@ def swift_locations(logs):
 
 def prepare_production(repo,logs,run):
     if not verify_production_locks(repo):return
-    for package in ("KoeKit","KoeCLI","KoeProbe"):
+    for package in production_packages(repo):
         argv=["swift","package","--package-path",str(repo/"apps/apple"/package),*swift_locations(logs),"resolve"]
         try:process=run(argv,cwd=repo)
         except (OSError,subprocess.SubprocessError):raise PackageLockFailure("PRODUCTION_PACKAGE_PREPARATION_FAILED") from None
@@ -140,7 +140,10 @@ def build_native(repo,logs,run):
     if not isinstance(value,str) or not value.strip() or not info.get("CFBundleIdentifier"):raise ValueError("bundle_declaration_missing")
     with (repo/"apps/apple/KoeProbe/Info.plist").open("rb") as stream:expected=plistlib.load(stream)
     if value!=expected.get("NSBluetoothAlwaysUsageDescription"):raise ValueError("bundle_declaration_differs_from_source")
-    if koe_app:build_koe_app(repo,logs,run,build)
+    if koe_app:
+        build_koe_app(repo,logs,run,build)
+        verify_native_lock(project/"KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",required)
+        verify_production_locks(repo)
     return build,logs/"app-1.log"
 
 def build_koe_app(repo,logs,run,probe_build):

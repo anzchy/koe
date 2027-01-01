@@ -9,6 +9,8 @@
 | `Sources/KoeAppUI` | 窗口、页面和样式 |
 | `Tests/` | `KoeAppTests` |
 
+App 沙盒保持关闭，因为后续切换网络需要它。
+
 ## 设计值
 
 颜色、字号、间距只在 `contracts/design-tokens.json` 中修改，然后运行：

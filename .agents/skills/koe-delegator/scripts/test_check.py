@@ -192,6 +192,7 @@ class Checks(unittest.TestCase):
     def native_metadata(repo,consumes_store=True):
         return {
             'KoeProbe':dict(name='KoeProbe',dependencies=[{'fileSystem':[dict(identity='koekit',path=str(repo/'apps/apple/KoeKit'))]}],products=[dict(name='KoeProbeCore',targets=['KoeProbeCore'])],targets=[dict(name='KoeProbeCore',type='regular',dependencies=[{'product':[p,'KoeKit',None,None]} for p in (['KoeDownload','KoeStore'] if consumes_store else ['KoeDownload'])])]),
+            'KoeApp':dict(name='KoeApp',dependencies=[{'fileSystem':[dict(identity='koekit',path=str(repo/'apps/apple/KoeKit'))]}],products=[dict(name='KoeAppUI',targets=['KoeAppUI'])],targets=[dict(name='KoeAppUI',type='regular',dependencies=[{'product':['KoeStore','KoeKit',None,None]}])]),
             'KoeKit':dict(name='KoeKit',dependencies=[{'sourceControl':[dict(identity='grdb.swift',location={'remote':[{'urlString':'https://github.com/groue/GRDB.swift.git'}]},requirement={'exact':['7.12.1']})]}],products=[dict(name=p,targets=[p]) for p in ['KoeDownload','KoeStore']],targets=[dict(name='KoeDownload',type='regular',dependencies=[]),dict(name='KoeStore',type='regular',dependencies=[{'byName':['KoeDownload',None]},{'product':['GRDB','GRDB.swift',None,None]}])])}
 
     def native_metadata_reply(self,argv,repo,descriptions=None,unknown=False):
@@ -199,6 +200,11 @@ class Checks(unittest.TestCase):
             objects={'main':dict(isa='PBXProject',targets=['target'],packageReferences=['package']), 'target':dict(isa='PBXNativeTarget',name='KoeProbe',productType='com.apple.product-type.application',packageProductDependencies=['product']),
                      'product':dict(isa='XCSwiftPackageProductDependency',productName='KoeProbeCore',package='package'),
                      'package':dict(isa='XCLocalSwiftPackageReference',relativePath=str(repo/'apps/apple/KoeProbe'))}
+            if (repo/'apps/apple/KoeApp').is_dir():
+                objects['main']['targets'].append('koe');objects['main']['packageReferences'].append('koe-package')
+                objects.update({'koe':dict(isa='PBXNativeTarget',name='Koe',productType='com.apple.product-type.application',packageProductDependencies=['koe-product']),
+                     'koe-product':dict(isa='XCSwiftPackageProductDependency',productName='KoeAppUI',package='koe-package'),
+                     'koe-package':dict(isa='XCLocalSwiftPackageReference',relativePath=str(repo/'apps/apple/KoeApp'))})
             return subprocess.CompletedProcess(argv,0,json.dumps(dict(rootObject='main',objects=objects)),'')
         if argv[:2]==['swift','package'] and 'dump-package' in argv:
             descriptions=descriptions if descriptions is not None else self.native_metadata(repo)
@@ -383,8 +389,9 @@ class Checks(unittest.TestCase):
         self.production_fixture(repo)
         package=repo/"apps/apple/KoeApp";package.mkdir()
         (package/"Package.swift").write_text("// synthetic")
+        (package/"Package.resolved").write_text((repo/"apps/apple/KoeProbe/Package.resolved").read_text())
 
-    def koe_app_run(self,repo,logs,calls,*,binary=b"synthetic",identifier="com.anzchy.koe",failure=False):
+    def koe_app_run(self,repo,logs,calls,*,binary=b"synthetic",identifier="com.anzchy.koe",failure=False,drift=None):
         import plistlib
         base=self.strict_native_run(repo,logs,calls)
         def run(argv,**kwargs):
@@ -394,6 +401,9 @@ class Checks(unittest.TestCase):
                 contents=logs/"derived/Build/Products/Release/koe.app/Contents";(contents/"MacOS").mkdir(parents=True)
                 (contents/"Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=identifier)))
                 (contents/"MacOS/koe").write_bytes(binary)
+                if drift:
+                    lock=dict(project=logs/"project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",source=repo/"apps/apple/KoeApp/Package.resolved")[drift]
+                    lock.write_text(lock.read_text().replace("7.12.1","7.12.2"))
                 return subprocess.CompletedProcess(argv,0,"","")
             return base(argv,**kwargs)
         return run
@@ -415,6 +425,29 @@ class Checks(unittest.TestCase):
             with self.subTest(case=sorted(case)),tempfile.TemporaryDirectory() as temp:
                 repo=Path(temp);self.koe_app_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True)
                 with self.assertRaises(ValueError):build_native(repo,logs,self.koe_app_run(repo,logs,[],**case))
+
+    def test_koe_build_that_changes_a_lock_is_rejected(self):
+        from check import build_native
+        for drift in ("project","source"):
+            with self.subTest(drift=drift),tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);self.koe_app_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError,"PACKAGE_LOCK_PIN_MISMATCH"):build_native(repo,logs,self.koe_app_run(repo,logs,[],drift=drift))
+
+    def test_koe_app_is_resolved_and_its_lock_checked_during_preparation(self):
+        from check import prepare_production
+        for fault in (None,"missing","drift"):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);self.koe_app_fixture(repo);logs=repo/"logs";logs.mkdir();resolved=[]
+                lock=repo/"apps/apple/KoeApp/Package.resolved"
+                if fault=="missing":lock.unlink()
+                def run(argv,**kwargs):
+                    resolved.append(Path(argv[argv.index("--package-path")+1]).name)
+                    if fault=="drift" and resolved[-1]=="KoeApp":lock.write_text(lock.read_text().replace("7.12.1","7.12.2"))
+                    return subprocess.CompletedProcess(argv,0,"","")
+                if fault:
+                    with self.assertRaisesRegex(ValueError,"PACKAGE_LOCK_"):prepare_production(repo,logs,run)
+                else:prepare_production(repo,logs,run)
+                self.assertEqual(resolved,[] if fault=="missing" else ["KoeKit","KoeCLI","KoeProbe","KoeApp"])
 
     def test_release_check_looks_for_the_marker_the_demo_really_carries(self):
         from check import DEMO_MARKER

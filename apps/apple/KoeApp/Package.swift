@@ -2,13 +2,18 @@
 import PackageDescription
 
 // KoeAppCore holds state and wording without SwiftUI, so it is testable on its
-// own. KoeKit is added here by the first ticket that calls it.
+// own. It is also the only target that talks to KoeKit.
 let package = Package(
     name: "KoeApp",
     platforms: [.macOS("26.0")],
     products: [.library(name: "KoeAppUI", targets: ["KoeAppUI", "KoeAppCore"])],
+    dependencies: [.package(path: "../KoeKit")],
     targets: [
-        .target(name: "KoeAppCore"),
+        .target(name: "KoeAppCore", dependencies: [
+            .product(name: "KoeSession", package: "KoeKit"),
+            .product(name: "KoeDownload", package: "KoeKit"),
+            .product(name: "KoeStore", package: "KoeKit")
+        ]),
         .target(name: "KoeAppUI", dependencies: ["KoeAppCore"]),
         .testTarget(name: "KoeAppTests", dependencies: ["KoeAppCore", "KoeAppUI"], path: "Tests")
     ],
