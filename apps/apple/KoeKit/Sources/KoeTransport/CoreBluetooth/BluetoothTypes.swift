@@ -151,6 +151,16 @@ public struct BluetoothPacket: Sendable {
     public let bytes: Data
     public init(generation: UUID, bytes: Data) { self.generation = generation; self.bytes = bytes }
 }
+// Asked with every whole reply frame received so far. It runs on the transport's own
+// queue, so it must only compute; true means that nothing more is expected.
+public typealias BluetoothWindowCheck = @Sendable ([Data]) -> Bool
+public struct BluetoothWindowReply: Equatable, Sendable {
+    public let replies: [Data]
+    // The check ended the window before its time. The card may still be sending, so
+    // the caller must close the connection now.
+    public let endedEarly: Bool
+    public init(replies: [Data], endedEarly: Bool) { self.replies = replies; self.endedEarly = endedEarly }
+}
 public protocol BluetoothConnection: Sendable {
     var generation: UUID { get }
     func writeAuthentication(_ bytes: Data) async throws -> SendOutcome
@@ -158,6 +168,9 @@ public protocol BluetoothConnection: Sendable {
     // One control response window per physical connection. No protocol terminal
     // marker is known: collect the entire fixed window, never a silence timeout.
     func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data]
+    // The same window, which may also end as soon as the requester's check accepts the
+    // replies. Without a check, or while it refuses, the whole window is collected.
+    func readOnlyWindow(command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?) async throws -> BluetoothWindowReply
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart
     // Called only after the command has actually been submitted by this
     // transport, never for preflight/authentication/not-sent failures.
@@ -168,6 +181,10 @@ public protocol BluetoothConnection: Sendable {
     func close() async
 }
 public extension BluetoothConnection {
+    // An implementation that cannot end early keeps its whole window.
+    func readOnlyWindow(command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?) async throws -> BluetoothWindowReply {
+        BluetoothWindowReply(replies: try await readOnlyWindow(command: command, body: body), endedEarly: false)
+    }
     // Compatibility does NOT invent a marker for an old implementation.
     func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart { try await download(request) }
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart { throw TransportFailure.forbiddenCommand }
@@ -235,6 +252,10 @@ struct BluetoothControlReceiver: Sendable {
             }
         } catch { failure = error; throw error }
     }
+    // Nil inside a frame: its rest may still contradict the replies.
+    var settledReplies: [Data]? {
+        failure == nil && command != nil && !decoder.hasPartialFrame && !responses.isEmpty ? responses : nil
+    }
     mutating func finishWindow(windowEnded: Bool) throws -> [Data] {
         if let failure { throw failure }
         guard windowEnded, command != nil else { throw BluetoothFailure.incompleteWindow }
@@ -288,7 +309,7 @@ final class BluetoothConnectionWaiters {
     let notices = AsyncStream<BluetoothNotice>.makeStream(bufferingPolicy: .bufferingNewest(8))
     var acquisition: CheckedContinuation<any BluetoothConnection, any Error>?
     var reader: CheckedContinuation<BluetoothPacket, any Error>?
-    var window: CheckedContinuation<[Data], any Error>?
+    var window: CheckedContinuation<BluetoothWindowReply, any Error>?
     var closers: [CheckedContinuation<Void, Never>] = []
     var download: AsyncThrowingStream<BluetoothDownloadEvent, Error>.Continuation?
     var hotspot: AsyncThrowingStream<HotspotReply, Error>.Continuation?
@@ -303,6 +324,45 @@ final class BluetoothConnectionWaiters {
         failOperations(error)
         notices.continuation.yield(notice); notices.continuation.finish()
         let waiting = closers; closers.removeAll(); for c in waiting { c.resume() }
+    }
+}
+// The one control window of a physical connection, without CoreBluetooth or a clock:
+// the driver calls it on its queue, and offline tests call it in virtual time. Every
+// path takes `pending.window` before resuming it, so the first event settles the waiter.
+final class BluetoothWindowReader {
+    static let limitSeconds = 3.0
+    let pending: BluetoothConnectionWaiters
+    var control: BluetoothControlReceiver
+    private var isComplete: BluetoothWindowCheck?
+    private var endedEarly = false
+    init(generation: UUID, pending: BluetoothConnectionWaiters = BluetoothConnectionWaiters()) {
+        self.pending = pending; control = BluetoothControlReceiver(generation: generation)
+    }
+    func begin(command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?,
+               reply: CheckedContinuation<BluetoothWindowReply, any Error>) throws {
+        try control.beginWindow(command: command, body: body)
+        self.isComplete = isComplete; pending.window = reply
+    }
+    // The whole notification is checked first, so a contradiction inside it still counts.
+    func append(_ packet: BluetoothPacket) throws {
+        // The answer was accepted and the caller is closing this connection. Late bytes
+        // belong to no request: they are dropped, not checked.
+        guard !endedEarly else { return }
+        try control.append(packet)
+        guard let isComplete, pending.window != nil, let settled = control.settledReplies, isComplete(settled) else { return }
+        let replies = try control.finishWindow(windowEnded: true)
+        endedEarly = true
+        settle(.success(BluetoothWindowReply(replies: replies, endedEarly: true)))
+    }
+    // The end of the full window. Nothing is left to do after any earlier end.
+    func expire() throws {
+        guard pending.window != nil else { return }
+        do { settle(.success(BluetoothWindowReply(replies: try control.finishWindow(windowEnded: true), endedEarly: false))) }
+        catch { settle(.failure(error)); throw error }
+    }
+    private func settle(_ result: Result<BluetoothWindowReply, any Error>) {
+        let window = pending.window; pending.window = nil; isComplete = nil
+        window?.resume(with: result)
     }
 }
 protocol BluetoothOwnedConnection: AnyObject {
