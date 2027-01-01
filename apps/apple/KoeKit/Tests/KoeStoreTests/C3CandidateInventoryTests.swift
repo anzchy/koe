@@ -63,36 +63,27 @@ private struct C3ReaderRequest: Encodable {
     let recordingID: RecordingID
     let operationID: OperationID
 }
-private struct C3ReaderReply: Decodable {
+private struct C3ReaderReply: Decodable, Sendable {
     let status: String
     let issue: StoreIssue?
     let record: RegisteredRecording?
 }
-private func c3ReadInIndependentProcess(_ fixture: C1Fixture) throws -> (Int32, C3ReaderReply) {
+private func c3ReadInIndependentProcess(_ fixture: C1Fixture, isolation: isolated (any Actor)? = #isolation) async throws -> (Int32, C3ReaderReply) {
+    defer { withExtendedLifetime(fixture) {} }
     guard FileManager.default.isExecutableFile(atPath: fixture.executable.path) else { throw C3FixtureIssue.helperNotBuilt }
     let input = fixture.sandbox.appendingPathComponent("c3-query.json")
     let output = fixture.sandbox.appendingPathComponent("c3-reply.json")
     let request = C3ReaderRequest(root: fixture.root, registration: fixture.registration,
                                  recordingID: fixture.registration.recordingID, operationID: fixture.registration.operationID)
-    try JSONEncoder().encode(request).write(to: input, options: .withoutOverwriting)
-    let child = Process(), out = Pipe(), errors = Pipe(), done = DispatchSemaphore(value: 0)
-    child.executableURL = fixture.executable
-    child.arguments = ["--store-test-v1", fixture.sandbox.path, input.path, output.path]
-    child.standardOutput = out; child.standardError = errors
-    child.terminationHandler = { _ in done.signal() }
-    try child.run()
-    try out.fileHandleForWriting.close(); try errors.fileHandleForWriting.close()
-    guard done.wait(timeout: .now() + 5) == .success else {
-        if child.isRunning { Darwin.kill(child.processIdentifier, SIGKILL) }
-        throw C3FixtureIssue.helperDeadline
-    }
-    // The fixed helper emits bounded diagnostics. Do not print raw output/path.
-    _ = out.fileHandleForReading.readDataToEndOfFile()
-    _ = errors.fileHandleForReading.readDataToEndOfFile()
-    return (child.terminationStatus, try JSONDecoder().decode(C3ReaderReply.self, from: Data(contentsOf: output)))
+    let launch = C3ChildLaunch(executable: fixture.executable, sandbox: fixture.sandbox, request: input,
+        response: output, requestData: try JSONEncoder().encode(request))
+    let child: C3ChildObservation
+    do { child = try await StoreTestBlocking.run { try C3ChildProcessSupport.runBlocking(launch) } }
+    catch C3ChildProcessIssue.deadline(ready: _, ending: _) { throw C3FixtureIssue.helperDeadline }
+    return (child.terminationStatus, try JSONDecoder().decode(C3ReaderReply.self, from: child.response))
 }
 
-@Suite struct C3CandidateInventoryTests {
+@Suite(.storeExecutor) struct C3CandidateInventoryTests {
     @Test func emptyPersistentTargetMayProceedThroughPrepareSelection() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let entry = c3Entry(fixture.registration.source), session = c3Session(fixture.registration.source.verifiedSerial)
@@ -212,7 +203,7 @@ private func c3ReadInIndependentProcess(_ fixture: C1Fixture) throws -> (Int32, 
         try await c3Register(fixture, in: library)
         let first = try #require(try await library.recording(fixture.registration.recordingID))
         await library.close()
-        let (exit, reply) = try c3ReadInIndependentProcess(fixture)
+        let (exit, reply) = try await c3ReadInIndependentProcess(fixture)
         #expect(exit == 0 && reply.status == "found" && reply.issue == nil)
         #expect(reply.record == first)
         #expect(reply.record?.registration.recordingID == fixture.registration.recordingID)

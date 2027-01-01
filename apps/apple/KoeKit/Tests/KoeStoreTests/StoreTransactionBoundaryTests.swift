@@ -6,27 +6,25 @@ import Testing
 @testable import KoeStore
 
 private enum C1SQLHarnessIssue: Error { case sqliteToolUnavailable, launchFailure, deadline }
-private struct C1SQLResult: Sendable { let code: Int32; let output: Data; let busy: Bool }
-private func c1SQL(_ database: URL, _ statement: String) throws -> C1SQLResult {
+private struct C1SQLResult: Sendable { let code: Int32; let output: Data; let busy: Bool; let workerWasMainThread: Bool }
+private func c1SQL(_ database: URL, _ statement: String) async throws -> C1SQLResult {
+    let result = try await StoreTestBlocking.run { try c1SQLBlocking(database, statement) }
+    print("STORE_PARENT_SQL_RETURN workerMain=\(result.workerWasMainThread) joined=true eof=true")
+    return result
+}
+// Exact exception: actualGRDBTransactionKeepsSecondProcessBusyBeforeAndAfterValidation's
+// synchronous registration observer, restricted to its two final-validation events.
+private func c1SQLBlocking(_ database: URL, _ statement: String) throws -> C1SQLResult {
     let tool = URL(fileURLWithPath: "/usr/bin/sqlite3")
     guard FileManager.default.isExecutableFile(atPath: tool.path) else { throw C1SQLHarnessIssue.sqliteToolUnavailable }
-    let process = Process(), output = Pipe(), errors = Pipe(), finished = DispatchSemaphore(value: 0)
-    process.executableURL = tool
-    process.arguments = ["-batch", "-noheader", database.path, statement]
-    process.standardOutput = output; process.standardError = errors
-    process.terminationHandler = { _ in finished.signal() }
-    do { try process.run(); try output.fileHandleForWriting.close(); try errors.fileHandleForWriting.close() }
-    catch { throw C1SQLHarnessIssue.launchFailure }
-    guard finished.wait(timeout: .now() + 5) == .success else {
-        if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
-        throw C1SQLHarnessIssue.deadline
-    }
-    let bytes = output.fileHandleForReading.readDataToEndOfFile()
-    let error = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let sandbox = database.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let observed = try StoreParentProcessSupport.runBlocking(.init(executable: tool,
+        arguments: ["-batch", "-noheader", database.path, statement], sandbox: sandbox, seconds: 5))
+    let error = String(decoding: observed.stderr, as: UTF8.self)
     // A single BEGIN preserves the original BUSY error. Process exit closes
     // SQLite and releases an acquired, no-write transaction before returning.
-    let busy = process.terminationStatus != 0 && error.contains("database is locked")
-    return C1SQLResult(code: process.terminationStatus, output: bytes, busy: busy) // no raw path/SQL error is logged
+    let busy = observed.status != 0 && error.contains("database is locked")
+    return C1SQLResult(code: observed.status, output: observed.stdout, busy: busy, workerWasMainThread: observed.workerWasMainThread)
 }
 private final class C1ObservedBoundaries: @unchecked Sendable {
     private let lock = NSLock()
@@ -39,14 +37,14 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
     }
 }
 
-@Suite struct KoeStoreTransactionBoundaryTests {
+@Suite(.storeExecutor) struct KoeStoreTransactionBoundaryTests {
     @Test func actualGRDBTransactionKeepsSecondProcessBusyBeforeAndAfterValidation() async throws {
         let fixture = try C1Fixture()
         let library = try await KoeLibrary.open(.createNew(fixture.root))
         do {
             try fixture.bytes.write(to: fixture.root.location.appendingPathComponent(fixture.registration.copy.relativePath.value), options: .withoutOverwriting)
             let database = LibraryLayout(root: fixture.root).databaseLocation, observed = C1ObservedBoundaries()
-            let idle = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
+            let idle = try await c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
             let validControl = idle.code == 0 || idle.busy
             #expect(validControl) // some platform VFSes also retain locks while idle
             print("C1_F2 idle=" + (idle.busy ? "busy" : (idle.code == 0 ? "available" : "setup_failure")))
@@ -54,7 +52,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
                 guard event == .transactionBeforeFinalValidation || event == .transactionAfterFinalValidation else { return }
                 // Real KoeStore/GRDB transaction has inserted rows. Raw SQLite
                 // child deliberately does not take the app's writer.lock.
-                let result = try? c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
+                let result = try? c1SQLBlocking(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;")
                 observed.append(event, result?.busy == true ? 1 : (result?.code == 0 ? 0 : -999))
             }
             let registered = try await library.registerCompleteCopy(fixture.registration)
@@ -71,7 +69,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
             let committed = try await library.registration(for: fixture.registration.operationID) == registered
             #expect(committed)
             await library.close()
-            let released = try c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;").code == 0
+            let released = try await c1SQL(database, "PRAGMA busy_timeout=0; BEGIN IMMEDIATE;").code == 0
             #expect(released)
             // A pass is useful NOT_REPRODUCED evidence for F2 on this exact VFS,
             // not permission to claim the static POSIX argument was reproduced.
@@ -141,7 +139,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
                 await #expect(throws: StoreIssue.operationConflict) { try await reopened.registerMigrations([fourth]) }
                 await reopened.close()
             } catch { await reopened.close(); throw error }
-            let version = try c1SQL(LibraryLayout(root: fixture.root).databaseLocation, "PRAGMA user_version;")
+            let version = try await c1SQL(LibraryLayout(root: fixture.root).databaseLocation, "PRAGMA user_version;")
             let remainsRealV1 = version.code == 0 && String(decoding: version.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
             #expect(remainsRealV1) // declarations are not an invented applied v2
         } catch { await library.close(); throw error }
@@ -155,7 +153,7 @@ private final class C1ObservedBoundaries: @unchecked Sendable {
         _ = try await library.registerCompleteCopy(fixture.registration)
         await library.close()
         let database = LibraryLayout(root: fixture.root).databaseLocation
-        let changed = try c1SQL(database, "PRAGMA user_version=2;").code == 0
+        let changed = try await c1SQL(database, "PRAGMA user_version=2;").code == 0
         #expect(changed)
         let futureBytes = try Data(contentsOf: database)
         await #expect(throws: StoreIssue.unsupportedVersion) { try await KoeLibrary.open(.openExisting(fixture.root)) }

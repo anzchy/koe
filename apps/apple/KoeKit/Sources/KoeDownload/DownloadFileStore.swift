@@ -8,6 +8,7 @@ public enum DownloadDiskFault: Equatable, Sendable { case none, noSpace, writeFa
 public struct DownloadDirectory: Sendable {
     public let root: URL
     public let fault: DownloadDiskFault
+    let faultRecorder: DownloadStorageFaultRecorder?
     var experimentRetainsPrepared = false
     var managedAuthority: ManagedPublicationDirectory?
     func forManaged(_ authority: ManagedPublicationDirectory) throws -> Self {
@@ -17,9 +18,9 @@ public struct DownloadDirectory: Sendable {
     func forExperiment(_ mode: DownloadHandoffExperimentMode?) -> Self {
         var value = self; value.experimentRetainsPrepared = mode != nil; return value
     }
-    public init(root: URL, fault: DownloadDiskFault = .none) throws {
+    public init(root: URL, fault: DownloadDiskFault = .none, faultRecorder: DownloadStorageFaultRecorder? = nil) throws {
         guard root.isFileURL else { throw DownloadIssue.storageFailure }
-        self.root = root.standardizedFileURL; self.fault = fault
+        self.root = root.standardizedFileURL; self.fault = fault; self.faultRecorder = faultRecorder
     }
 }
 
@@ -76,20 +77,28 @@ final class DownloadStagingFile {
                 guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw DownloadIssue.storageFailure }
                 fd = open(partial.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
             }
-            guard fd >= 0 else { throw DownloadIssue.storageFailure }
+            guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        } catch { throw DownloadIssue.storageFailure }
+        } catch {
+            directory.faultRecorder?.record(.partCreate, error: error)
+            throw DownloadIssue.storageFailure
+        }
+        if directory.managedAuthority != nil { DownloadLiveTemporaries.register(owner, descriptor: handle.fileDescriptor) }
     }
-    deinit { if !discarded && !published && !experimentRetained { removeIncompleteOwnedName() }; try? handle.close() }
+    deinit { DownloadLiveTemporaries.release(owner); if !discarded && !published && !experimentRetained { removeIncompleteOwnedName() }; try? handle.close() }
     func read(offset: UInt64, count: Int) throws -> Data {
         do { try handle.seek(toOffset: offset); return try handle.read(upToCount: count) ?? Data() }
         catch { throw DownloadIssue.storageFailure }
     }
     func write(offset: UInt64, data: Data) throws {
-        guard directory.fault != .noSpace, directory.fault != .writeFailure else { throw DownloadIssue.storageFailure }
-        if case .writeAfter(let limit) = directory.fault, written + data.count > limit { throw DownloadIssue.storageFailure }
+        var injected = directory.fault == .noSpace || directory.fault == .writeFailure
+        if case .writeAfter(let limit) = directory.fault, written + data.count > limit { injected = true }
+        guard !injected else {
+            directory.faultRecorder?.record(.partWrite, cause: directory.fault == .noSpace ? .insufficientSpace : .ioFailure, injected: true)
+            throw DownloadIssue.storageFailure
+        }
         do { try handle.seek(toOffset: offset); try handle.write(contentsOf: data); written += data.count }
-        catch { throw DownloadIssue.storageFailure }
+        catch { directory.faultRecorder?.record(.partWrite, cause: .classify(error)); throw DownloadIssue.storageFailure }
     }
     private func removeIncompleteOwnedName() {
         if let authority = directory.managedAuthority {
@@ -110,8 +119,11 @@ final class DownloadStagingFile {
         try publish(prepare(request: request), revalidate: false)
     }
     func prepare(request: DownloadRequest) throws -> DownloadPreparedPublication {
-        guard directory.fault != .syncFailure else { throw DownloadIssue.storageFailure }
-        do { try handle.synchronize() } catch { throw DownloadIssue.storageFailure }
+        guard directory.fault != .syncFailure else {
+            directory.faultRecorder?.record(.partSync, cause: .ioFailure, injected: true); throw DownloadIssue.storageFailure
+        }
+        do { try handle.synchronize() }
+        catch { directory.faultRecorder?.record(.partSync, cause: .classify(error)); throw DownloadIssue.storageFailure }
         let fresh = try inspect(partial)
         guard fresh.byteCount == request.entry.byteCount else { throw DownloadIssue.invalidTransfer }
         if request.forceDownload && directory.managedAuthority == nil {
@@ -169,11 +181,15 @@ final class DownloadStagingFile {
             discard(); observe?(.afterReuseDiscard, prepared)
             return original
         }
-        guard directory.fault != .publishFailure else { throw DownloadIssue.storageFailure }
+        guard directory.fault != .publishFailure else {
+            directory.faultRecorder?.record(.publication, cause: .ioFailure, injected: true); throw DownloadIssue.storageFailure
+        }
         observe?(.beforeLink, prepared)
         // No publication/receipt retention policy is inferred from a probe callback.
         // The later managed implementation must provide its own durable barrier.
-        guard link(partial.path, destination.path) == 0 else { throw DownloadIssue.storageFailure }
+        guard link(partial.path, destination.path) == 0 else {
+            directory.faultRecorder?.record(.publication, cause: .classify(code: errno)); throw DownloadIssue.storageFailure
+        }
         published = true
         observe?(.linkedBeforeTemporaryUnlink, prepared)
         try? handle.close()
@@ -195,6 +211,18 @@ final class DownloadStagingFile {
     }
     func publishManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
                         permit: ManagedDownloadPermit) throws -> ManagedPhysicalPublication {
+        do { return try performManagedPublication(material, plan: plan, permit: permit) }
+        catch let saved as ManagedPublicationWriteFailure {
+            // The formal name exists; only its directory durability is unproven.
+            directory.faultRecorder?.record(.directorySync, cause: .unclassified); throw saved
+        } catch {
+            if directory.fault == .publishFailure { directory.faultRecorder?.record(.publication, cause: .ioFailure, injected: true) }
+            else { directory.faultRecorder?.record(.publication, error: error) }
+            throw error
+        }
+    }
+    private func performManagedPublication(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
+                                           permit: ManagedDownloadPermit) throws -> ManagedPhysicalPublication {
         guard let authority = directory.managedAuthority, material.owner == owner, plan.materialID == owner,
               plan.permitID == permit.id, plan.operationID == permit.operationID, plan.attemptID == permit.attemptID else { throw DownloadIssue.staleAttempt }
         try authority.validateNow()
@@ -225,6 +253,11 @@ final class DownloadStagingFile {
     }
     func finalizeManaged(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
                          permit: ManagedDownloadPermit) throws {
+        do { try performManagedFinalization(material, plan: plan, permit: permit) }
+        catch { directory.faultRecorder?.record(.temporaryCleanup, error: error); throw error }
+    }
+    private func performManagedFinalization(_ material: DownloadPreparedPublication, plan: ManagedPublicationPlan,
+                                            permit: ManagedDownloadPermit) throws {
         guard let authority = directory.managedAuthority, material.owner == owner, plan.materialID == owner,
               plan.permitID == permit.id else { throw DownloadIssue.staleAttempt }
         try authority.validateNow()
@@ -256,7 +289,7 @@ final class DownloadStagingFile {
             guard target.st_dev == part.st_dev, target.st_ino == part.st_ino, target.st_nlink == 2, part.st_nlink == 2 else { throw DownloadIssue.storageFailure }
         }
         // Only this live owner's committed, freshly revalidated redundant name.
-        // No scanning, abandoned-file cleanup or deletion API (C6 remains separate).
+        // No scanning, abandoned-file cleanup or deletion API; LocalRepair owns committed leftovers.
         guard try inspect(partial) == material.validatedPart else { throw DownloadIssue.storageFailure }
         permit.observe(.beforeTemporaryUnlink)
         if case .reuseVerifiedOriginal(let original) = plan.disposition {

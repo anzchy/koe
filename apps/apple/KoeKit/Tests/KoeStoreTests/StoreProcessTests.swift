@@ -177,7 +177,7 @@ final class C1Fixture {
     fileprivate func holder() throws -> C1Holder { C1Holder(try prepare("hold")) }
 }
 
-@Suite struct KoeStoreProcessTests {
+@Suite(.storeExecutor) struct KoeStoreProcessTests {
     @Test func completeFileRegistrationSurvivesWriterExitAndIndependentReaderProcess() async throws {
         let fixture = try C1Fixture()
         let before = try Data(contentsOf: fixture.input)

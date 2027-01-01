@@ -259,7 +259,7 @@ private func exerciseReuseAcceptance(_ boundary: ReuseAcceptanceBoundary, inject
     }
 }
 
-@Suite struct ManagedReusePreservationAcceptanceTests {
+@Suite(.storeExecutor) struct ManagedReusePreservationAcceptanceTests {
     @Test(arguments: [false, true])
     func ac15OldCopyInspectionUnavailablePreservesCompletePart(inject: Bool) async throws {
         try await exerciseReuseAcceptance(.oldInspection, inject: inject)

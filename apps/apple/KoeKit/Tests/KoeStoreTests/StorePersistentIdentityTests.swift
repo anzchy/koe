@@ -164,7 +164,7 @@ private func rewriteSyntheticAudio(_ bytes: Data, at location: URL) throws {
     try file.synchronize(); try file.close()
 }
 
-@Suite struct StorePersistentIdentityTests {
+@Suite(.storeExecutor) struct StorePersistentIdentityTests {
     @Test func publishedReceiptHistoricalMountNumberDriftStillReconcilesStrictlyAndIdempotently() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let handoff = DownloadRegistrationHandoff(library: library), intent = identityDownloadIntent(fixture)

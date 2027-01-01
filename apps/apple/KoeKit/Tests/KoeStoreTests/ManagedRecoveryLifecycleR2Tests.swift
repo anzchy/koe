@@ -79,7 +79,7 @@ private func managedR2Receipt(_ fixture: PR46Fixture, operation: OperationID) as
     }
 }
 
-@Suite struct ManagedRecoveryLifecycleR2Tests {
+@Suite(.storeExecutor) struct ManagedRecoveryLifecycleR2Tests {
     @Test(arguments: ManagedR2RecoveryAction.allCases)
     func F3ACompleteLengthInvalidStrictOggIsOrdinaryFailureWithExplicitRecovery(action: ManagedR2RecoveryAction) async throws {
         let fixture = try await PR46Fixture.make()
