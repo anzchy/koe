@@ -33,7 +33,12 @@ extension ProbeRuntime: ProbeModelRuntime {
     public private(set) var ready = false
     public private(set) var rows: [String] = []
     public private(set) var summary = "尚未读取；列清单不构成下载授权。存储尾字段含义未知。"
-    private enum Kind { case scan, connect, list, cancel }
+    // Numbers and a conclusion only. Kept after a disconnect so that it can be copied, and
+    // cleared before another scan, connection or comparison.
+    public private(set) var comparison: ProbeListComparison?
+    private var comparisonStep: ProbeListProgress?
+    public var comparisonProgress: String? { comparisonStep?.text }
+    private enum Kind { case scan, connect, list, compare, cancel }
     private enum ReadDiagnosticDelivery: String {
         case pendingSnapshot = "pending_snapshot", pendingDrain = "pending_drain"
         case refreshingSnapshot = "refreshing_snapshot", snapshotMissing = "snapshot_missing", complete
@@ -77,7 +82,14 @@ extension ProbeRuntime: ProbeModelRuntime {
     private func clearInputsAndSelection() {
         deviceKey = ""; transportKey = ""; clearDiscoverySelection()
     }
+    private func settleComparison(_ value: ProbeListComparison) { comparison = value; comparisonStep = nil }
+    // A comparison that loses its session or is cancelled must never look finished.
+    private func abandonComparison(_ reason: ProbeListComparison.Reason) {
+        guard active?.kind == .compare else { return }
+        settleComparison(ProbeListComparison(outcome: .incomplete(reason), full: nil, early: nil, stoppedAfter: comparisonStep))
+    }
     private func endSession(_ message: String) {
+        abandonComparison(.sessionEnded)
         lease = nil; ready = false; clearDiscoverySelection(); clearClaim(); status = message
         // A terminal session event does not prove that disconnect and the
         // previous operation have drained. Only the cancel owner releases busy.
@@ -94,14 +106,18 @@ extension ProbeRuntime: ProbeModelRuntime {
         if let diagnostic { status += " " + diagnostic.statusText }
     }
     private func begin(_ kind: Kind) -> Operation {
+        if kind == .cancel { abandonComparison(.cancelled) }
+        else if kind != .list { comparison = nil; comparisonStep = nil }
         revision &+= 1
-        let token = Operation(revision: revision, kind: kind, session: kind == .list ? lease : nil)
-        readRevision = kind == .list ? revision : nil
+        let reads = kind == .list || kind == .compare
+        let token = Operation(revision: revision, kind: kind, session: reads ? lease : nil)
+        readRevision = reads ? revision : nil
         active = token; busy = true; clearClaim()
         switch kind {
         case .scan: lease = nil; ready = false; clearDiscoverySelection(); status = "正在开始只读扫描；当次清单未确认。"
         case .connect: lease = nil; ready = false; status = "正在连接所选设备；当次清单未确认。"
         case .list: status = "正在读取并核对当次清单。"
+        case .compare: status = "正在用两种读法各读一遍清单；只读，不下载。"
         case .cancel:
             lease = nil; ready = false; clearInputsAndSelection()
             status = "正在断开；先前清单不可沿用。"
@@ -202,6 +218,7 @@ extension ProbeRuntime: ProbeModelRuntime {
             do { try await action(token) }
             catch {
                 guard accepts(token) else { return }
+                abandonComparison(.readFailed)
                 clearClaim()
                 status = (error as? ConnectionIssue).map(Self.message) ?? "只读操作未通过；清单不得视为完整。请断开后重新读取。"
             }
@@ -247,6 +264,23 @@ extension ProbeRuntime: ProbeModelRuntime {
             summary = "设备独立计数 \(total)，严格解析 \(snapshot.entries.count) 条；覆盖 [\(windows)]。\(result.isDownloadReady ? "当次清单完整。" : "部分或未知，未通过完整性核对。")存储尾字段含义未知；无下载授权。"
             status = result.isDownloadReady ? "只读清单核对通过；真卡验收还需人工记录。" : "已停止；清单未通过完整性核对。"
         }
+    }
+    public var canCompare: Bool {
+        ready && confirmed && !busy && !download.active && !download.busy && lease != nil && runtime is any ProbeListComparing
+    }
+    public func compare() {
+        guard canCompare, let runtime = runtime as? any ProbeListComparing else { return }
+        run(.compare) { [self] token in
+            let value = try await runtime.compareListing { [weak self] progress in await self?.show(progress, for: token) }
+            guard accepts(token), !Task.isCancelled else { return }
+            guard ready, token.session == lease else { throw SessionFailure.staleSession }
+            settleComparison(value)
+            status = value.nextStep
+        }
+    }
+    private func show(_ progress: ProbeListProgress, for token: Operation) {
+        guard accepts(token) else { return }
+        comparisonStep = progress
     }
     public func cancel() async {
         if download.active || download.busy { await download.cancel() }
