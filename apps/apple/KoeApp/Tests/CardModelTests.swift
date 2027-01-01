@@ -110,10 +110,10 @@ import Testing
         for (card, key) in [(Synthetic.card, Synthetic.key), (Synthetic.second, Synthetic.otherKey)] {
             await fixture.scan()
             #expect(fixture.model.selected == nil) // two cards: the user chooses
-            fixture.model.select(try #require(fixture.model.cards.first { $0.name == card.name }))
+            fixture.model.select(try #require(fixture.model.cards.first { $0.name == card.nearby.name }))
             await fixture.connect()
             await fixture.submit(key)
-            #expect(fixture.model.connectedCard?.name == card.name)
+            #expect(fixture.model.connectedCard?.name == card.nearby.name)
             fixture.model.disconnect()
             await fixture.model.settle()
         }
