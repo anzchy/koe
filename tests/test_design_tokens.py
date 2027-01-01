@@ -62,7 +62,12 @@ class HardCodedValueTests(unittest.TestCase):
                        'x.cornerRadius(6)', 'x.opacity(0.5)', 'x.lineSpacing(4)', 'x.offset(y: -3)',
                        'x.shadow(radius: 9)', 'x.stroke(a, lineWidth: 0.5)', 'x.animation(.easeOut(duration: 0.12))',
                        'x.defaultSize(width: 1120, height: 720)', 'x.navigationSplitViewColumnWidth(220)',
-                       'let gap: CGFloat = 12', 'let gap = CGFloat(12)'):
+                       'let gap: CGFloat = 12', 'let gap = CGFloat(12)', 'Spacer(minLength: 8)',
+                       'let top: CGFloat = min(12, x)', 'var minLength: CGFloat = max(a, 8)', 'let spacing: CGFloat = f(a) + 12',
+                       'x.listRowInsets(EdgeInsets(top: 4, leading: a, bottom: a, trailing: a))',
+                       'x.listRowInsets(.init(top: a, leading: 4, bottom: a, trailing: a))',
+                       'x.contentMargins(.horizontal, 12)', 'x.contentMargins(wide ? 12 : a)',
+                       'x.safeAreaPadding(12)', 'x.safeAreaPadding()', 'x.safeAreaPadding(.top)'):
             with self.subTest(source=source):
                 self.assertEqual(self.codes(source), ['BARE_NUMBER'])
 
@@ -71,7 +76,10 @@ class HardCodedValueTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(self.codes(source), ['BARE_FONT'])
         for source in ('Color(red: r, green: g, blue: b)', 'Color(hex: value)', 'NSColor(name: nil)', 'Color.blue',
-                       'x.foregroundStyle(.red)', 'x.tint(.orange)', 'x.fill(.white)', 'x.background(.black)', 'let c = 0x1F6FEB'):
+                       'x.foregroundStyle(.red)', 'x.tint(.orange)', 'x.fill(.white)', 'x.background(.black)', 'let c = 0x1F6FEB',
+                       'NSColor.red', 'NSColor.labelColor', 'x.foregroundStyle(on ? .red : .secondary)',
+                       'x.foregroundStyle(on ? .secondary : .red)', 'x.tint(on\n? KoeTokens.Palette.accent.color : .blue)',
+                       'let c: Color = on ? .green : a', 'x.foregroundStyle(a ?? .red)', 'x.shadow(color: .black, radius: a)'):
             with self.subTest(source=source):
                 self.assertEqual(self.codes(source), ['BARE_COLOR'])
 
@@ -79,12 +87,18 @@ class HardCodedValueTests(unittest.TestCase):
         for source in ('x.padding(KoeTokens.Spacing.md)', 'x.padding(.top, KoeTokens.Spacing.md)',
                        'x.frame(maxWidth: .infinity)', 'VStack(spacing: 0) {}', 'x.font(KoeFont.listTitle)',
                        'x.foregroundStyle(.secondary)', 'x.background(.bar)', '// x.padding(12)',
+                       'Spacer(minLength: 0)', 'Spacer(minLength: KoeTokens.Spacing.md)', 'EdgeInsets()',
+                       'EdgeInsets(top: KoeTokens.Spacing.md, leading: 0, bottom: 0, trailing: 0)',
+                       'x.contentMargins(.horizontal, KoeTokens.Spacing.md)', 'x.safeAreaPadding(KoeTokens.Spacing.md)',
+                       'x.foregroundStyle(on ? .primary : .secondary)', 'pixel?.red',
+                       'x.foregroundStyle(on ? KoeTokens.Palette.errorText.color : KoeTokens.Palette.accent.color)',
                        '/* Color.red */', 'Text("x.padding(12) Color.red")', 'Text("""\nColor.red\n""")'):
             with self.subTest(source=source):
                 self.assertEqual(self.codes(source), [])
 
     def test_line_numbers_survive_comments_and_strings(self):
         self.assertEqual(design_tokens.hard_coded('// a\nText("b")\n/* c\n */\nx.padding(3)'), [(5, 'BARE_NUMBER')])
+        self.assertEqual(design_tokens.hard_coded('x.tint(on\n  ? .red\n  : a)'), [(2, 'BARE_COLOR')])
 
 
 if __name__ == '__main__':
