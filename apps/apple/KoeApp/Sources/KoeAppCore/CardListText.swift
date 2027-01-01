@@ -125,7 +125,7 @@ extension CardListModel {
             let count = recordings.filter(matches).count
             if count > 0 { lines.append("有 \(count) 条" + text) }
         }
-        explain("超过大小上限 \(Self.limit)。koe 还不能下载这么大的录音，它们仍在卡上。") { $0.isTooLarge }
+        explain("超过大小上限 \(Self.limit)。koe 还不能下载这么大的录音，原件仍在卡上。") { $0.isTooLarge }
         explain("待核对：上次下载的结果还没有确认，本机可能已有完整文件。请先不要重复下载。") { $0.copy == .unsettled }
         explain("待重验：本机文件和保存时不一样。请先在录音库中查看，不用重新下载。") { $0.copy == .needsCheck }
         // Nothing is offered that the list does not allow now.

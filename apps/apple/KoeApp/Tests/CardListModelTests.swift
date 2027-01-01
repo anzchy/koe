@@ -170,6 +170,12 @@ import Testing
         #expect(fixture.list.summary == "卡上有 2 条录音，可以下载 1 条。")
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 2]) func sizeLimitReadsWellForOneAndForMore(count: Int) async {
+        let fixture = CardListFixture((0..<count).map { .synthetic("big-\($0)", bytes: ReceiveLimits.maximumFileBytes + 1) })
+        await fixture.open()
+        #expect(fixture.list.explanations == ["有 \(count) 条超过大小上限 134.2 MB。koe 还不能下载这么大的录音，原件仍在卡上。"])
+    }
+
     @Test(.timeLimit(.minutes(1))) func summaryCountsWhatCanBeDownloaded() async {
         let names = ["new", "broken", "gone", "here", "open", "changed"]
         let fixture = CardListFixture(names.map { .synthetic($0) }, copies: ["broken": .interrupted, "gone": .fileMissing, "here": .inLibrary,

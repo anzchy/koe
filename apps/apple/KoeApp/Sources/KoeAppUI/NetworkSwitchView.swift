@@ -11,6 +11,7 @@ struct NetworkSwitchSheet: View {
         NetworkSwitchView(network: network, downloads: downloads)
             .frame(width: KoeTokens.Size.detailMin, height: KoeTokens.Size.detailMin) // fits the smallest window
             .interactiveDismissDisabled()
+            .presentationPreventsAppTermination(false) // `AppQuitter` asks; otherwise ⌘Q would do nothing
     }
 }
 

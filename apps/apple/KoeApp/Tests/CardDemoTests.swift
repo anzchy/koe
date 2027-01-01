@@ -41,6 +41,20 @@ import Testing
         #expect(first.transport == .missing)
     }
 
+    @Test func runningDownloadLocksWhatIsStored() async {
+        func card(_ download: String) async -> CardModel {
+            let model = CardModel.from(arguments: ["koe", "--demo=connect", "--card=connected", "--download=" + download])
+            model.load()
+            await model.settle()
+            return model
+        }
+        for name in ["receiving", "wifi-receiving", "stopping"] {
+            let card = await card(name)
+            #expect(card.keyLock != nil && card.transportLock != nil && card.connectedCard != nil)
+        }
+        for name in ["completed", "interrupted", "typo"] { #expect(await !card(name).isDownloading) }
+    }
+
     @Test func theWholeFirstUseCanBeTried() async {
         let model = CardModel.from(arguments: ["koe", "--demo=connect", "--card=import"])
         model.load()

@@ -299,7 +299,8 @@ enum DemoCards {
         // KoeKit connects again for every five recordings.
         let radio = DemoRadio(cards: [card], delay: list == "many" ? .zero : .milliseconds(600))
         let model = CardModel(radio: radio, store: store(name, card), library: copies, isDemo: true,
-                              phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby])
+                              phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby],
+                              isDownloading: name == "connected" && DemoDownloads.isRunning(arguments))
         if name == "connected" { model.list.begin(with: DemoListReader(card: card, neverAnswers: list == "loading")) }
         return model
     }

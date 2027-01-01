@@ -37,6 +37,7 @@ struct DownloadPanel: View {
         } message: {
             Text(text.bluetoothQuestion(downloads.remainingItems.map(\.title)))
         }
+        .background(QuestionKeys(isAsking: isAskingForBluetooth.wrappedValue, decline: downloads.declineBluetooth))
     }
 
     /// Nobody tells when the card can no longer be reached, so this one note asks each second.

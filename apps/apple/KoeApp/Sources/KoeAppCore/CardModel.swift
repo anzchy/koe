@@ -24,7 +24,7 @@ import Observation
     /// The main window is open and has `moment` read. Otherwise the settings do.
     public var isReadByMainWindow = false
     /// A download uses this connection until it has ended.
-    public private(set) var isDownloading = false
+    public private(set) var isDownloading: Bool
     /// The recordings on the connected card.
     public let list: CardListModel
 
@@ -58,7 +58,7 @@ import Observation
 
     init(radio: any BluetoothRadio, store: any CredentialStore, library: (any CardCopySource)? = nil,
          candidates: any CandidateInventory = SuppliedCandidateInventory(), isDemo: Bool = false,
-         phase: CardPhase = .idle, cards: [NearbyCard] = []) {
+         phase: CardPhase = .idle, cards: [NearbyCard] = [], isDownloading: Bool = false) {
         self.radio = radio as? LimitedClosingRadio ?? LimitedClosingRadio(radio)
         self.candidates = candidates
         vault = CardVault(store: store)
@@ -66,6 +66,7 @@ import Observation
         self.isDemo = isDemo
         self.phase = phase
         self.cards = cards
+        self.isDownloading = isDownloading
         selected = cards.first
     }
 

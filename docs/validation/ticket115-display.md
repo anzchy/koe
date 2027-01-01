@@ -5,9 +5,9 @@
 | 项目 | 结果 |
 |---|---|
 | 执行源码 | 待填（最终提交） |
-| App 测试 | 本机 508 个通过；最终提交待填 |
+| App 测试 | 待填 |
 | 设计值检查、Swift 测试等待检查 | 通过 |
-| 失败对照 | 26 项全部变红；最终提交待填 |
+| 失败对照 | 待填 |
 | Koe Release、KoeProbe、共享包、全部 Python 测试 | 待填 |
 | 目标 macOS 26 CI | 待填 |
 | 改动前后的图由人工确认 | 待填 |
@@ -29,8 +29,14 @@
 | 占位字左对齐；看得出哪里可以输入 | 密钥表单左对齐；热点的两个输入框加边框 | `placeholderOfASecretStartsAtTheLeft`、`loginIsEnteredInVisibleFields` |
 | 只有一个“在访达中显示” | 去掉播放条里的那个 | `damagedFileIsNotOfferedInTheFinderTwice`（`PlaybackAppTests`） |
 | 另外发现：原件异常时显示了另一条录音 | 每次核对都查看所有原件，出问题的不一定是刚下载的那条。现在显示出问题的那条 | `originalThatGoesMissingLaterIsAnomalous`（`DownloadTests`） |
+| 前台验收发现：“改用蓝牙下载？”按 Esc 关不掉 | 系统弹窗的一个按钮只能有一个快捷键，给了回车就没有 Esc；不给回车，系统会把“用蓝牙下载”当成默认按钮。现在“取消”仍是默认按钮，Esc 和 ⌘. 由 `QuestionKeys` 转给它 | `escapeDeclinesBluetooth`、`returnDeclinesBluetooth`、`otherKeysLeaveTheQuestionOpen`（`SheetTests`） |
+| 前台验收发现：切换窗口开着时 ⌘Q 没有反应 | 只允许这个窗口开着时退出，走到 `AppQuitter` 原有的询问；修改标题等窗口不变 | `quittingAsksOverTheWindowOfTheSwitch`、`titleEditorStillKeepsTheAppOpen`（`SheetTests`） |
+| 只有 1 条超过上限时，说明也通顺 | “它们仍在卡上”改为“原件仍在卡上” | `sizeLimitReadsWellForOneAndForMore`（`CardListModelTests`） |
+| 演示下载中，设置里不能更换密钥和配置 | 演示的录音卡在下载进行中也标为正在下载 | `runningDownloadLocksWhatIsStored`（`CardDemoTests`） |
 
 ## 未验证
+
+- 在前台按真实的 ⌘Q、Esc、⌘. 和回车。隐藏的窗口里，系统不会因为弹窗而拦住退出，所以测试只确认切换窗口允许退出、询问会出现、选“继续处理”后窗口和切换不变；回车只确认默认按钮是“取消”，并且点它有效。
 
 - 在真窗口里点“重新登记”“知道了”。隐藏的窗口收不到模拟点击，所以测试只确认提示条完整地在窗口内。
 - 哪些页面用了 `Text.wrapping`：测试只覆盖这个函数，各页靠对照图确认。
