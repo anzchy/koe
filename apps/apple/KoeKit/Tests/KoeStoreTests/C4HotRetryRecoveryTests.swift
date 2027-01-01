@@ -42,6 +42,21 @@ import KoeSession
         await old.cleanup()
     }
 
+    // The refused approval never took the library: nothing can be given back.
+    @Test func approvalRefusedBeforeItTookTheLibraryDoesNotBlockRetirement() async throws {
+        let f = try await PR46Fixture.make(count: 1)
+        let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library))
+        let queue = DownloadQueue(source: f.source(), directory: try DownloadDirectory(root: f.audio), clock: PR46Clock(), lifecycleJournal: journal)
+        _ = try await queue.enqueue(f.request())
+        let approval = try await c4DurableApproval(queue, fixture: f, stable: ItemID())
+        await f.library.close()
+        #expect(await c2Issue { try await journal.approve([approval]) } == .closed)
+        #expect(await c2Issue { try await queue.retireLifecycle() } == nil)
+        #expect(await c2Issue { try await queue.retireLifecycle() } == nil)
+        #expect(await c4Reopen(f) == nil)
+        await f.cleanup()
+    }
+
     @Test func explicitResolutionLetsTheSameQueueRetryItsRefusedItem() async throws {
         let old = try await C4RetryOld.make(managed: true, knownPart: true), receipt = try await old.receipt()
         let next = try await C4RetryNew.make(old, selection: try await old.fresh())

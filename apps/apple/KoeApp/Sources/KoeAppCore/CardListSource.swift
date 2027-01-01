@@ -40,27 +40,31 @@ extension LibraryAccess: CardCopySource {
                 let target = try LibraryCandidateTarget(source: card, entry: entry)
                 matches.append((entry: entry, match: try await library.candidateSnapshot(for: target)))
             }
+            let earlier = try await EarlierDownloads(library)
             // Read last, so that it includes every copy found above.
             var files: [RecordingID: RecordingFileState] = [:]
             if matches.contains(where: { !$0.match.candidates.isEmpty }) {
                 for listed in try await library.recordings() { files[listed.id] = listed.fileState }
             }
             var copies: [RecordingEntry: CardCopy] = [:]
-            for (entry, match) in matches { copies[entry] = CardCopy(match, files: files) }
+            for (entry, match) in matches {
+                copies[entry] = CardCopy(match, files: files, continued: try await earlier.continued(entry, of: card, in: library))
+            }
             return copies
         }
     }
 }
 
 private extension CardCopy {
-    init(_ match: LibraryCandidateSnapshot, files: [RecordingID: RecordingFileState]) {
+    /// `continued` is an earlier download that KoeKit allows to start again.
+    init(_ match: LibraryCandidateSnapshot, files: [RecordingID: RecordingFileState], continued: EarlierDownload?) {
         let states = match.candidates.map { files[$0.recordingID] ?? .pendingReview }
-        if match.hasUnsettledDownload {
+        if states.contains(.present) {
+            self = .inLibrary // also if another attempt at it was never settled
+        } else if match.hasUnsettledDownload, continued?.attempt == nil {
             self = .unsettled
         } else if states.isEmpty {
-            self = .notDownloaded
-        } else if states.contains(.present) {
-            self = .inLibrary
+            self = continued.map { $0.isCancelled ? .notDownloaded : .interrupted } ?? .notDownloaded
         } else {
             self = states.contains(.pendingReview) ? .needsCheck : .fileMissing
         }

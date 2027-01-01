@@ -10,7 +10,7 @@ struct LibraryDetailView: View {
         case .loading:
             Color.clear // the list column says that it is reading
         case .failed(let problem):
-            LibraryProblemView(problem: problem, folder: library.folder) { Task { await library.load() } }
+            LibraryProblemView(problem: problem, folder: library.folder) { Task { await model.load() } }
         case .ready where library.groups.isEmpty:
             FirstUseGuide(connect: model.connectCard)
         case .ready:
