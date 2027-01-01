@@ -4,7 +4,12 @@ import KoeProtocol
 public struct ListingRequest: Equatable, Sendable {
     public let id: UUID
     public let session: SessionContext
-    public init(id: UUID = UUID(), session: SessionContext) { self.id = id; self.session = session }
+    // Permission to end the window, and with it the connection, once the reply is
+    // complete. Without it the whole window is read and the connection stays observed.
+    public let mayEndEarly: Bool
+    public init(id: UUID = UUID(), session: SessionContext, mayEndEarly: Bool = false) {
+        self.id = id; self.session = session; self.mayEndEarly = mayEndEarly
+    }
 }
 
 public struct ListingCountReply: Sendable {
@@ -16,7 +21,13 @@ public struct ListingCountReply: Sendable {
 public struct ListingWindowRequest: Equatable, Sendable {
     public let binding: ListingRequest
     public let range: ClosedRange<Int>
-    public init(binding: ListingRequest, range: ClosedRange<Int>) { self.binding = binding; self.range = range }
+    // The rows of every earlier page, so that an adapter can tell repeated rows from new
+    // ones. Nil means that the requester did not say: the page then has no early end,
+    // whatever `binding` permits.
+    public let previous: [RecordingEntry]?
+    public init(binding: ListingRequest, range: ClosedRange<Int>, previous: [RecordingEntry]? = nil) {
+        self.binding = binding; self.range = range; self.previous = previous
+    }
 }
 
 public struct ListingWindowReply: Sendable {
@@ -29,8 +40,10 @@ public struct ListingWindowReply: Sendable {
 }
 
 // Offline/session-independent seam. Each operation must cooperate with cancellation.
-// A reply includes the whole bounded response window, including late errors; a first
-// successful list frame is not a window-end indication. No BLE or credentials here.
+// A reply includes the whole bounded response window, including late errors, unless the
+// request has `mayEndEarly` and strict decoding already accepts the reply as complete. A
+// first successful list frame alone is not a window-end indication. An adapter that wraps
+// another one passes the request on unchanged. No BLE or credentials here.
 public protocol ListingAdapter: Sendable {
     func independentCount(_ request: ListingRequest) async throws -> ListingCountReply
     func window(_ request: ListingWindowRequest) async throws -> ListingWindowReply

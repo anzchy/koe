@@ -68,10 +68,16 @@ extension LibraryDatabase {
                 }
             }
         } else {
-            // Positive Queue custody proves that C2 was never entered and no
-            // strict complete material/physical copy existed; no nil inference.
-            guard !previous.c2Began, !previous.preparedComplete,
+            // Positive Queue custody proves that no strict complete material or
+            // physical copy existed; no nil inference.
+            guard !previous.preparedComplete,
                   last.phase == .settled || last.phase == .interrupted else { throw StoreIssue.operationConflict }
+            // C2 was entered but gave the Queue no operation: it refused before its
+            // intent, or that return was lost. Only C2's own rows can tell.
+            if previous.c2Began {
+                guard try taskJournalUnpublishedAttempts([attempt], source: stored.source,
+                                                         batch: batch, library: library) != nil else { throw StoreIssue.operationConflict }
+            }
         }
     }
 
@@ -188,6 +194,8 @@ extension LibraryDatabase {
 
     // Registration comes from C1's rows, not from the journal. A cancellation only
     // finishes an item when C2 holds no published or possibly published file for it.
+    // reconcile() also marks an intent without a receipt pendingReview. Nothing was
+    // published for that one, so it must not reopen a confirmed cancellation.
     func taskJournalBatches(library: LibraryID) throws -> [TaskJournalBatchSummary] {
         try validatedRead { db in
             guard try journalEnabled(db) else { return [] }
@@ -200,7 +208,8 @@ extension LibraryDatabase {
                         coalesce((SELECT k.phase='settled' AND k.issue_code='cancelled' FROM c4_task_checkpoints k
                             WHERE k.attempt_id=i.current_attempt_id ORDER BY k.sequence DESC LIMIT 1), 0)
                         AND NOT EXISTS(SELECT 1 FROM c4_task_attempts a JOIN download_registration_handoffs h ON h.attempt_id=a.attempt_id
-                            WHERE a.item_id=i.item_id AND h.state IN ('receiptDurable','savedPendingRegistration','pendingReview')) AS cancelled
+                            WHERE a.item_id=i.item_id AND (h.state IN ('receiptDurable','savedPendingRegistration')
+                                OR (h.state='pendingReview' AND h.receipt_json IS NOT NULL))) AS cancelled
                     FROM c4_task_batches b JOIN c4_task_items i ON i.batch_id=b.batch_id)
                 GROUP BY batch_order ORDER BY batch_order DESC
                 """).map { row in
