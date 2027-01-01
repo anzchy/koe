@@ -17,6 +17,8 @@ import Observation
     public private(set) var transport: TransportState = .unknown
     public private(set) var notice: CardNotice?
     public let isDemo: Bool
+    /// The recordings on the connected card.
+    public let list: CardListModel
 
     private struct Attempt {
         /// `nil` until the card of a replacement was found nearby.
@@ -42,10 +44,11 @@ import Observation
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var watcher: Task<Void, Never>?
 
-    init(radio: any BluetoothRadio, store: any CredentialStore, isDemo: Bool = false,
+    init(radio: any BluetoothRadio, store: any CredentialStore, library: (any CardCopySource)? = nil, isDemo: Bool = false,
          phase: CardPhase = .idle, cards: [NearbyCard] = []) {
         self.radio = radio
         vault = CardVault(store: store)
+        list = CardListModel(copies: library)
         self.isDemo = isDemo
         self.phase = phase
         self.cards = cards
@@ -53,11 +56,16 @@ import Observation
     }
 
     /// The real card and keychain, or the simulated ones in demo mode. Touches neither yet.
-    public static func from(arguments: [String]) -> CardModel {
+    /// What was downloaded comes from the library that `app` has opened.
+    public static func from(arguments: [String], app: AppModel) -> CardModel {
+        from(arguments: arguments, copies: app.cardCopies)
+    }
+
+    static func from(arguments: [String], copies: (any CardCopySource)? = nil) -> CardModel {
         #if DEBUG
-        if let demo = DemoCards.model(arguments: arguments) { return demo }
+        if let demo = DemoCards.model(arguments: arguments, copies: copies) { return demo }
         #endif
-        return CardModel(radio: CoreBluetoothRadio(), store: KeychainCredentialStore())
+        return CardModel(radio: CoreBluetoothRadio(), store: KeychainCredentialStore(), library: copies)
     }
 
     public var isBusy: Bool { phase == .scanning || phase == .connecting }
@@ -239,6 +247,7 @@ import Observation
             }
             self.attempt = nil
             phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion))
+            list.begin(with: access)
             watch(access)
             if attempt.typed != nil, let marker = card.marker {
                 await save(CardRecord(card: SavedCard(serial: serial, name: card.name, marker: marker), key: key))
@@ -280,7 +289,10 @@ import Observation
 
     private func fail(_ error: any Error, whileScanning: Bool = false) {
         guard !Task.isCancelled else { return } // `cancel` has already set the phase
-        let problem = CardProblem(error, whileScanning: whileScanning)
+        fail(CardProblem(error, whileScanning: whileScanning))
+    }
+
+    private func fail(_ problem: CardProblem) {
         if attempt?.isReplacement == true { notice = .oldKeyKept }
         switch problem.action {
         case .reconnect: break // the same try can be repeated
@@ -298,7 +310,10 @@ import Observation
             for await state in await access.sessions.states() {
                 guard !Task.isCancelled else { return }
                 if case .failed(let issue) = state {
-                    self?.connectionLost(issue, of: access)
+                    // KoeKit ends the connection when a read fails, and keeps the reason.
+                    let failure = await access.readFailure()
+                    guard !Task.isCancelled else { return }
+                    self?.connectionLost(CardProblem(lost: issue, reading: failure), of: access)
                     return
                 }
             }
@@ -308,15 +323,17 @@ import Observation
     /// Called at once when leaving the connected state, before the link is closed.
     private func endConnection() {
         unsaved = nil
+        list.end()
         watcher?.cancel()
         watcher = nil
     }
 
-    private func connectionLost(_ issue: ConnectionIssue, of ended: BluetoothCardAccess) {
+    private func connectionLost(_ problem: CardProblem, of ended: BluetoothCardAccess) {
         guard ended === access, connectedCard != nil else { return }
         unsaved = nil
+        list.end()
         notice = nil
-        fail(issue)
+        fail(problem)
     }
 
     // MARK: Ending and recovering

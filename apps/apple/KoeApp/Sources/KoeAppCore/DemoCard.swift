@@ -10,6 +10,7 @@ struct DemoCard: Sendable, Concealed {
     let serial: String
     let key: Data
     let transport: Data
+    var recordings = DemoRecordings()
 
     init(id: UUID = UUID(), name: String, prefix: UInt8, serial: String, key: String, transport: String, firmware: [UInt8] = [2, 5]) {
         advertisement = BluetoothAdvertisement(id: id, name: name, companyID: 0x544a,
@@ -76,7 +77,7 @@ actor DemoRadio: BluetoothRadio {
         try await Task.sleep(for: behavior.delay)
         if let failure = behavior.connectFailure { throw failure }
         guard let card = behavior.cards.first(where: { $0.advertisement.id == id }) else { throw BluetoothFailure.unavailable }
-        let link = DemoLink(generation: generation, card: card)
+        let link = DemoLink(generation: generation, card: card, number: links.count)
         links.append(link)
         return link
     }
@@ -85,14 +86,16 @@ actor DemoRadio: BluetoothRadio {
 private actor DemoLink: BluetoothConnection {
     nonisolated let generation: UUID
     private let card: DemoCard
+    private let number: Int
     private let nonce = Data(1...12)
     private var reply: Data?
     private let notice = AsyncStream<BluetoothNotice>.makeStream()
     private(set) var isOpen = true
 
-    init(generation: UUID, card: DemoCard) {
+    init(generation: UUID, card: DemoCard, number: Int) {
         self.generation = generation
         self.card = card
+        self.number = number
     }
 
     func writeAuthentication(_ bytes: Data) throws -> SendOutcome {
@@ -116,7 +119,10 @@ private actor DemoLink: BluetoothConnection {
         return BluetoothPacket(generation: generation, bytes: try SessionBlockCipher.encrypt(reply, key: card.transport))
     }
 
-    func readOnlyWindow(command: UInt16, body: Data) throws -> [Data] { throw TransportFailure.forbiddenCommand }
+    func readOnlyWindow(command: UInt16, body: Data) throws -> [Data] {
+        try ReadOnlyCommandPolicy.validate(command: command, body: body)
+        return [try card.recordings.reply(command: command, body: body, connection: number)]
+    }
     func notices() -> AsyncStream<BluetoothNotice> { notice.stream }
 
     func close() {
@@ -139,13 +145,19 @@ enum DemoCards {
     static let sampleSecret = String(repeating: "0", count: 32)
     static let connected = ConnectedCard(name: "Get-Demo", firmware: "0.2.5")
 
-    @MainActor static func model(arguments: [String]) -> CardModel? {
+    @MainActor static func model(arguments: [String], copies: (any CardCopySource)?) -> CardModel? {
         guard arguments.contains(where: { $0 == "--demo" || $0.hasPrefix("--demo=") }) else { return nil }
         let option = "--card="
         let name = arguments.first { $0.hasPrefix(option) }.map { String($0.dropFirst(option.count)) } ?? "idle"
-        let card = DemoCard(name: connected.name, prefix: 0xd0, serial: "DEMO-CARD", key: sampleSecret, transport: sampleSecret)
-        return CardModel(radio: DemoRadio(cards: [card], delay: .milliseconds(600)), store: store(name, card), isDemo: true,
-                         phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby])
+        let list = DemoLists.name(arguments)
+        var card = DemoCard(name: connected.name, prefix: 0xd0, serial: "DEMO-CARD", key: sampleSecret, transport: sampleSecret)
+        card.recordings = DemoLists.recordings(list)
+        // KoeKit connects again for every five recordings.
+        let radio = DemoRadio(cards: [card], delay: list == "many" ? .zero : .milliseconds(600))
+        let model = CardModel(radio: radio, store: store(name, card), library: copies, isDemo: true,
+                              phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby])
+        if name == "connected" { model.list.begin(with: DemoListReader(card: card, neverAnswers: list == "loading")) }
+        return model
     }
 
     private static func phase(_ name: String) -> CardPhase {

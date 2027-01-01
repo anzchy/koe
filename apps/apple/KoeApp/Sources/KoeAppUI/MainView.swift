@@ -7,14 +7,15 @@ struct MainView: View {
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
+        @Bindable var library = model.library
         NavigationSplitView {
             SidebarView(model: model, card: card)
                 .navigationSplitViewColumnWidth(min: KoeTokens.Size.sidebarMin, ideal: KoeTokens.Size.sidebarIdeal, max: KoeTokens.Size.sidebarMax)
         } content: {
             Group {
                 switch model.page {
-                case .library: RecordingListView(model: model)
-                case .card: NearbyCardList(card: card)
+                case .library: RecordingListView(library: model.library)
+                case .card: CardColumn(card: card)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.listMin, ideal: KoeTokens.Size.listIdeal, max: KoeTokens.Size.listMax)
@@ -31,7 +32,17 @@ struct MainView: View {
         .navigationTitle("koe")
         .navigationSubtitle(model.isDemo ? "演示模式 · 模拟数据" : "")
         .tint(KoeTokens.Palette.accent.color)
+        .sheet(item: $library.renaming) { TitleEditor(library: library, recording: $0) }
+        .alert(library.notice ?? "", isPresented: hasNotice) {}
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
+            library.dayChanged()
+        }
         .task { if model.takeSettingsRequest() { openSettings() } }
+        .task { await library.load() }
+    }
+
+    private var hasNotice: Binding<Bool> {
+        Binding { model.library.notice != nil } set: { if !$0 { model.library.notice = nil } }
     }
 }
 

@@ -61,10 +61,7 @@ struct CardView: View {
             case .connecting:
                 CardPanel(title: "正在连接 \(name)", note: "正在连接并验证密钥。", isBusy: true, card: card) { cancel }
             case .connected(let connected):
-                CardPanel(title: connected.name, note: "已连接 · 固件 \(connected.firmware)", card: card) {
-                    Button("断开录音卡", action: card.disconnect)
-                    SettingsLink { Text("管理密钥…") }
-                }
+                CardListPanel(card: card, connected: connected)
             case .problem(let problem):
                 CardPanel(title: problem.title, note: problem.note, isProblem: true, card: card) {
                     CardProblemButtons(card: card, problem: problem)

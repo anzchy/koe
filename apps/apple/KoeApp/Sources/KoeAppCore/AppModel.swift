@@ -3,20 +3,25 @@ import Observation
 /// The state behind the main window. Views read it and call its methods.
 @MainActor @Observable public final class AppModel {
     public var page: AppPage
-    public var selection: Recording.ID?
-    public let recordings: [Recording]
+    public let library: LibraryModel
     public let isDemo: Bool
     private var settingsRequested: Bool
+    /// The same library, asked what was downloaded from a card.
+    @ObservationIgnored private(set) var cardCopies: (any CardCopySource)?
 
-    public init(_ start: AppStart) {
+    /// Opens nothing yet; the library is opened when its page first loads.
+    public convenience init(arguments: [String], place: LibraryPlace) {
+        let library = Self.library(arguments: arguments, place: place)
+        self.init(.from(arguments: arguments), library: library)
+        cardCopies = library
+    }
+
+    init(_ start: AppStart, library: any LibrarySource) {
         page = start.page
-        recordings = start.recordings.sorted { $0.recordedAt > $1.recordedAt }
+        self.library = LibraryModel(library)
         isDemo = start.isDemo
         settingsRequested = start.opensSettings
     }
-
-    public var libraryIsEmpty: Bool { recordings.isEmpty }
-    public var selectedRecording: Recording? { recordings.first { $0.id == selection } }
 
     public func connectCard() { page = .card }
     public func showLibrary() { page = .library }
@@ -25,5 +30,18 @@ import Observation
     public func takeSettingsRequest() -> Bool {
         defer { settingsRequested = false }
         return settingsRequested
+    }
+
+    /// Called once when quitting. The order matters: first end the download
+    /// queue, then close the library it writes to. There is no queue yet.
+    public func close() async {
+        await library.close()
+    }
+
+    private static func library(arguments: [String], place: LibraryPlace) -> any LibrarySource & CardCopySource {
+        #if DEBUG
+        if let demo = DemoContent.library(arguments: arguments) { return demo }
+        #endif
+        return LibraryAccess(place: place)
     }
 }

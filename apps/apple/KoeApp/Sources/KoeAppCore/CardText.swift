@@ -41,6 +41,7 @@ extension CardProblem {
         case .differentCard: "这不是之前的那张录音卡"
         case .keychainUnreadable: "读不到本机钥匙串"
         case .unknown: "没有完成连接"
+        case .listTimeout: "读取清单超时"
         }
     }
 
@@ -59,6 +60,7 @@ extension CardProblem {
         case .differentCard: "设备编号与保存的不一致，已停止连接。保存的密钥没有改动。"
         case .keychainUnreadable: "请确认登录钥匙串已解锁，并允许 koe 读取，再重试。"
         case .unknown: "原因还不能确定。请重新扫描后再试。"
+        case .listTimeout: "录音卡没有及时回应，连接已经断开，清单没有读完。请把卡靠近 Mac，再重新连接。"
         }
     }
 
@@ -68,7 +70,7 @@ extension CardProblem {
         case .permissionDenied: .openPrivacySettings
         case .notFound, .scanNotStarted, .unknown: .scanAgain
         case .wrongKey: .editKey
-        case .timeout, .notVerified, .notConnected, .interrupted: .reconnect
+        case .timeout, .notVerified, .notConnected, .interrupted, .listTimeout: .reconnect
         case .unverifiedFirmware, .differentCard: .chooseAnother
         case .keychainUnreadable: .readAgain
         }

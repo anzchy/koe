@@ -5,26 +5,49 @@ struct LibraryDetailView: View {
     let model: AppModel
 
     var body: some View {
-        if model.libraryIsEmpty {
+        let library = model.library
+        switch library.state {
+        case .loading:
+            Color.clear // the list column says that it is reading
+        case .failed(let problem):
+            LibraryProblemView(problem: problem, folder: library.folder) { Task { await library.load() } }
+        case .ready where library.groups.isEmpty:
             FirstUseGuide(connect: model.connectCard)
-        } else if let recording = model.selectedRecording {
-            RecordingHeader(recording: recording)
-        } else {
-            ColumnNote("选择一条录音")
+        case .ready:
+            if let recording = library.selectedRecording {
+                RecordingHeader(library: library, recording: recording)
+            } else {
+                ColumnNote("选择一条录音")
+            }
         }
     }
 }
 
 private struct RecordingHeader: View {
+    let library: LibraryModel
     let recording: Recording
     private let text = RecordingText()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
-            Text(text.title(recording)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-            Text(text.details(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: KoeTokens.Spacing.lg) {
+            VStack(alignment: .leading, spacing: KoeTokens.Spacing.tight) {
+                Text(text.title(recording)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
+                Text(text.details(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            }
+            .textSelection(.enabled)
+            if let state = text.fileState(recording.file), let advice = text.fileAdvice(recording.file) {
+                Label {
+                    VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
+                        Text(state).font(KoeFont.listTitle).foregroundStyle(KoeTokens.Palette.warningText.color)
+                        Text(advice).font(KoeFont.body)
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(KoeTokens.Palette.warningGraphic.color)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            HStack(spacing: KoeTokens.Spacing.sm) { RecordingActions(library: library, recording: recording) }
         }
-        .textSelection(.enabled)
         .padding(KoeTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }

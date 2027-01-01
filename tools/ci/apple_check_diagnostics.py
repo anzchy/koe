@@ -24,7 +24,7 @@ MAX_SOURCE_FILES = 1024
 MAX_SOURCE_ENTRIES = 8192
 MAX_LINES = 12000
 MAX_LINE_CHARS = 4096
-CHECKS = frozenset(('koekit-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
+CHECKS = frozenset(('koekit-tests', 'koe-app-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
                    'native-app-build', 'contracts', 'command-safety', 'credentials',
                    'swift-credentials', 'python-regressions', 'python-native-regressions', 'delegator-tests'))
 EXCEPTIONS = frozenset(('AssertionError', 'ImportError', 'ModuleNotFoundError', 'TypeError',
