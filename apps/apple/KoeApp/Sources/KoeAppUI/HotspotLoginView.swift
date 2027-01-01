@@ -37,7 +37,7 @@ struct HotspotLoginView: View {
             }
         }
         .font(KoeFont.body)
-        .onChange(of: login.announcement) { _, text in if isSpoken { announce(text) } }
+        .onChange(of: login.announcement) { _, new in if isSpoken { announce(new) } }
         // The window of the switch says it together with its title.
         .onAppear { if isSpoken, !asksAtOnce, login.state == .unreadable { announce(login.announcement) } }
         .onDisappear(perform: login.conceal)

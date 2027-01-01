@@ -10,11 +10,16 @@ import Testing
 @MainActor private final class HiddenWindow {
     private let window: NSWindow
     private(set) var heard: [String] = []
+    /// Those of `heard` that are not to be cut off.
+    private(set) var important: [String] = []
 
     init(_ view: some View, width: CGFloat = 600, height: CGFloat = 600) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
-        let announcer = Announcer { [weak self] text, _ in self?.heard.append(text) }
+        let announcer = Announcer { [weak self] text, isImportant in
+            self?.heard.append(text)
+            if isImportant { self?.important.append(text) }
+        }
         window.contentView = NSHostingView(rootView: view.environment(\.announce, announcer))
         update()
     }
@@ -111,12 +116,19 @@ import Testing
         defer { window.close() }
         // The stub names a file that does not exist, so it cannot be opened.
         app.player.show(app.library.recording("one"))
-        #expect(await window.wait { app.player.announcement != nil && window.heard == [app.player.announcement] })
+        #expect(await window.wait { app.player.announcement != nil && window.heard == [app.player.announcement?.text] })
         await stub.answer(problem: .missing)
         await app.library.load()
         #expect(await window.wait { window.heard.last == LibraryProblem.missing.title })
         await window.rest()
         #expect(window.heard.count == 2)
+        // The same once more, however short the time between.
+        await app.library.load()
+        app.player.retry()
+        await app.player.settle()
+        #expect(await window.wait { window.heard.count == 4 })
+        await window.rest()
+        #expect(window.heard.count == 4 && window.important == window.heard)
     }
 
     @Test func interruptedDownloadIsReadOnce() async {
@@ -127,6 +139,74 @@ import Testing
         #expect(await window.wait { window.heard == [app.downloads.earlierText] })
         await window.rest()
         #expect(window.heard.count == 1)
+        // Hidden and shown again, it is not news. Another result is.
+        app.downloads.show(.running(.receiving))
+        await window.rest()
+        app.downloads.show(.idle)
+        await window.rest()
+        #expect(window.heard.count == 1)
+        app.downloads.show(interrupted: [], recovered: 1)
+        #expect(await window.wait { window.heard.count == 2 && window.heard.last == app.downloads.earlierText })
+    }
+
+    @Test func failuresAreNotCutOff() async {
+        let app = app(), card = await CardFixture(), network = SwitchFixture(), text = DownloadText()
+        let window = listener(app, card.model, network.model)
+        defer { window.close() }
+        await card.scan()
+        #expect(await window.wait { window.heard.last == "请选择录音卡" })
+        #expect(window.important.isEmpty)
+        await card.connect()
+        await window.rest()
+        await card.submit(Synthetic.otherKey)
+        #expect(await window.wait { window.important == [CardProblem.wrongKey.title] })
+        let paused = DownloadPhase.paused(.interrupted), failed = DownloadPhase.finished(.failed(.checkFailed))
+        for (count, phase) in [(2, paused), (3, failed)] {
+            app.downloads.show(phase)
+            #expect(await window.wait { window.important.count == count && window.important.last == text.announcement(phase) })
+        }
+        app.downloads.show(.finished(.cancelled))
+        #expect(await window.wait { window.heard.last == text.announcement(.finished(.cancelled)) })
+        app.downloads.show(.idle)
+        // Each failed look at the last downloads, also if nothing else has changed.
+        for count in 4...5 {
+            app.downloads.show(interrupted: [], recovered: 0, failed: true)
+            #expect(await window.wait { window.important.count == count && window.important.last == app.downloads.earlierText })
+        }
+    }
+
+    // MARK: Without the main window
+
+    @Test func settingsReadTheKeychainsAnswerWhileTheyAreAlone() async {
+        let card = await CardFixture(), network = SwitchFixture()
+        await card.store.set(failsWrites: true)
+        let window = HiddenWindow(SettingsView(card: card.model, network: network.model))
+        defer { window.close() }
+        await card.pair()
+        #expect(await window.wait { window.important.last == CardNotice.keyNotSaved.text })
+        card.model.importTransport(Synthetic.otherTransport)
+        #expect(await window.wait { window.important.last == CardNotice.transportNotSaved.text })
+        await window.rest()
+        #expect(window.heard.filter { $0 == CardNotice.keyNotSaved.text || $0 == CardNotice.transportNotSaved.text }.count == 2)
+    }
+
+    @Test func onlyOneOfTwoWindowsReadsTheCard() async {
+        let app = app(), card = await CardFixture(), network = SwitchFixture(), text = CardNotice.transportNotSaved.text
+        await card.store.set(failsWrites: true)
+        let settings = HiddenWindow(SettingsView(card: card.model, network: network.model))
+        let main = HiddenWindow(MainView(model: app, card: card.model, network: network.model, quitter: nil), width: 1_120, height: 720)
+        defer { settings.close(); main.close() }
+        await main.rest()
+        card.model.importTransport(Synthetic.transport)
+        #expect(await main.wait { main.heard.contains(text) })
+        await settings.rest()
+        #expect(main.heard.filter { $0 == text }.count == 1 && settings.heard.isEmpty)
+        // From then on nobody else is there.
+        main.close()
+        await settings.rest()
+        card.model.importTransport(Synthetic.transport)
+        #expect(await settings.wait { settings.heard == [text] })
+        #expect(main.heard.filter { $0 == text }.count == 1)
     }
 
     @Test func failedClearingIsReadInTheWindowOfTheSwitch() async throws {
@@ -161,6 +241,34 @@ import Testing
         #expect(window.pressReturn())
         #expect(await window.wait { window.heard == [RecordingText.titleNotSaved] && window.focused != nil })
         #expect(window.focused === window.fields.first)
+    }
+
+    // MARK: Ending a batch
+
+    // The network needs nothing, so only the marker keeps the result open.
+    @Test func batchCanBeEndedWhileTheMarkerCannotBeCleared() async throws {
+        let fixture = try await WiFiFixture(replies: ["one": .foreign], marker: MemorySwitchMarker(failsClearing: true))
+        let network = fixture.network, downloads = fixture.downloads
+        let window = HiddenWindow(NetworkSwitchView(network: network, downloads: downloads))
+        defer { window.close() }
+        #expect(await fixture.run())
+        #expect(downloads.phase == .paused(.notTheCard) && fixture.report?.needsAttention == false)
+        await window.rest()
+        #expect(!window.pressEscape()) // "done" is enough
+        for _ in 0..<2 {
+            await fixture.finishSwitch()
+            #expect(network.markerRemains && network.isPresented && !downloads.canCancelAll(behind: network))
+        }
+        await window.rest()
+        #expect(window.pressEscape()) // puts the result aside
+        #expect(await window.wait { !network.isPresented })
+        #expect(downloads.phase == .paused(.notTheCard) && downloads.canCancelAll(behind: network))
+        downloads.cancelAll()
+        await fixture.settleDownloads()
+        #expect(!downloads.isActive)
+        #expect(await fixture.marker.read() != nil)
+        #expect(!network.canQuit && network.phase != .idle)
+        await fixture.close()
     }
 
     // MARK: Keys

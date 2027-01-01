@@ -21,6 +21,8 @@ import Observation
     /// The card has accepted a typed key, and the keychain has not answered yet.
     private var isSavingKey = false
     public let isDemo: Bool
+    /// The main window is open and has `moment` read. Otherwise the settings do.
+    public var isReadByMainWindow = false
     /// A download uses this connection until it has ended.
     public private(set) var isDownloading = false
     /// The recordings on the connected card.
@@ -139,10 +141,12 @@ import Observation
         let replaces = savedCards.contains { $0.serial == record.card.serial }
         do {
             try await vault.save(record)
+            isSavingKey = false
             unsaved = nil
             savedCards = (savedCards.filter { $0.serial != record.card.serial } + [record.card]).sorted { $0.name < $1.name }
             if connectedCard != nil { notice = replaces ? .keyReplaced : .keySaved }
         } catch {
+            isSavingKey = false
             guard connectedCard != nil else { return }
             unsaved = record
             notice = replaces ? .newKeyNotSaved : .keyNotSaved
@@ -275,7 +279,6 @@ import Observation
             watch(access)
             if attempt.typed != nil, let marker = card.marker {
                 await save(CardRecord(card: SavedCard(serial: serial, name: card.name, marker: marker), key: key))
-                isSavingKey = false
             }
         } catch { fail(error) }
     }

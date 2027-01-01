@@ -24,5 +24,8 @@ public struct PlaybackText: Sendable {
 
 extension PlayerModel {
     /// Read by VoiceOver when it appears.
-    public var announcement: String? { if case .failed(let problem) = phase { problem.message } else { nil } }
+    public var announcement: Announcement? {
+        guard case .failed(let problem) = phase else { return nil }
+        return Announcement(text: problem.message, isImportant: true, number: failures)
+    }
 }
