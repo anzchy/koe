@@ -27,13 +27,17 @@ private final class SafetySandbox {
     func path(_ name: String) -> String { url.appendingPathComponent(name).path }
     func names(_ name: String) throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: path(name)).sorted() }
     func bytes(_ name: String) throws -> Data { try Data(contentsOf: url.appendingPathComponent(name)) }
-    func selfCheck() throws -> SelfCheckReply {
-        let end = try harness(["--c6-controlled-space-selfcheck-v1", url.path, path("report.json")])
+    func selfCheck() async throws -> SelfCheckReply {
+        let end = try await harness(["--c6-controlled-space-selfcheck-v1", url.path, path("report.json")])
         #expect(end.code == 0 && end.output == "C6_SELFCHECK_FACTS_WRITTEN\n" && end.diagnostic.isEmpty)
         return try JSONDecoder().decode(SelfCheckReply.self, from: bytes("report.json"))
     }
 }
-private func harness(_ arguments: [String]) throws -> (code: Int32, output: String, diagnostic: String) {
+private func harness(_ arguments: [String]) async throws -> (code: Int32, output: String, diagnostic: String) {
+    try await StoreTestBlocking.run { try harnessOnWorker(arguments) }
+}
+// Synchronous ONLY on StoreTestBlocking.
+private func harnessOnWorker(_ arguments: [String]) throws -> (code: Int32, output: String, diagnostic: String) {
     var package = URL(fileURLWithPath: #filePath); for _ in 0..<3 { package.deleteLastPathComponent() }
     let child = Process(), output = Pipe(), errors = Pipe(), ended = DispatchSemaphore(value: 0)
     child.executableURL = package.appendingPathComponent(".build/debug/RetentionProcessHarness"); child.arguments = arguments
@@ -56,12 +60,12 @@ private struct FillExpectation {
     }
 }
 
-@Suite(.serialized) struct C6HarnessSafetyTests {
+@Suite(.serialized, .storeExecutor) struct C6HarnessSafetyTests {
     private static let sentinel = Data("not-created-by-the-filler".utf8)
 
     // Budget 16,384 bytes, 64 attempts, 3 zero writes, 8 interruptions; 4,096 then 512 byte writes.
-    @Test func everyWriteLimitAndErrorStopsBeforeTheNextStage() throws {
-        let sandbox = try SafetySandbox(), reply = try sandbox.selfCheck()
+    @Test func everyWriteLimitAndErrorStopsBeforeTheNextStage() async throws {
+        let sandbox = try SafetySandbox(), reply = try await sandbox.selfCheck()
         #expect(reply.schema == "koe-c6-selfcheck-v1" && reply.evidence == "simulated")
         let expected: [FillExpectation] = [
             .init("simulatedFull", "noSpace", written: 6_144, attempts: 4, code: ENOSPC, stop: nil),
@@ -93,8 +97,8 @@ private struct FillExpectation {
         #expect(reply.fills.values.allSatisfy { $0.fill.simulated && !$0.fill.realENOSPC }) // simulation never becomes evidence
     }
 
-    @Test func cleanupTouchesOnlyTheObjectThisRunCreated() throws {
-        let sandbox = try SafetySandbox(), reply = try sandbox.selfCheck()
+    @Test func cleanupTouchesOnlyTheObjectThisRunCreated() async throws {
+        let sandbox = try SafetySandbox(), reply = try await sandbox.selfCheck()
         for name in ["existingFile", "existingLink"] {
             let actual = try #require(reply.fills[name])
             #expect(actual.fill.outcome == "createRefused" && actual.fill.bytesWritten == 0 && actual.fill.cleanup == "notOwned", Comment(rawValue: name))
@@ -126,8 +130,8 @@ private struct FillExpectation {
         #expect(try sandbox.bytes("directoryReplaced-moved/filler-first").count == 4_096)
     }
 
-    @Test func volumeMarkerAndReportRulesRefuseEverythingButTheNamedSmallVolume() throws {
-        let reply = try SafetySandbox().selfCheck()
+    @Test func volumeMarkerAndReportRulesRefuseEverythingButTheNamedSmallVolume() async throws {
+        let reply = try await SafetySandbox().selfCheck()
         #expect(reply.volumes == ["good": "accepted", "largestAllowed": "accepted", "similarDiskNumber": "accepted",
             "oneByteTooLarge": "tooLarge", "overflowedSize": "tooLarge", "rootFileSystem": "systemVolume", "systemDevice": "systemVolume",
             "notMountPoint": "notMountPoint", "otherImage": "wrongSource", "networkSource": "wrongSource", "systemContainer": "systemDisk",
@@ -139,7 +143,7 @@ private struct FillExpectation {
     }
 
     // The real command itself, only against places it must refuse.
-    @Test func realCommandRefusesUnqualifiedPlacesWithoutWriting() throws {
+    @Test func realCommandRefusesUnqualifiedPlacesWithoutWriting() async throws {
         let sandbox = try SafetySandbox(marker: false), ordinary = sandbox.url.appendingPathComponent("ordinary")
         try FileManager.default.createDirectory(at: ordinary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try Data("koe-c6-controlled-space-v1\n".utf8).write(to: ordinary.appendingPathComponent(".koe-c6-controlled-space-v1"))
@@ -155,7 +159,7 @@ private struct FillExpectation {
             (["--c6-controlled-space-selfcheck-v1", sandbox.url.path, report], ["sandbox"])
         ]
         for (arguments, reasons) in refused {
-            let end = try harness(arguments), words = end.diagnostic.split(separator: "\n").first?.split(separator: " ").map(String.init) ?? []
+            let end = try await harness(arguments), words = end.diagnostic.split(separator: "\n").first?.split(separator: " ").map(String.init) ?? []
             #expect(end.code == 78 && end.output.isEmpty, Comment(rawValue: arguments[0]))
             #expect(words.count == 2 && words[0] == "C6_REFUSED" && reasons.contains(words[1]), Comment(rawValue: end.diagnostic))
         }

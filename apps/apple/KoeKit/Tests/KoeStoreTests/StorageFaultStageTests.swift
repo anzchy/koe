@@ -36,7 +36,7 @@ private func expected(_ stage: StageCase) -> StageExpectation {
     }
 }
 
-@Suite struct StorageFaultStageTests {
+@Suite(.storeExecutor) struct StorageFaultStageTests {
     @Test(arguments: StageCase.allCases)
     private func eachStageFailureKeepsTheOldCopyStopsTheQueueAndRecoversOnlyLocally(stage: StageCase) async throws {
         let want = expected(stage)

@@ -13,7 +13,7 @@ private enum CleanupKillCase: String, CaseIterable, Sendable {
 }
 private enum CleanupKillConflict: String, CaseIterable, Sendable { case reusedOriginalDamaged, receiptPathReplaced }
 
-@Suite(.serialized) struct C6CleanupKillTests {
+@Suite(.serialized, .storeExecutor) struct C6CleanupKillTests {
     @Test(arguments: CleanupKillCase.allCases)
     private func killedCleanupConvergesToOneRegistrationAndOneFile(value: CleanupKillCase) async throws {
         let scene = try await C6CleanupScene.make(reuse: value.reuse), audio = scene.fixture.audio, bytes = scene.fixture.bytes
@@ -22,7 +22,7 @@ private enum CleanupKillConflict: String, CaseIterable, Sendable { case reusedOr
         #expect(try repairFiles(audio) == left)
         #expect(try Data(contentsOf: scene.formal) == bytes)
 
-        let end = try scene.child(value.before ? "beforeTemporaryUnlink" : "afterTemporaryUnlink")
+        let end = try await scene.child(value.before ? "beforeTemporaryUnlink" : "afterTemporaryUnlink")
         try #require(end.held && end.code == SIGKILL)
         #expect(try repairFiles(audio) == (value.before ? left : clean)) // the kill hit the named side of the removal
 
@@ -50,7 +50,7 @@ private enum CleanupKillConflict: String, CaseIterable, Sendable { case reusedOr
     private func proofLostAfterTheKillKeepsTheTemporary(conflict: CleanupKillConflict) async throws {
         let reuse = conflict == .reusedOriginalDamaged
         let scene = try await C6CleanupScene.make(reuse: reuse), audio = scene.fixture.audio, bytes = scene.fixture.bytes
-        let end = try scene.child("beforeTemporaryUnlink")
+        let end = try await scene.child("beforeTemporaryUnlink")
         try #require(end.held && end.code == SIGKILL)
         let formalBytes: Data, reason: LocalRepairRetentionReason
         if reuse {
@@ -65,7 +65,7 @@ private enum CleanupKillConflict: String, CaseIterable, Sendable { case reusedOr
         let partInode = try c6CleanupInode(scene.part), kept = RepairFiles(partials: 1, formals: 1, inodes: 2)
         #expect(try repairFiles(audio) == kept)
 
-        let refused = try scene.child("beforeTemporaryUnlink")
+        let refused = try await scene.child("beforeTemporaryUnlink")
         #expect(!refused.held && refused.code == 4 && refused.output == "C6_CLEANUP_NOT_HELD retained.\(reason.rawValue)\n")
         for _ in 1...2 {
             let library = try await scene.reopen(), repair = LocalRepair(library: library)
@@ -83,10 +83,10 @@ private enum CleanupKillConflict: String, CaseIterable, Sendable { case reusedOr
 
     @Test func childRefusesUnknownBoundaryAndUnmarkedDirectory() async throws {
         let scene = try await C6CleanupScene.make(reuse: false), left = try repairFiles(scene.fixture.audio)
-        let unknown = try scene.child("anyOtherMoment")
+        let unknown = try await scene.child("anyOtherMoment")
         #expect(!unknown.held && unknown.code == 78 && unknown.output.isEmpty)
         try FileManager.default.removeItem(at: scene.fixture.parent.appendingPathComponent(".koe-c6-cleanup-v1"))
-        let unmarked = try scene.child("beforeTemporaryUnlink")
+        let unmarked = try await scene.child("beforeTemporaryUnlink")
         #expect(!unmarked.held && unmarked.code == 78 && unmarked.output.isEmpty)
         #expect(try repairFiles(scene.fixture.audio) == left)
     }

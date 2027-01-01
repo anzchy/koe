@@ -17,7 +17,7 @@ private final class AllowanceSamples: @unchecked Sendable {
     }
     func values() -> [String: Int64] { lock.lock(); defer { lock.unlock() }; return peak }
 }
-@Suite struct StorageFaultAllowanceTests {
+@Suite(.storeExecutor) struct StorageFaultAllowanceTests {
     // Allocated bytes of the state directory (database plus live rollback journal)
     // for the first managed download of a new library, which also creates the
     // business tables. Audio bytes are excluded: preflight adds them separately.

@@ -17,7 +17,7 @@ private func replaceWithTwin(_ url: URL, bytes: Data) throws {
     guard rename(twin.path, url.path) == 0 else { throw RepairSetupFailure() }
 }
 
-@Suite struct LocalRepairCleanupTests {
+@Suite(.storeExecutor) struct LocalRepairCleanupTests {
     @Test func publishedDuplicateNameIsRemovedOnceAndFormalFileIsUntouched() async throws {
         let fixture = try await PR46Fixture.make(), residue = try await repairResidue(fixture)
         #expect(try repairFiles(fixture.audio) == .init(partials: 1, formals: 1, inodes: 1))

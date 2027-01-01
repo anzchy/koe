@@ -16,7 +16,7 @@ private final class C6CleanupOutput: @unchecked Sendable {
     func append(_ data: Data) { lock.lock(); if bytes.count <= 4_096 { bytes.append(data) }; lock.unlock() }
     func value() -> Data { lock.lock(); defer { lock.unlock() }; return bytes }
 }
-struct C6CleanupChildEnd { let held: Bool, code: Int32, output: String }
+struct C6CleanupChildEnd: Sendable { let held: Bool, code: Int32, output: String }
 
 // One synthetic library with one real leftover, owned by this test alone.
 final class C6CleanupScene {
@@ -46,11 +46,14 @@ final class C6CleanupScene {
     }
     func reopen() async throws -> KoeLibrary { try await KoeLibrary.open(.openExisting(fixture.reference)) }
 
-    func child(_ boundary: String) throws -> C6CleanupChildEnd {
-        try Self.child([fixture.parent.path, fixture.reference.libraryID.rawValue.uuidString, operation.rawValue.uuidString, boundary], boundary: boundary)
+    func child(_ boundary: String) async throws -> C6CleanupChildEnd {
+        let arguments = [fixture.parent.path, fixture.reference.libraryID.rawValue.uuidString, operation.rawValue.uuidString, boundary]
+        defer { withExtendedLifetime(self) {} } // the directory outlives the child
+        return try await StoreTestBlocking.run { try Self.child(arguments, boundary: boundary) }
     }
-    // Kills only the process it started, and only after the exact ready line.
-    static func child(_ arguments: [String], boundary: String) throws -> C6CleanupChildEnd {
+    // Synchronous ONLY on StoreTestBlocking. Kills only the process it started,
+    // and only after the exact ready line.
+    private static func child(_ arguments: [String], boundary: String) throws -> C6CleanupChildEnd {
         var package = URL(fileURLWithPath: #filePath); for _ in 0..<3 { package.deleteLastPathComponent() }
         let process = Process(), input = Pipe(), output = Pipe(), captured = C6CleanupOutput()
         let activity = DispatchSemaphore(value: 0), ended = DispatchSemaphore(value: 0), drained = DispatchSemaphore(value: 0)

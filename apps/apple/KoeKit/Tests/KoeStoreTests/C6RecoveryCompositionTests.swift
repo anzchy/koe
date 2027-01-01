@@ -27,7 +27,7 @@ private func issue(_ body: () async throws -> Void) async -> StoreIssue? {
     do { try await body(); return nil } catch { return error as? StoreIssue }
 }
 
-@Suite struct C6RecoveryCompositionTests {
+@Suite(.storeExecutor) struct C6RecoveryCompositionTests {
     @Test func damageFoundWhileOpenStopsEveryRepairActionBeforeAnyFileChanges() async throws {
         let fixture = try await PR46Fixture.make(), residue = try await repairResidue(fixture), repair = LocalRepair(library: fixture.library)
         #expect(try await repair.inspect().items.map(\.action) == [.cleanRedundantTemporary]) // it would be removable

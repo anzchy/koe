@@ -7,7 +7,7 @@ import KoeDownload
 
 private enum DirectoryFault: String, CaseIterable, Sendable { case libraryGone, audioGone, audioReplaced, audioSymlink, stateGone }
 
-@Suite struct LocalRepairDirectoryTests {
+@Suite(.storeExecutor) struct LocalRepairDirectoryTests {
     // C1's guards stay the only authority: repair refuses, creates nothing, and
     // works again on the same library once the original location is back.
     @Test(arguments: DirectoryFault.allCases)
