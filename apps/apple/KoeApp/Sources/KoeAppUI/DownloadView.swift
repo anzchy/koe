@@ -143,7 +143,8 @@ private struct DownloadButtons: View {
         } else if downloads.canCancelCurrent, downloads.remainingCount > 1 {
             Button("取消这条", action: downloads.cancelCurrent)
         }
-        Button("取消全部下载", action: downloads.cancelAll).keyboardShortcut(.cancelAction)
+        // No Escape key: it is pressed to leave all kinds of things. The menu has ⌘.
+        Button("取消全部下载", action: downloads.cancelAll)
     }
 
     private func perform(_ action: DownloadAction) {
@@ -209,7 +210,7 @@ struct DownloadStrip: View {
         let downloads = model.downloads
         if downloads.phase != .idle {
             if model.page == .library { bar { current(downloads) } }
-        } else if let note = text.interrupted(downloads.interrupted, recovered: downloads.recovered, failed: downloads.recoveryFailed) {
+        } else if let note = downloads.earlierText {
             bar { earlier(downloads, note) }
         }
     }
@@ -264,6 +265,6 @@ struct DownloadCommands: View {
             .disabled(!downloads.canStart(from: card))
         Button("取消全部下载", action: downloads.cancelAll)
             .keyboardShortcut(".")
-            .disabled(!downloads.isActive)
+            .disabled(!downloads.canCancelAll(behind: network))
     }
 }

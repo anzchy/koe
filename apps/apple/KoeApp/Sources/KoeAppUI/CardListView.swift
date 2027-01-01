@@ -75,12 +75,13 @@ private struct CardRecordingRow: View {
 /// How much is selected. The button that downloads it is in the detail column.
 private struct SelectionBar: View {
     let list: CardListModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         HStack(spacing: KoeTokens.Spacing.sm) {
             Text(list.selectionText).font(KoeFont.listSubtitle)
             Spacer(minLength: 0)
-            Button("全选未下载项", action: list.selectAllNew).disabled(list.newCount == 0)
+            Button("全选未下载项", action: { announce(list.selectAllNew()) }).disabled(list.newCount == 0)
         }
         .padding(.horizontal, KoeTokens.Spacing.md)
         .padding(.vertical, KoeTokens.Spacing.sm)
@@ -94,6 +95,7 @@ struct CardListPanel: View {
     let connected: ConnectedCard
     let downloads: DownloadModel
     let network: NetworkSwitchModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         let list = card.list
@@ -130,7 +132,7 @@ struct CardListPanel: View {
             .frame(maxWidth: .infinity)
         }
         .onAppear(perform: list.load)
-        .onChange(of: announcement) { _, text in AccessibilityNotification.Announcement(text).post() }
+        .onChange(of: announcement) { _, text in announce(text) }
     }
 
     /// Wi-Fi first, where it can be used. It asks before anything changes.
@@ -188,13 +190,14 @@ struct CardListPanel: View {
 /// The menu for the list of the connected card.
 struct CardListCommands: View {
     let list: CardListModel
+    @Environment(\.announce) private var announce
 
     var body: some View {
         Button("重新读取清单", action: list.refresh)
             .keyboardShortcut("r")
             .disabled(!list.canRefresh)
         Divider()
-        Button("全选未下载项", action: list.selectAllNew)
+        Button("全选未下载项") { announce(list.selectAllNew()) }
             .keyboardShortcut("a", modifiers: [.command, .shift])
             .disabled(list.newCount == 0)
         Button("取消选择") { list.selection = [] }

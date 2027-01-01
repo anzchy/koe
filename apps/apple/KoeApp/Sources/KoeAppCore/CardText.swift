@@ -107,3 +107,38 @@ extension CardNotice {
 
     public var isWarning: Bool { [.transportNotSaved, .keyNotSaved, .newKeyNotSaved].contains(self) }
 }
+
+extension CardMoment {
+    /// "Connected" waits for the keychain's answer, so that both are one sentence.
+    private var isUndecided: Bool { isSavingKey && isConnected }
+    private var isConnected: Bool { if case .connected = phase { true } else { false } }
+    /// The list is read from the card at once, and what it says must not cut this off.
+    public var isImportant: Bool { isConnected || notice?.isWarning == true }
+
+    /// What VoiceOver reads when `earlier` has become this, or `nil`.
+    public func announcement(after earlier: CardMoment) -> String? {
+        // A download uses up the connection, and tells how that ended.
+        guard !isDownloading, !earlier.isDownloading, !isUndecided else { return nil }
+        let notice = notices == earlier.notices ? nil : notice
+        let isNewPhase = phase != earlier.phase || earlier.isUndecided
+        guard isNewPhase, notice?.namesTheConnection != true else { return notice?.text }
+        return [phase == .choosing ? "请选择录音卡" : phase.status, notice?.text].compactMap { $0 }.joined(separator: "。")
+    }
+}
+
+extension CardNotice {
+    /// Its text already says whether there is a connection.
+    fileprivate var namesTheConnection: Bool { [.keyNotSaved, .newKeyNotSaved, .disconnected, .downloadEnded].contains(self) }
+}
+
+extension CardEditLock {
+    public var text: String {
+        switch self {
+        case .busy: "正在扫描或连接录音卡，现在不能更换。可以先在“连接状态”里取消。"
+        case .downloading: "正在下载，现在不能更换。下载结束后就可以。"
+        case .reading: "正在读取本机钥匙串，读完才能更换。"
+        case .unreadable: "读不到本机钥匙串，现在不能更换。请先处理“连接状态”里的提示。"
+        case .noTransport: "还没有传输层配置。请先导入，再更换密钥。"
+        }
+    }
+}

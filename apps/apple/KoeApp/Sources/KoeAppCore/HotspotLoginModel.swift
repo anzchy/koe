@@ -6,7 +6,7 @@ typealias Pause = @Sendable (Duration) async -> Void
 
 public enum HotspotLoginState: Sendable { case unknown, missing, ready, unreadable }
 public enum HotspotLoginNotice: CaseIterable, Sendable {
-    case copied, notSaved
+    case copied, saved, notSaved
     /// A stored login was entered again.
     case replaced, notReplaced, kept
 }
@@ -133,7 +133,7 @@ public enum HotspotLoginLock: CaseIterable, Sendable { case switching, transferr
                     self.login = new
                     self.state = .ready
                     self.isEditing = false
-                    if replaces { self.notice = .replaced }
+                    self.notice = replaces ? .replaced : .saved
                 } catch {
                     guard self.account == account else { return }
                     self.notice = replaces ? .notReplaced : .notSaved

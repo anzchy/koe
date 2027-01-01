@@ -4,6 +4,8 @@ import Foundation
 public struct RecordingText: Sendable {
     public init() {}
 
+    public static let titleNotSaved = "标题没有保存。请重试。"
+
     public func title(_ recording: Recording) -> String {
         if let title = recording.title, !title.allSatisfy(\.isWhitespace) { return title }
         return recording.recordedAt == nil ? "未命名的录音" : moment(recording) + " 的录音"

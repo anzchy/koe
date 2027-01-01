@@ -7,6 +7,9 @@ struct HotspotLoginView: View {
     let login: HotspotLoginModel
     /// Without a stored login the form is shown at once. The settings show a button instead.
     var asksAtOnce = true
+    /// False while another window shows the same and has it read.
+    var isSpoken = true
+    @Environment(\.announce) private var announce
 
     var body: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.sm) {
@@ -19,7 +22,7 @@ struct HotspotLoginView: View {
                     LabeledContent("还没有保存") { editButton("输入…", label: "输入热点名称和密码") }
                 }
             case .unreadable:
-                Text("读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。").foregroundStyle(KoeTokens.Palette.errorText.color)
+                Text(HotspotLoginModel.unreadableText).foregroundStyle(KoeTokens.Palette.errorText.color)
                 Button("重试", action: login.reload)
             case .ready:
                 if login.isEditing { HotspotLoginForm(login: login, canCancel: true) } else { stored }
@@ -34,9 +37,9 @@ struct HotspotLoginView: View {
             }
         }
         .font(KoeFont.body)
-        .onChange(of: login.notice) { _, notice in
-            if let notice { AccessibilityNotification.Announcement(notice.text).post() }
-        }
+        .onChange(of: login.announcement) { _, text in if isSpoken { announce(text) } }
+        // The window of the switch says it together with its title.
+        .onAppear { if isSpoken, !asksAtOnce, login.state == .unreadable { announce(login.announcement) } }
         .onDisappear(perform: login.conceal)
     }
 
@@ -70,24 +73,28 @@ struct HotspotLoginView: View {
 
 /// The entries live only in this view, and are cleared once accepted or when it goes away.
 private struct HotspotLoginForm: View {
+    private enum Field { case name, phrase }
+
     let login: HotspotLoginModel
     let canCancel: Bool
     @State private var name = ""
     @State private var phrase = ""
     @State private var problem: HotspotLoginProblem?
-    @FocusState private var isNameFocused: Bool
+    @FocusState private var focus: Field?
+    @Environment(\.announce) private var announce
 
     var body: some View {
         Text(login.state == .ready ? "请重新输入这张录音卡热点的名称和密码。存入钥匙串后才会替换原来的。"
                                    : "请输入录音卡热点的名称和密码。只需输入一次，只存入本机钥匙串。")
             .foregroundStyle(.secondary)
         TextField("热点名称", text: $name)
-            .focused($isNameFocused)
+            .focused($focus, equals: .name)
+            .onSubmit { focus = .phrase }
             .onAppear {
                 name = login.name ?? "" // shown anyway, and often right
-                isNameFocused = true
+                focus = .name
             }
-        SecureField("热点密码", text: $phrase).onSubmit(save)
+        SecureField("热点密码", text: $phrase).focused($focus, equals: .phrase).onSubmit(save)
         if let problem {
             Label(problem.text, systemImage: "exclamationmark.triangle.fill")
                 .font(KoeFont.listSubtitle)
@@ -114,6 +121,6 @@ private struct HotspotLoginForm: View {
     // Kept until the keychain has accepted them: the form goes away then.
     private func save() {
         problem = login.save(name: name, phrase: phrase)
-        if let problem { AccessibilityNotification.Announcement(problem.text).post() }
+        announce(problem?.text)
     }
 }

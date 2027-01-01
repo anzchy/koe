@@ -13,6 +13,7 @@ struct SecretForm: View {
     @State private var text = ""
     @State private var hint: String?
     @FocusState private var isFocused: Bool
+    @Environment(\.announce) private var announce
 
     /// `submit` returns false if the format was refused. Nothing can be submitted while `isBusy`.
     init(label: String, button: String, isDemo: Bool, isBusy: Bool = false, cancel: (@MainActor () -> Void)? = nil,
@@ -58,7 +59,7 @@ struct SecretForm: View {
         guard !isBusy else { return } // also reached with the Return key
         if let problem = CardText.formatHint(text) {
             hint = problem
-            AccessibilityNotification.Announcement(problem).post()
+            announce(problem)
         } else if submit(text) {
             text = ""
         }

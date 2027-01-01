@@ -21,6 +21,7 @@ struct PlaybackBar: View {
         .padding(KoeTokens.Spacing.lg)
         .frame(maxWidth: .infinity)
         .background(KoeTokens.Palette.bgElevated.color, in: .rect(cornerRadius: KoeTokens.Radius.card))
+        .overlay { KoeCardBorder() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("播放")
     }
