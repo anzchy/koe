@@ -15,7 +15,7 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .library: RecordingListView(library: model.library)
-                case .card: NearbyCardList(card: card)
+                case .card: CardColumn(card: card)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.listMin, ideal: KoeTokens.Size.listIdeal, max: KoeTokens.Size.listMax)
@@ -37,6 +37,8 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()
         }
+        .onChange(of: library.selectedRecording, initial: true) { model.selectionChanged() }
+        .background(PlaybackKeyMonitor(player: model.player))
         .task { if model.takeSettingsRequest() { openSettings() } }
         .task { await library.load() }
     }

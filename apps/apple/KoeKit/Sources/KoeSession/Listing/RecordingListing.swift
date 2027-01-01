@@ -119,6 +119,7 @@ public actor RecordingListing: ListProviding {
     }
 
     public func selectionIntent(for entry: RecordingEntry, forceDownload: Bool = false) throws -> ListingSelectionIntent {
+        guard entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw ListingFailure.exceedsFileLimit }
         do {
             guard let seen = userSnapshot, let token = viewID, lastResult?.isDownloadReady == true, !reading else { throw ListingFailure.incomplete }
             let key = try RecordingMetadata(entry)
@@ -129,6 +130,7 @@ public actor RecordingListing: ListProviding {
 
     public func candidate(for entry: RecordingEntry) async throws -> CandidateMatch {
         guard !reading else { throw ListingFailure.busy }
+        guard entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw ListingFailure.exceedsFileLimit }
         let operation = revision
         do {
             let resolved = try await resolveCandidate(entry)

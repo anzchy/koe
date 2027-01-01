@@ -75,6 +75,8 @@ Connection checks and reasons (#95):
 
 ## What the App uses
 
+- A complete list may contain recordings larger than `ReceiveLimits.maximumFileBytes`. They cannot be
+  selected (`ListingFailure.exceedsFileLimit`), authorized or queued; the other recordings can.
 - `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
   database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
   `pendingReview`). `present` does not mean that the content was verified.

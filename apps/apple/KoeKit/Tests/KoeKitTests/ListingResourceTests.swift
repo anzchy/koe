@@ -71,7 +71,8 @@ private func checkPayloads(_ frames: [Data]) async throws -> ListingReadResult {
     func singleFileSizeIsOnlyMetadataHere(size: UInt64) async throws {
         let data = try Frame(command: 0x43, body: Data("1,synthetic,20260101000000,\(size);".utf8)).encoded()
         let result = try await checkPayloads([data])
-        #expect(result.isDownloadReady == (size <= 134217728))
+        // A larger recording is listed too; ListingOversizedTests shows that it cannot be selected.
+        #expect(result.isDownloadReady && result.snapshot.entries.map(\.byteCount) == [size])
     }
 
     @Test(arguments: ["20240229123456", "2024-02-29 12:34:56"])

@@ -61,13 +61,14 @@ enum SyntheticRecording {
         return Data(page)
     }()
 
+    static let digest: String = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+
     static func register(in library: KoeLibrary, name: String = "synthetic", time: String = "20260101080000",
                          title: String? = nil) async throws -> (id: Recording.ID, file: URL) {
         let copy = CopyID(), recording = RecordingID()
         let path = try ManagedRelativePath("audio/" + copy.rawValue.uuidString.lowercased() + ".ogg")
         let file = await library.root.location.appending(path: path.value)
         try bytes.write(to: file, options: .withoutOverwriting)
-        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         _ = try await library.registerCompleteCopy(CompleteCopyRegistration(
             operationID: OperationID(), attemptID: AttemptID(), recordingID: recording,
             source: RecordingSource(id: SourceID(), verifiedSerial: "SYNTHETIC-APP", originalName: name,
