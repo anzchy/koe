@@ -49,7 +49,7 @@ extension CardListModel {
     public var message: CardListMessage? {
         switch state {
         case .unread: return nil
-        case .reading: return CardListMessage(title: "正在读取清单", note: "录音较多时需要几分钟。请让录音卡留在附近。", isBusy: true)
+        case .reading: return CardListMessage(title: "正在读取清单", note: "录音越多，时间越长；1000 条至少需要 20 分钟。请让录音卡留在附近，读取时不要断开。", isBusy: true)
         case .failed(let problem):
             let part = recordings.isEmpty ? "" : "现在列出的 \(recordings.count) 条只是一部分。"
             return CardListMessage(title: problem.title, note: problem.note + part, action: .readAgain, isProblem: true)

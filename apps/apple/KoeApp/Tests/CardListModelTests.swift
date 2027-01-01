@@ -300,6 +300,34 @@ import Testing
         #expect(fixture.list.recordings.count == 1 && fixture.list.choice == nil)
     }
 
+    @Test func lateLibraryAnswerAfterDisconnectingIsIgnored() async {
+        let fixture = CardListFixture([.synthetic("old")])
+        await fixture.copies.holdNextCheck()
+        fixture.list.begin(with: fixture.card)
+        fixture.list.load()
+        while await !fixture.copies.isHolding { await Task.yield() }
+        fixture.list.end()
+        await fixture.copies.release()
+        for _ in 0..<100 { await Task.yield() }
+        #expect(fixture.list.recordings.isEmpty && fixture.list.state == .unread && fixture.list.library == .unknown)
+    }
+
+    @Test func lateLibraryAnswerForTheOldCardIsIgnored() async {
+        // Both cards have an identical recording, so an old answer would fit the new list.
+        let fixture = CardListFixture([.synthetic("one")], copies: ["one": .inLibrary])
+        await fixture.copies.holdNextCheck()
+        fixture.list.begin(with: fixture.card)
+        fixture.list.load()
+        while await !fixture.copies.isHolding { await Task.yield() }
+        await fixture.copies.answer()
+        fixture.list.begin(with: StubCard([.synthetic("one")]))
+        fixture.list.load()
+        await fixture.list.settle()
+        await fixture.copies.release()
+        for _ in 0..<100 { await Task.yield() }
+        #expect(fixture.recording("one")?.copy == .notDownloaded && fixture.list.library == .known)
+    }
+
     @Test func lateListOfTheOldCardIsIgnored() async {
         let fixture = CardListFixture([.synthetic("old")])
         await fixture.card.holdNextRead()
