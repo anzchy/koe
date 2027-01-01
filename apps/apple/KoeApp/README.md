@@ -204,6 +204,8 @@ KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
 也可以把身份写在 `apps/apple/KoeApp/.signing.local` 的第一行，git 会忽略它。两者都没有时，脚本直接报错。
 脚本不显示身份，但本机的构建日志可能含有它，不要外传。CI 仍用不签名的构建，不经过这个脚本。
 
+这个版本带有你的证书信息，只在自己的 Mac 上使用，不要发布。
+
 ### 钥匙串实测
 
 只在 Debug 构建中存在，不带参数就不会运行。它只读写合成值，并使用单独的服务名。
@@ -211,3 +213,19 @@ KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
 ```sh
 koe.app/Contents/MacOS/koe --keychain-check=write   # 还有 update、read、delete
 ```
+
+## 公开安装包
+
+```sh
+bash tools/package_release.sh
+```
+
+结果在 `apps/apple/KoeApp/.build/release/koe-版本号/`：一个 zip 和它的 SHA-256。全部检查通过后，这个文件夹才会出现；已有同版本的包时不覆盖。
+
+- 只用临时签名。签名中有证书或团队编号就失败，两个架构都查。
+- 编译产物的调试符号含有本机路径，所以先去掉它，再签名。
+- 检查规则在 `tools/ci/release_check.py`。它只输出固定代码，不显示命中的内容。App 里多出或缺少文件都会失败；确实要增加文件时，改其中的 `EXPECTED`。
+- 第三方许可声明在 `App/ThirdPartyLicenses.txt`，随 App 分发。依赖源码里提到版权的每一行都要在声明中，缺一行就失败：从源码中补上原文；新依赖还要加进 `THIRD_PARTY`。检查不能代替人：升级依赖时要重新核对许可。
+- `unfinished.*` 文件夹里有日志和调试符号，含本机路径，不要外传。不需要时手动删除。
+
+给用户的说明见 [`docs/install-0.0.1.md`](../../../docs/install-0.0.1.md)。
