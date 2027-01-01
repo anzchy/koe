@@ -117,6 +117,66 @@ import Testing
         await fixture.app.close()
     }
 
+    // Only the second check has seen the first original. That counts as much as a first one,
+    // also after the last recording: a batch with a missing original is not complete.
+    @Test(arguments: [["one", "two", "three"], ["one", "two"]])
+    func originalSeenOnlyByASecondCheckIsAnomalousWhenItHasGone(names: [String]) async throws {
+        let fixture = try await DownloadFixture(names)
+        await fixture.radio.onRequest { request, card in
+            if request.file == "one" { card.cards[0].recordings.fault = .silent }
+        }
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.originalUnknown))
+        await fixture.radio.onRequest { request, card in
+            if request.file == "two" { card.cards[0].recordings.entries.removeFirst() }
+        }
+        await fixture.radio.update { $0.cards[0].recordings.fault = nil }
+        await fixture.perform(.checkCard)
+        #expect(fixture.downloads.phase == .paused(.originalAnomalous))
+        #expect(Array(fixture.originals.prefix(2)) == [.anomalous, .present])
+        #expect(await fixture.radio.files == ["one", "two"])
+        #expect(try await fixture.storedOutcome(of: "one") == .downloadSucceededCardAnomalous)
+        #expect(try await fixture.storedOutcome(of: "two") == .downloadSucceeded)
+        await fixture.perform(.end)
+        #expect(fixture.downloads.phase == .finished(.partial))
+        await fixture.app.close()
+    }
+
+    // The second observation is that the first original has gone. Storing it fails.
+    @Test func earlierOriginalThatBecomesUnknownStopsTheBatchToo() async throws {
+        let failure = FailsOnce(at: 2)
+        let fixture = try await DownloadFixture(["one", "two", "three"], storage: DownloadStorage(beforeObserving: { try await failure.pass() }))
+        await fixture.radio.onRequest { request, card in
+            if request.file == "two" { card.cards[0].recordings.entries.removeFirst() }
+        }
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.originalUnknown))
+        #expect(fixture.originals == [.unknown, .present, .notChecked])
+        await fixture.perform(.checkCard) // looks at the earlier one again as well
+        #expect(fixture.downloads.phase == .paused(.originalAnomalous))
+        #expect(fixture.originals == [.anomalous, .present, .notChecked])
+        #expect(await fixture.radio.files == ["one", "two"])
+        await fixture.app.close()
+    }
+
+    // KoeKit refuses this card from now on, so "check again" would never get an answer.
+    @Test func anotherCardDuringTheCheckIsNamedAndNotCheckedAgain() async throws {
+        let fixture = try await DownloadFixture(["one", "two"])
+        await fixture.radio.onRequest { request, card in
+            guard request.file == "one" else { return }
+            let first = card.cards[0]
+            var other = DemoCard(id: first.advertisement.id, name: "Get-Synthetic", prefix: 0x11, serial: "SYNTHETIC-OTHER",
+                                 key: Synthetic.key, transport: Synthetic.transport)
+            other.recordings = first.recordings
+            card.cards[0] = other
+        }
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.differentCard))
+        #expect(fixture.results == [.saved, .waiting] && fixture.originals == [.unknown, .notChecked])
+        #expect(await fixture.radio.files == ["one"])
+        await fixture.app.close()
+    }
+
     // MARK: A changed list, and the retry in a reopened library
 
     @Test func refusedCheckCanBeDownloadedAfterReopeningAndChoosingAgain() async throws {
@@ -234,6 +294,58 @@ import Testing
         await fixture.app.close()
     }
 
+    // The gate holds the time between the click and the approval of the new queue. Before a
+    // retry the failed queue is still there; cancelling that one would change nothing.
+    @Test(arguments: [false, true])
+    func currentRecordingCanBeCancelledBeforeItsQueueIsReady(onRetry isRetry: Bool) async throws {
+        let gate = Gate(isOpen: isRetry)
+        let fixture = try await DownloadFixture(["one", "two"], transfer: .breaks(after: 10),
+                                                storage: DownloadStorage(beforeApproval: { await gate.pass() }))
+        if isRetry {
+            await fixture.download()
+            #expect(fixture.downloads.phase == .paused(.interrupted))
+            await gate.close()
+            fixture.downloads.perform(.retry)
+        } else {
+            fixture.start()
+        }
+        let expected = isRetry ? 2 : 1
+        #expect(await fixture.card.wait { await gate.arrivals == expected })
+        await fixture.radio.update { $0.transfer = .whole }
+        #expect(fixture.downloads.canCancelCurrent)
+        fixture.downloads.cancelCurrent()
+        #expect(fixture.downloads.isCancellingCurrent && !fixture.downloads.canCancelCurrent)
+        await gate.open()
+        await fixture.downloads.settle()
+        #expect(fixture.downloads.phase == .finished(.partial) && fixture.results == [.cancelled, .saved])
+        #expect(!fixture.downloads.isCancellingCurrent)
+        let files = isRetry ? ["one", "two"] : ["two"]
+        let cancelled = isRetry ? CardCopy.interrupted : CardCopy.notDownloaded
+        #expect(await fixture.radio.files == files)
+        #expect(try await fixture.copies(["one", "two"]) == [cancelled, .inLibrary])
+        #expect(await fixture.app.close())
+    }
+
+    // The file is being registered, which is finished first.
+    @Test func cancellingTooLateIsNotShownAnyLonger() async throws {
+        let gate = Gate()
+        let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(gate: gate)))
+        fixture.start()
+        #expect(await fixture.card.wait { await gate.arrivals == 1 })
+        #expect(await fixture.card.wait { fixture.downloads.phase == .running(.saving) })
+        fixture.downloads.cancelCurrent()
+        #expect(fixture.downloads.isCancellingCurrent)
+        await fixture.radio.hold { $0 == .list }
+        await gate.open()
+        #expect(await fixture.card.wait { await fixture.radio.isHolding })
+        #expect(fixture.downloads.phase == .running(.confirming) && fixture.results == [.saved])
+        #expect(!fixture.downloads.isCancellingCurrent)
+        await fixture.radio.release()
+        await fixture.downloads.settle()
+        #expect(fixture.downloads.phase == .finished(.completed))
+        await fixture.app.close()
+    }
+
     @Test func cancellingTheBatchEndsTheConnectionAndKeepsWhatWasSaved() async throws {
         let fixture = try await DownloadFixture(["one", "two", "three"])
         await fixture.radio.onRequest { request, card in
@@ -294,6 +406,26 @@ import Testing
         #expect(fixture.downloads.phase == .finished(.failed(.connectionLost)))
         #expect(fixture.card.model.phase == .problem(.interrupted) && !fixture.card.model.isDownloading)
         #expect(await fixture.radio.files.isEmpty)
+        await fixture.app.close()
+    }
+
+    // A new scan makes a new connection. The download still has the lost one.
+    @Test func newerConnectionIsNeitherTakenOverNorEnded() async throws {
+        let fixture = try await DownloadFixture(), card = fixture.card.model
+        let lent = try #require(card.beginDownload())
+        #expect(card.holds(lent))
+        await fixture.radio.dropLinks()
+        #expect(await fixture.card.wait { card.phase == .problem(.interrupted) })
+        #expect(!card.holds(lent))
+        await fixture.card.scan()
+        await fixture.card.connect()
+        #expect(card.connectedCard != nil)
+        #expect(!card.holds(lent) && !card.handOver(lent))
+        card.endDownload(over: lent)
+        #expect(card.connectedCard != nil && !card.isDownloading)
+        await fixture.radio.dropLinks() // still noticed
+        #expect(await fixture.card.wait { card.phase == .problem(.interrupted) })
+        await lent.disconnect()
         await fixture.app.close()
     }
 

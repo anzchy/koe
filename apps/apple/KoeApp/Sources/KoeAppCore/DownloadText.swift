@@ -26,20 +26,29 @@ public struct DownloadText: Sendable {
         }
     }
 
-    public func note(_ phase: DownloadPhase, saved: Int, total: Int) -> String {
+    public func note(_ phase: DownloadPhase, saved: Int, unregistered: Int, total: Int) -> String {
         switch phase {
         case .idle: ""
         case .running(.recovering): "koe 正在检查上次保存在本机的录音，完成后会自动开始这次下载。"
         case .running(.preparing): "下载前先确认卡上清单和录音库都没有变化。录音越多，时间越长。"
         case .running(.checking): "每条录音下载前都要重新读取整张清单，可能比下载本身更久。还没有开始传输。"
         case .running(.receiving): "请让录音卡留在附近。"
-        case .running(.saving): "文件已经收完，正在检查内容并登记到录音库。"
+        case .running(.saving): "文件已经收完，正在本机检查、登记和整理。"
         case .running(.confirming): "录音已入库。确认原件仍在卡上之后，才会继续下一条。"
-        case .paused(let problem), .finished(.failed(let problem)): problem.note
+        case .paused(let problem): problem.note
+        case .finished(.failed(let problem)): problem.noteBeforeStart
         case .stopping: "已入库的录音不受影响。"
         case .finished(.completed): "\(total) 条录音都在录音库中。"
-        case .finished(.partial), .finished(.cancelled): "\(total) 条中有 \(saved) 条已在录音库中，其余没有下载。"
+        case .finished(.partial), .finished(.cancelled): summary(saved: saved, unregistered: unregistered, total: total)
         }
+    }
+
+    /// A complete file without its registration is neither in the library nor to be downloaded again.
+    private func summary(saved: Int, unregistered: Int, total: Int) -> String {
+        var parts = ["\(total) 条中有 \(saved) 条已在录音库中"]
+        if unregistered > 0 { parts.append("另有 \(unregistered) 条已保存、待登记，不用重新下载") }
+        if total > saved + unregistered { parts.append("其余没有入库") }
+        return parts.joined(separator: "，") + "。"
     }
 
     /// Spoken by VoiceOver: the start, the end and what needs a decision. Not the steps of
@@ -142,6 +151,7 @@ extension DownloadProblem {
         case .storage: "保存时出错"
         case .notPublished: "文件没有放进录音库"
         case .notRegistered: "已保存、待登记"
+        case .cleanupUnfinished: "本机收尾没有完成"
         case .cannotRetry: "这次不能直接重试"
         case .originalAbsent: "卡上已找不到原录音"
         case .originalAnomalous: "卡上原件状态异常"
@@ -157,7 +167,7 @@ extension DownloadProblem {
         case .listChanged: "没有请求后面的录音。录音卡可能录了新的录音。请结束后重新连接，读取清单，再选择一次。"
         case .differentCard: "没有请求后面的录音。请结束后连接原来的录音卡。"
         case .checkFailed: "没能重新读完卡上清单，所以没有请求这条录音。请把卡靠近 Mac 再重试，会从头下载。"
-        case .notAnswered: "已经请求了这条录音，但没有收到内容。请把卡靠近 Mac 再重试，会从头下载。"
+        case .notAnswered: "没有收到这条录音的内容。请把卡靠近 Mac 再重试，会从头下载。"
         case .interrupted: "这条录音没有下载完整，收到的部分不会使用。可能是连接断开、Mac 睡眠或录音卡没有回应。重试会从头下载。"
         case .badContent: "收到的内容没有通过校验，不会使用。重试会从头下载。"
         case .noSpace(let missing):
@@ -166,10 +176,23 @@ extension DownloadProblem {
         case .storage: "本机没能写入这条录音，原因还不能确定。请检查磁盘后重试，会从头下载。"
         case .notPublished: "文件收完了，但没能确认保存，所以不算入库。重试会从头下载。"
         case .notRegistered: "文件已经完整保存在本机，只差登记。请重新登记，不用重新下载。以后打开 koe 时也会自动补登记。"
+        case .cleanupUnfinished:
+            "录音已入库，不用重新下载，但保存后的整理没有做完，可能是录音文件夹或磁盘暂时不可用。完成收尾后，才会核对卡上原件。"
         case .cannotRetry: "请结束下载，重新连接录音卡，再选择这条录音。"
-        case .originalAbsent: "录音已入库，本机文件不受影响。下载后，卡上清单里没有这条录音，原因还不能确定。已停止后面的下载。"
+        case .originalAbsent: "录音已入库，本机文件不受影响。有录音下载后不在卡上清单里，原因还不能确定。已停止后面的下载。"
         case .originalAnomalous: "录音已入库，本机文件不受影响。有录音下载后还在卡上，再次读取时却不见了。已停止后面的下载，请先检查录音卡。"
-        case .originalUnknown: "录音已入库，本机文件不受影响。没能读完卡上清单，还不知道原件是否仍在。确认之前不会下载后面的录音。"
+        case .originalUnknown: "录音已入库，本机文件不受影响。没能读完卡上清单，或没能记下核对结果，所以还不能确定原件是否仍在。确认之前不会下载后面的录音。"
+        }
+    }
+
+    /// When the batch ended before its first request. There is nothing left to end or to
+    /// retry, and the connection was closed.
+    var noteBeforeStart: String {
+        switch self {
+        case .listChanged: "还没有开始下载。录音卡可能录了新的录音。请重新连接，读取清单，再选择一次。"
+        case .differentCard: "还没有开始下载。请连接原来的录音卡，再选择一次。"
+        case .checkFailed: "还没有开始下载，原因还不能确定。请重新连接录音卡，读取清单，再选择一次。"
+        default: note
         }
     }
 }
@@ -181,6 +204,7 @@ extension DownloadAction {
         case .skip: "跳过这条"
         case .end: "结束下载"
         case .register: "重新登记"
+        case .finishSaving: "重试收尾"
         case .checkCard: "再核对一次"
         case .showFolder: "在访达中显示"
         }

@@ -44,6 +44,11 @@ import Observation
     /// Queues that could not give the library back. Closing tries again.
     @ObservationIgnored private var bound: [RecordingQueue] = []
     @ObservationIgnored private var saved: [DownloadItem.ID: SavedCopy] = [:]
+    /// The tasks of complete files that are not registered yet. `recover` may do that later.
+    @ObservationIgnored private var unregistered: [DownloadItem.ID: ItemID] = [:]
+    /// The queue that downloads the current recording now. Unlike `held` never the failed
+    /// one, which a retry still needs until the new queue is approved.
+    @ObservationIgnored private var cancellable: RecordingQueue?
     @ObservationIgnored private var isStopping = false
     @ObservationIgnored private var isClosed = false
     /// Whether the running step has the open library. See `stop`.
@@ -78,13 +83,14 @@ import Observation
     /// Includes the current one.
     public var remainingCount: Int { items.filter { $0.result == .waiting || $0.result == .active }.count }
     public var savedCount: Int { items.filter(\.isInLibrary).count }
+    public var unregisteredCount: Int { items.filter { $0.result == .savedNotRegistered }.count }
 
     public func canStart(from card: CardModel) -> Bool {
         !isActive && !isClosed && card.connectedCard != nil && card.list.choice != nil
     }
 
     public var canCancelCurrent: Bool {
-        guard !isCancellingCurrent, case .running(let step) = phase else { return false }
+        guard !isCancellingCurrent, currentItem?.result == .active, case .running(let step) = phase else { return false }
         return step == .checking || step == .receiving || step == .saving
     }
 
@@ -102,6 +108,7 @@ import Observation
         items = choice.entries.map(DownloadItem.init)
         current = nil
         saved = [:]
+        unregistered = [:]
         run(isRecovering ? .recovering : .preparing) { await self.begin(choice, over: connection, library) }
     }
 
@@ -123,7 +130,7 @@ import Observation
             await finish(.completed)
             return
         } catch {
-            await finish(.failed(Self.problem(beforeStart: error)))
+            await finish(.failed(Self.problem(beforeStart: error, isConnected: card?.holds(connection) == true)))
             return
         }
         // From here on KoeKit closes the card's session itself. Until here a lost
@@ -132,12 +139,15 @@ import Observation
         await goOn()
     }
 
-    private static func problem(beforeStart error: any Error) -> DownloadProblem {
+    /// KoeKit has one word for many failed reads. Only the card's own state says whether the
+    /// connection was lost.
+    static func problem(beforeStart error: any Error, isConnected: Bool) -> DownloadProblem {
         switch error {
         case is LibraryProblem, is StoreIssue: .libraryUnavailable
         case is LibraryCandidateIssue, ListingFailure.inventoryFailure, ListingFailure.inventoryTimeout, ListingFailure.ambiguousCandidate: .libraryChanged
         case ListingFailure.selectionChanged, ListingFailure.countChanged, CardDownloadFailure.incompleteList: .listChanged
-        default: .connectionLost
+        case CardDownloadFailure.identityChanged, SessionFailure.identityChanged: .differentCard
+        default: isConnected ? .checkFailed : .connectionLost
         }
     }
 
@@ -154,15 +164,19 @@ import Observation
     private func download(_ index: Int, repeating earlier: RecordingQueue?) async -> DownloadProblem? {
         guard let batch, let plan = batch.plans[items[index].id] else { return .cannotRetry }
         current = items[index].id
-        // Asked before anything is written: a known change leaves no attempt behind.
-        if let refusal = await batch.refusal() { return refusal }
-        items[index].result = .active
-        phase = .running(.checking)
-        progress.begin(items[index].byteCount)
         defer {
             progress.end()
             isCancellingCurrent = false
+            cancellable = nil
         }
+        // Asked before anything is written: a known change leaves no attempt behind.
+        if let refusal = await batch.refusal() {
+            if items[index].result == .active { items[index].result = .failed } // a retry
+            return refusal
+        }
+        items[index].result = .active
+        phase = .running(.checking)
+        progress.begin(items[index].byteCount)
         let report: DownloadReport
         do {
             report = try await transfer(plan, in: batch, repeating: earlier)
@@ -175,6 +189,7 @@ import Observation
         case .savedRegistered: return await confirm(index, report)
         case .savedRegistrationUnconfirmed, .savedWithoutLibrary:
             items[index].result = .savedNotRegistered
+            unregistered[items[index].id] = plan.item
             return .notRegistered
         case .completeUnpublished:
             items[index].result = .failed
@@ -194,6 +209,7 @@ import Observation
 
     private func transfer(_ plan: DownloadPlan, in batch: DownloadBatch, repeating earlier: RecordingQueue?) async throws -> DownloadReport {
         let (next, approval) = try await batch.queue(for: plan, repeats: earlier != nil)
+        await storage.beforeApproval()
         if let earlier {
             do {
                 // Ends the failed queue and takes over its one recording.
@@ -218,6 +234,9 @@ import Observation
             held = next
         }
         guard !isStopping else { throw CancellationError() }
+        cancellable = next
+        // Asked for before there was a queue. It then ends without a request.
+        if isCancellingCurrent { await next.queue.cancelItem(next.id) }
 
         let id = next.id, updates = await next.queue.updates(), results = await next.queue.events(for: id)
         // Away from the main actor: most of these events are single packets.
@@ -264,38 +283,44 @@ import Observation
 
     // MARK: After a download
 
+    /// For a registered recording. `nil` when the next one may be requested.
     private func confirm(_ index: Int, _ report: DownloadReport) async -> DownloadProblem? {
-        items[index].result = .saved
-        saved[items[index].id] = SavedCopy(report.registration)
+        isCancellingCurrent = false // too late: it is in the library
+        if items[index].result != .saved {
+            items[index].result = .saved
+            // Not awaited: the library may find a problem and then waits for this batch to end.
+            Task { [onSaved] in await onSaved() }
+        }
+        // Registered, but KoeKit could not tidy up after it. Only this queue can repeat that.
+        guard let copy = SavedCopy(report.registration) else { return .cleanupUnfinished }
+        saved[items[index].id] = copy
         await retireHeld()
-        // Not awaited: the library may find a problem and then waits for this batch to end.
-        Task { [onSaved] in await onSaved() }
-        return await checkOriginal(index, stage: .afterDownload)
+        return await checkOriginal(index)
     }
 
-    private func checkOriginal(_ index: Int, stage: RetentionObservationStage) async -> DownloadProblem? {
-        guard let batch, let copy = saved[items[index].id] else { return .originalUnknown }
+    /// Reads the list once and looks for every original of this batch in it, not only for the
+    /// current one: an earlier one may have gone since.
+    private func checkOriginal(_ index: Int) async -> DownloadProblem? {
+        guard let batch else { return .originalUnknown }
         if case .running = phase { phase = .running(.confirming) }
         let listed = await batch.list()
-        do {
-            // The same list also says whether an earlier one has gone since.
-            if let listed {
-                for earlier in items.indices where earlier != index && items[earlier].original == .present && !listed.contains(items[earlier].id) {
-                    guard let copy = saved[items[earlier].id] else { continue }
-                    items[earlier].original = try await batch.observe(copy, isListed: false, stage: .afterReconnect)
-                }
+        for other in items.indices {
+            guard let copy = saved[items[other].id] else { continue }
+            let isListed = listed?.contains(items[other].id)
+            // Without a list, or if it is still there, nothing is new about an earlier one.
+            if other != index, isListed == nil || (isListed == true && items[other].original == .present) { continue }
+            do {
+                items[other].original = try await batch.observe(copy, isListed: isListed)
+            } catch {
+                items[other].original = .unknown // it could not be recorded, so it was not confirmed
             }
-            items[index].original = try await batch.observe(copy, isListed: listed?.contains(items[index].id), stage: stage)
-        } catch {
-            items[index].original = .unknown // it could not be recorded, so it was not confirmed
         }
-        if items.contains(where: { $0.original == .anomalous }) { return .originalAnomalous }
-        switch items[index].original {
-        case .present: return nil
-        case .absent: return .originalAbsent
-        case .anomalous: return .originalAnomalous
-        case .unknown, .notChecked: return .originalUnknown
-        }
+        let originals = items.map(\.original)
+        if originals.contains(.anomalous) { return .originalAnomalous }
+        if originals.contains(.absent) { return .originalAbsent }
+        // KoeKit reads no list of another card any more, so checking again could not help.
+        if listed == nil, await batch.refusal() == .differentCard { return .differentCard }
+        return items[index].original != .present || originals.contains(.unknown) ? .originalUnknown : nil
     }
 
     // MARK: After a problem
@@ -318,6 +343,7 @@ import Observation
         case .end: run(.confirming, phase: .stopping) { await self.finish(.partial) }
         case .retry:
             guard let index else { return }
+            items[index].result = .active
             run(.checking) { await self.follow(await self.download(index, repeating: self.held)) }
         case .skip:
             guard let index else { return }
@@ -326,12 +352,12 @@ import Observation
                 await self.retireHeld()
                 await self.goOn()
             }
-        case .register:
+        case .register, .finishSaving:
             guard let index else { return }
-            run(.saving) { await self.follow(await self.register(index)) }
+            run(.saving) { await self.follow(await self.finishSaving(index)) }
         case .checkCard:
             guard let index else { return }
-            run(.confirming) { await self.follow(await self.checkOriginal(index, stage: .readOnlyRecheck)) }
+            run(.confirming) { await self.follow(await self.checkOriginal(index)) }
         }
     }
 
@@ -339,18 +365,23 @@ import Observation
         if let problem, !isStopping { pause(problem) } else { await goOn() }
     }
 
-    private func register(_ index: Int) async -> DownloadProblem? {
-        guard let held, let result = try? await held.queue.reconcileManaged(held.id), result.permitsContinuation,
-              let report = await held.queue.report(for: held.id) else { return .notRegistered }
+    /// Registers the complete file, or tidies up after a registered one. KoeKit looks up
+    /// what is missing; nothing is requested from the card.
+    private func finishSaving(_ index: Int) async -> DownloadProblem? {
+        guard let held, let result = try? await held.queue.reconcileManaged(held.id), result.state == .registered,
+              let report = await held.queue.report(for: held.id) else {
+            return items[index].result == .saved ? .cleanupUnfinished : .notRegistered
+        }
         return await confirm(index, report)
     }
 
     // MARK: Stopping
 
+    /// Before its queue is ready the request is kept, and `transfer` follows it.
     public func cancelCurrent() {
-        guard canCancelCurrent, let held else { return }
+        guard canCancelCurrent else { return }
         isCancellingCurrent = true
-        Task { await held.queue.cancelItem(held.id) }
+        if let cancellable { Task { await cancellable.queue.cancelItem(cancellable.id) } }
     }
 
     /// Ends the batch and the connection. Recordings in the library stay there.
@@ -387,8 +418,11 @@ import Observation
             await work?.value
         }
         await releaseBound()
-        return bound.isEmpty && held == nil
+        return !holdsLibrary
     }
+
+    /// Whether a queue still has to give the library back.
+    var holdsLibrary: Bool { held != nil || !bound.isEmpty }
 
     /// The same when quitting. Nothing starts after it.
     func close() async -> Bool {
@@ -435,11 +469,16 @@ import Observation
     }
 
     private func release(_ queue: RecordingQueue) async {
-        if !(await queue.retire()) { bound.append(queue) }
+        if !(await retire(queue)) { bound.append(queue) }
+    }
+
+    private func retire(_ queue: RecordingQueue) async -> Bool {
+        guard await storage.allowsRetiring() else { return false }
+        return await queue.retire()
     }
 
     private func releaseBound() async {
-        for queue in bound where await queue.retire() {
+        for queue in bound where await retire(queue) {
             bound.removeAll { $0.id == queue.id } // others may have been added meanwhile
         }
     }
@@ -481,6 +520,11 @@ import Observation
             registered = found.registered
             interrupted = found.interrupted
             recovered += registered
+            // The last batch may still be shown with a file that was registered just now.
+            for index in items.indices {
+                guard let task = unregistered[items[index].id], !found.unregistered.contains(task) else { continue }
+                items[index].result = .saved
+            }
             recoveryFailed = false
         } catch {
             recoveryFailed = true

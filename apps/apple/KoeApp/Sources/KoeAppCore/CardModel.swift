@@ -383,12 +383,15 @@ import Observation
         return access
     }
 
+    /// Whether the card is still connected, and through this connection.
+    func holds(_ lent: BluetoothCardAccess) -> Bool { lent === access && connectedCard != nil }
+
     /// From the first transfer on, KoeKit replaces this connection with its own ones, and
     /// the session reports that it has ended. That is not a lost connection, so nobody
     /// listens any more; the download reports its own problems. `false` if the connection
     /// was lost before, also if there is a newer one.
     func handOver(_ lent: BluetoothCardAccess) -> Bool {
-        guard isDownloading, lent === access, connectedCard != nil else { return false }
+        guard isDownloading, holds(lent) else { return false }
         watcher?.cancel()
         watcher = nil
         return true

@@ -1,5 +1,8 @@
 import Foundation
+import KoeDownload
 import KoeProtocol
+import KoeSession
+import KoeStore
 import Testing
 @testable import KoeAppCore
 
@@ -13,7 +16,7 @@ import Testing
 
     @Test func everyStateIsNamedAndExplained() {
         for phase in phases {
-            #expect(!text.title(phase).isEmpty && !text.note(phase, saved: 1, total: 3).isEmpty)
+            #expect(!text.title(phase).isEmpty && !text.note(phase, saved: 1, unregistered: 1, total: 3).isEmpty)
         }
         #expect(Set(steps.map(text.title)).count == steps.count)
         #expect(Set(DownloadProblem.all.map(\.title)).count == DownloadProblem.all.count)
@@ -30,12 +33,49 @@ import Testing
         for result in DownloadResult.allCases where result != .saved {
             #expect(!text.result(result).contains("已入库"))
         }
-        #expect(text.note(.running(.checking), saved: 0, total: 1).contains("还没有开始传输"))
+        #expect(text.note(.running(.checking), saved: 0, unregistered: 0, total: 1).contains("还没有开始传输"))
+    }
+
+    @Test(arguments: [DownloadEnding.partial, .cancelled])
+    func completeFileIsNotCountedAsNotDownloaded(ending: DownloadEnding) {
+        #expect(text.note(.finished(ending), saved: 1, unregistered: 1, total: 3)
+            == "3 条中有 1 条已在录音库中，另有 1 条已保存、待登记，不用重新下载，其余没有入库。")
+        #expect(text.note(.finished(ending), saved: 0, unregistered: 1, total: 1) == "1 条中有 0 条已在录音库中，另有 1 条已保存、待登记，不用重新下载。")
+        #expect(text.note(.finished(ending), saved: 2, unregistered: 0, total: 2) == "2 条中有 2 条已在录音库中。")
+    }
+
+    // Neither sentence may say more than is known.
+    @Test func missingContentIsNotCalledASentRequest() {
+        #expect(!DownloadProblem.notAnswered.note.contains("请求"))
+        #expect(DownloadProblem.cleanupUnfinished.note.contains("已入库") && !DownloadProblem.cleanupUnfinished.note.contains("清单"))
+    }
+
+    // The page offers neither button any more.
+    @Test func endedBatchDoesNotAskForARetry() {
+        for problem in [DownloadProblem.connectionLost, .libraryUnavailable, .libraryChanged, .listChanged, .differentCard, .checkFailed] {
+            let note = text.note(.finished(.failed(problem)), saved: 0, unregistered: 0, total: 1)
+            #expect(!note.contains("重试") && !note.contains("结束后"))
+        }
+    }
+
+    @MainActor @Test func onlyALostConnectionIsCalledOne() {
+        let unclear: [any Error] = [ListingFailure.busy, ListingFailure.incomplete, ListingFailure.transportFailure,
+                                    ListingFailure.sessionChanged, CardDownloadFailure.busy, CancellationError()]
+        for error in unclear {
+            #expect(DownloadModel.problem(beforeStart: error, isConnected: true) == .checkFailed)
+            #expect(DownloadModel.problem(beforeStart: error, isConnected: false) == .connectionLost)
+        }
+        // A known reason is named, whatever happened to the connection.
+        for isConnected in [false, true] {
+            #expect(DownloadModel.problem(beforeStart: StoreIssue.closed, isConnected: isConnected) == .libraryUnavailable)
+            #expect(DownloadModel.problem(beforeStart: ListingFailure.selectionChanged, isConnected: isConnected) == .listChanged)
+            #expect(DownloadModel.problem(beforeStart: SessionFailure.identityChanged, isConnected: isConnected) == .differentCard)
+        }
     }
 
     // Internal words, a file path or an address would mean nothing to a reader.
     @Test func wordingIsPlainChinese() {
-        let all = phases.flatMap { [text.title($0), text.note($0, saved: 1, total: 3)] }
+        let all = phases.flatMap { [text.title($0), text.note($0, saved: 1, unregistered: 1, total: 3)] }
         for line in all {
             #expect(line.range(of: "[A-Za-z]{2,}", options: .regularExpression).map { ["koe", "Mac"].contains(String(line[$0])) } ?? true)
             #expect(!line.contains("/"))

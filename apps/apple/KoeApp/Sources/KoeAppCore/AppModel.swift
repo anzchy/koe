@@ -44,6 +44,7 @@ import Observation
         user.downloads = downloads
         self.init(start, library: library, controls: controls, downloads: downloads)
         cardCopies = library
+        user.app = self
     }
 
     convenience init(_ start: AppStart, library: any LibrarySource, engine: any PlaybackEngine = AudioFileEngine(),
@@ -73,6 +74,9 @@ import Observation
         // A task of its own: closing the window ends the caller's.
         await Task { await downloads.recover() }.value
     }
+
+    /// A failed library is closed. Whoever opens it again, the next `load` looks again.
+    fileprivate func libraryFailed() { hasRecovered = false }
 
     public func connectCard() { page = .card }
     public func showLibrary() { page = .library }
@@ -107,5 +111,11 @@ import Observation
 /// Lets the library end the downloads, which are made after it.
 @MainActor private final class LibraryUser {
     weak var downloads: DownloadModel?
-    func stop() async -> Bool { await downloads?.stop() ?? true }
+    weak var app: AppModel?
+
+    /// Called each time the library has failed, before it is closed.
+    func stop() async -> Bool {
+        app?.libraryFailed()
+        return await downloads?.stop() ?? true
+    }
 }

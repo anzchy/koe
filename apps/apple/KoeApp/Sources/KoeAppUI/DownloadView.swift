@@ -13,7 +13,8 @@ struct DownloadPanel: View {
                 DownloadSymbol(phase: downloads.phase)
                 VStack(spacing: KoeTokens.Spacing.tight) {
                     Text(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                    Text(text.note(downloads.phase, saved: downloads.savedCount, total: downloads.items.count))
+                    Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
+                                   total: downloads.items.count))
                         .font(KoeFont.body)
                         .foregroundStyle(.secondary)
                 }

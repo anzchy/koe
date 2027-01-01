@@ -72,8 +72,8 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 下载的各种状态用 `--demo=connect --download=名称` 查看；换成 `--demo=library` 看录音库页底部的同一状态：
 - 进行中：`recovering`（等待本机检查）、`preparing`、`checking`、`receiving`、`no-time`（剩余时间未知）、`saving`、`confirming`、`cancelling`、`stopping`。
 - 已暂停：`check-failed`、`not-answered`、`failed`、`bad-content`、`list-changed`、`other-card`、`no-space`、`not-writable`、`storage`、
-  `not-published`、`not-registered`（已保存待登记）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
-- 已结束：`completed`、`partial`、`cancelled`、`not-started`、`library-changed`、`library-unavailable`。
+  `not-published`、`not-registered`（已保存待登记）、`cleanup-unfinished`（已入库，本机收尾没完成）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
+- 已结束：`completed`、`partial`、`cancelled`、`not-started`、`start-check-failed`、`library-changed`、`library-unavailable`。
 - 上次运行留下的：`interrupted`（中断）、`recovered`（已补登记）。
 
 演示用模拟卡和内存存储，不碰蓝牙和钥匙串。示例密钥和传输层配置都是 32 个 0。
@@ -108,7 +108,8 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 `DownloadModel` 是整个 App 唯一的下载，两页读同一份状态。校验、登记和候选判断都由 KoeKit 完成。
 
 - 每条录音用一个独立的 `DownloadQueue`。上一条入库、并在完整清单中确认原件仍在卡上之后，才为下一条建立队列。
-- 下载结果和卡上原件分开记录、分开显示。原件不见、异常或未知时停止后续，已入库的保留。
+- 下载结果和卡上原件分开记录、分开显示。这一批里任何一条原件不见、异常或未知，都会停止后续；最后一条也一样，不显示“下载完成”。已入库的保留。
+- 已登记但本机收尾没做完时，保留原来的队列，只在本机重做收尾，不再请求文件；完成后才核对原件。
 - 下载前后各读一遍完整清单，这段时间显示“正在核对”，不显示传输进度。
 - 剩余时间只在收到至少 64 KB、持续至少 3 秒、且最近 3 秒内仍有进展时显示。
 - 重试总是新建队列并从头下载。清单变化后不能直接重试：要结束下载，重新连接并选择。

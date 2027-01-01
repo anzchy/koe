@@ -106,6 +106,24 @@ import KoeStore
         let found = try await access.copies(of: entries, from: .verifiedSerial(Synthetic.card.serial))
         return entries.map { found[$0] }
     }
+
+    /// What is stored about the original of a downloaded recording.
+    func storedOutcome(of name: String) async throws -> RetentionVisibleOutcome? {
+        let library = try await access.library(), tasks = TaskJournalStore(library: library)
+        for batch in try await tasks.batches() {
+            for item in try await tasks.history(for: batch.id)?.items ?? [] where item.source.originalName == name {
+                guard let attempt = item.currentAttemptID else { continue }
+                return try await RetentionObservationStore(library: library).history(for: attempt)?.assessment.outcome
+            }
+        }
+        return nil
+    }
+
+    /// Temporary files next to the recordings.
+    func temporaries() throws -> [String] {
+        let audio = folder.place.directory.appending(path: "audio")
+        return try FileManager.default.contentsOfDirectory(atPath: audio.path).filter { $0.hasPrefix(".partial-") }
+    }
 }
 
 /// Holds whoever comes by until it is opened, and counts them.
@@ -119,6 +137,8 @@ actor Gate {
         arrivals += 1
         if !isOpen { await withCheckedContinuation { held.append($0) } }
     }
+
+    func close() { isOpen = false }
 
     func open() {
         isOpen = true
@@ -187,6 +207,102 @@ actor RefusesFirstRegistration: ManagedDownloadPolicy, ManagedDownloadResourceRe
     func lookup(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit,
                 plan: ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement {
         try await base.lookup(context, permit: permit, plan: plan)
+    }
+    func releaseResources(_ context: ManagedDownloadContext) async { await base.releaseResources(context) }
+}
+
+/// Fails at one of its calls, counted from 1, and never again.
+actor FailsOnce {
+    private let number: Int
+    private var calls = 0
+    init(at number: Int) { self.number = number }
+
+    func pass() throws {
+        calls += 1
+        if calls == number { throw StoreIssue.storageUnavailable }
+    }
+}
+
+/// Answers `false` this many times, then `true`.
+actor Refusals {
+    private(set) var left: Int
+    init(_ count: Int) { left = count }
+
+    func allows() -> Bool {
+        guard left > 0 else { return true }
+        left -= 1
+        return false
+    }
+}
+
+/// What goes wrong while files are registered, counted over all recordings of a test.
+actor RegistrationFaults {
+    private var refusals: Int
+    private var reviews: Int
+    private var failedLookups: Int
+    private let gate: Gate
+
+    /// `refusals`: registrations that are not made. `reviews`: made, but reported as not
+    /// tidied up. `failedLookups`: questions for the result that get no answer.
+    init(refusals: Int = 0, reviews: Int = 0, failedLookups: Int = 0, gate: Gate = Gate(isOpen: true)) {
+        self.refusals = refusals
+        self.reviews = reviews
+        self.failedLookups = failedLookups
+        self.gate = gate
+    }
+
+    func beforeCommit() async throws {
+        await gate.pass()
+        guard refusals > 0 else { return }
+        refusals -= 1
+        throw StoreIssue.storageUnavailable
+    }
+
+    func beforeLookup() throws {
+        guard failedLookups > 0 else { return }
+        failedLookups -= 1
+        throw StoreIssue.storageUnavailable
+    }
+
+    func answer(_ result: ManagedRegistrationAcknowledgement) -> ManagedRegistrationAcknowledgement {
+        guard result.state == .registered, reviews > 0 else { return result }
+        reviews -= 1
+        return ManagedRegistrationAcknowledgement(operationID: result.operationID, attemptID: result.attemptID, state: result.state,
+                                                  recordingID: result.recordingID, copyID: result.copyID, requiresReview: true)
+    }
+}
+
+/// The real registration with `RegistrationFaults`.
+struct FaultyRegistration: ManagedDownloadPolicy, ManagedDownloadResourceReleasing {
+    let base: DownloadRegistrationPolicy
+    let faults: RegistrationFaults
+
+    static func storage(_ faults: RegistrationFaults) -> DownloadStorage {
+        DownloadStorage(policy: { FaultyRegistration(base: $0, faults: faults) })
+    }
+
+    func begin(_ context: ManagedDownloadContext) async throws -> ManagedDownloadPermit { try await base.begin(context) }
+    func validateRequest(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit) async throws {
+        try await base.validateRequest(context, permit: permit)
+    }
+    func prepare(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit,
+                 material: DownloadPreparedPublication) async throws -> ManagedPublicationPlan {
+        try await base.prepare(context, permit: permit, material: material)
+    }
+    func validatePublication(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan) async throws {
+        try await base.validatePublication(context, permit: permit, plan: plan)
+    }
+    func commit(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan,
+                copy: LocalCopy) async throws -> ManagedRegistrationAcknowledgement {
+        try await faults.beforeCommit()
+        let result = try await base.commit(context, permit: permit, plan: plan, copy: copy)
+        return await faults.answer(result)
+    }
+    func lookup(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit,
+                plan: ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement {
+        try await faults.beforeLookup()
+        let result = try await base.lookup(context, permit: permit, plan: plan)
+        return await faults.answer(result)
     }
     func releaseResources(_ context: ManagedDownloadContext) async { await base.releaseResources(context) }
 }

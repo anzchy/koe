@@ -9,9 +9,9 @@ enum DemoDownloads {
     static let names = [
         "recovering", "preparing", "checking", "receiving", "no-time", "saving", "confirming", "cancelling", "stopping",
         "check-failed", "not-answered", "failed", "bad-content", "list-changed", "no-space", "not-writable", "storage",
-        "not-published", "not-registered", "cannot-retry", "other-card",
+        "not-published", "not-registered", "cleanup-unfinished", "cannot-retry", "other-card",
         "original-absent", "original-anomalous", "original-unknown",
-        "completed", "partial", "cancelled", "not-started", "library-changed", "library-unavailable",
+        "completed", "partial", "cancelled", "not-started", "start-check-failed", "library-changed", "library-unavailable",
         "interrupted", "recovered"
     ]
 
@@ -47,6 +47,7 @@ enum DemoDownloads {
         case "storage": .paused(.storage)
         case "not-published": .paused(.notPublished)
         case "not-registered": .paused(.notRegistered)
+        case "cleanup-unfinished": .paused(.cleanupUnfinished)
         case "cannot-retry": .paused(.cannotRetry)
         case "original-absent": .paused(.originalAbsent)
         case "original-anomalous": .paused(.originalAnomalous)
@@ -55,6 +56,7 @@ enum DemoDownloads {
         case "partial": .finished(.partial)
         case "cancelled": .finished(.cancelled)
         case "not-started": .finished(.failed(.connectionLost))
+        case "start-check-failed": .finished(.failed(.checkFailed))
         case "library-changed": .finished(.failed(.libraryChanged))
         case "library-unavailable": .finished(.failed(.libraryUnavailable))
         default: nil
@@ -99,7 +101,7 @@ enum DemoDownloads {
 private extension DownloadProblem {
     var demoResult: DownloadResult {
         switch self {
-        case .originalAbsent, .originalAnomalous, .originalUnknown: .saved
+        case .cleanupUnfinished, .originalAbsent, .originalAnomalous, .originalUnknown: .saved
         case .notRegistered: .savedNotRegistered
         case .listChanged, .differentCard: .waiting
         default: .failed

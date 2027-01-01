@@ -59,6 +59,12 @@ struct DownloadStorage: Sendable {
     var policy: @Sendable (DownloadRegistrationPolicy) -> any ManagedDownloadPolicy = { $0 }
     /// Runs before the files of an earlier run are looked at. Tests hold that step here.
     var beforeRecovery: @Sendable () async -> Void = {}
+    /// Runs when the queue of a recording was made, before it is approved.
+    var beforeApproval: @Sendable () async -> Void = {}
+    /// Runs before what the card's list said is stored. An error stands for one of the library.
+    var beforeObserving: @Sendable () async throws -> Void = {}
+    /// `false` stands for a queue that cannot give the library back yet.
+    var allowsRetiring: @Sendable () async -> Bool = { true }
 }
 
 /// One confirmed choice and the KoeKit objects for it. It has no state of its own.
@@ -189,7 +195,13 @@ struct DownloadBatch: Sendable {
     }
 
     /// Stores what the list said about one saved recording. KoeKit decides what that means.
-    func observe(_ saved: SavedCopy, isListed: Bool?, stage: RetentionObservationStage) async throws -> CardOriginal {
+    ///
+    /// KoeKit calls a missing original anomalous only if it was listed `afterDownload` and is
+    /// missing `afterReconnect` (ADR 0002). So every check counts as the one after the
+    /// download until an original was listed, however often the list could not be read. What
+    /// is stored decides, because that is also what KoeKit compares.
+    func observe(_ saved: SavedCopy, isListed: Bool?) async throws -> CardOriginal {
+        try await storage.beforeObserving()
         let store = RetentionObservationStore(library: library)
         try await store.recordDownload(RetentionDownloadRecord(attemptID: saved.attempt, download: .completeCopySaved,
                                                                recordingID: saved.recording, copyID: saved.copy))
@@ -198,6 +210,9 @@ struct DownloadBatch: Sendable {
         case false?: .completeComparableAbsent
         case nil: .unconfirmed
         }
+        let earlier = try await store.history(for: saved.attempt)?.observations ?? []
+        let wasListed = earlier.contains { $0.stage == .afterDownload && $0.evidence == .completeComparablePresent }
+        let stage: RetentionObservationStage = !wasListed ? .afterDownload : isListed == false ? .afterReconnect : .readOnlyRecheck
         try await store.appendObservation(RetentionObservation(stage: stage, evidence: evidence), for: saved.attempt)
         switch try await store.history(for: saved.attempt)?.assessment.outcome {
         case .downloadSucceeded: return .present

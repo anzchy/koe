@@ -119,6 +119,8 @@ struct DownloadRecovery: Sendable {
     let interrupted: [InterruptedDownload]
     /// Complete files that are in the library only since this check.
     let registered: Int
+    /// The tasks without a registered file, also the cancelled ones.
+    let unregistered: Set<ItemID>
 
     /// Local only: no card, no request. Complete files are registered, as ADR 0006 asks.
     ///
@@ -128,12 +130,18 @@ struct DownloadRecovery: Sendable {
         let before = try await library.recordings().count
         _ = try await LocalRepair(library: library).recheck()
         registered = max(0, try await library.recordings().count - before)
-        interrupted = try await Self.interrupted(in: library)
+        let earlier = try await EarlierDownloads(library)
+        unregistered = Set(earlier.all.map(\.item))
+        interrupted = try await Self.interrupted(earlier, in: library)
     }
 
     static func interrupted(in library: KoeLibrary) async throws -> [InterruptedDownload] {
+        try await interrupted(EarlierDownloads(library), in: library)
+    }
+
+    private static func interrupted(_ downloads: EarlierDownloads, in library: KoeLibrary) async throws -> [InterruptedDownload] {
         var found: [InterruptedDownload] = [], seen: Set<SourceKey> = []
-        for earlier in try await EarlierDownloads(library).all where !earlier.isCancelled {
+        for earlier in downloads.all where !earlier.isCancelled {
             let source = earlier.source
             guard seen.insert(SourceKey(source)).inserted else { continue }
             let entry = RecordingEntry(index: "1", originalName: source.originalName, recordedTime: source.recordedTime, byteCount: source.byteCount)

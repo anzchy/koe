@@ -54,6 +54,70 @@ import Testing
         await fixture.app.close()
     }
 
+    // Registered, but the temporary file is still there. That is a problem of this Mac: the
+    // card was not asked yet, and the batch goes on once it is settled.
+    @Test func registeredFileThatWasNotTidiedUpCanBeFinished() async throws {
+        let faults = RegistrationFaults(reviews: 1, failedLookups: 1)
+        let fixture = try await DownloadFixture(["one", "two"], storage: FaultyRegistration.storage(faults))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.cleanupUnfinished) && fixture.results == [.saved, .waiting])
+        #expect(fixture.originals == [.notChecked, .notChecked] && fixture.downloads.savedCount == 1)
+        #expect(try fixture.temporaries().count == 1)
+        let requests = await fixture.radio.requests
+        #expect(requests.last == .file("one")) // the list was not read after the file
+        await fixture.perform(.finishSaving) // the library does not answer
+        #expect(fixture.downloads.phase == .paused(.cleanupUnfinished) && fixture.results == [.saved, .waiting])
+        #expect(await fixture.radio.requests == requests)
+        await fixture.perform(.finishSaving)
+        #expect(fixture.downloads.phase == .finished(.completed) && fixture.originals == [.present, .present])
+        #expect(try fixture.temporaries().isEmpty)
+        #expect(await fixture.radio.files == ["one", "two"])
+        #expect(await fixture.app.close())
+    }
+
+    @Test func registeringAgainCanLeaveOnlyTheTidyingUp() async throws {
+        let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(refusals: 1, reviews: 1)))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.notRegistered) && fixture.results == [.savedNotRegistered])
+        await fixture.perform(.register)
+        #expect(fixture.downloads.phase == .paused(.cleanupUnfinished) && fixture.results == [.saved])
+        await fixture.perform(.finishSaving)
+        #expect(fixture.downloads.phase == .finished(.completed) && fixture.originals == [.present])
+        #expect(await fixture.radio.files == ["one"])
+        #expect(await fixture.app.close())
+    }
+
+    // The complete file is here; there is no transfer that could be cancelled.
+    @Test func registeringAgainDoesNotOfferToCancelTheRecording() async throws {
+        let gate = Gate(isOpen: true)
+        let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(refusals: 1, gate: gate)))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.notRegistered))
+        await gate.close()
+        fixture.downloads.perform(.register)
+        #expect(await fixture.card.wait { await gate.arrivals == 2 })
+        #expect(fixture.downloads.phase == .running(.saving) && !fixture.downloads.canCancelCurrent)
+        await gate.open()
+        await fixture.downloads.settle()
+        #expect(fixture.downloads.phase == .finished(.completed))
+        await fixture.app.close()
+    }
+
+    @Test func endedBatchShowsAFileThatWasRegisteredAfterwards() async throws {
+        let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(refusals: 1)))
+        await fixture.download()
+        await fixture.perform(.end)
+        #expect(fixture.results == [.savedNotRegistered] && fixture.downloads.unregisteredCount == 1)
+        // KoeKit leaves the file alone until the ended queue is gone from memory.
+        #expect(await fixture.card.wait {
+            await fixture.downloads.recover()
+            return fixture.downloads.recovered == 1
+        })
+        #expect(fixture.downloads.phase == .finished(.partial) && fixture.results == [.saved])
+        #expect(fixture.downloads.unregisteredCount == 0 && fixture.downloads.savedCount == 1)
+        await fixture.app.close()
+    }
+
     @Test func savedFileIsRegisteredAtTheNextStart() async throws {
         let fixture = try await DownloadFixture(["one"], storage: DownloadStorage(policy: { RefusesFirstRegistration($0) }))
         await fixture.download()
@@ -168,7 +232,60 @@ import Testing
         await fixture.app.close()
     }
 
+    @Test func earlierRunIsLookedAtAgainAfterTheLibraryHasFailed() async throws {
+        let gate = Gate(isOpen: true)
+        let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
+        await fixture.app.load()
+        await fixture.app.load()
+        #expect(await gate.arrivals == 1)
+        await #expect(throws: LibraryProblem.noAccess) {
+            try await fixture.access.use { _ -> Void in throw StoreIssue.storageUnavailable }
+        }
+        await fixture.app.load()
+        #expect(await gate.arrivals == 2)
+        await fixture.app.close()
+    }
+
     // MARK: Closing
+
+    // The queue cannot give the library back at first: once, and it is settled after the
+    // connection was closed; twice, and the next batch settles it.
+    @Test(arguments: [1, 2])
+    func queueThatCouldNotBeEndedIsEndedLater(refusals: Int) async throws {
+        let refused = Refusals(refusals)
+        let fixture = try await DownloadFixture(transfer: .breaks(after: 10), storage: DownloadStorage(allowsRetiring: { await refused.allows() }))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.interrupted))
+        await fixture.perform(.end)
+        #expect(await refused.left == 0)
+        #expect(fixture.downloads.holdsLibrary == (refusals == 2))
+        await fixture.radio.update { $0.transfer = .whole }
+        await fixture.reconnect()
+        await fixture.download()
+        #expect(fixture.downloads.phase == .finished(.completed) && !fixture.downloads.holdsLibrary)
+        #expect(await fixture.app.close())
+    }
+
+    // The batch waits for the earlier run to be looked at, and has no library yet. Another
+    // call finds the library failed. The batch goes on with the one that is opened next.
+    @Test func failedLibraryDoesNotEndADownloadThatHasNoneYet() async throws {
+        let gate = Gate()
+        let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
+        let recovery = Task { await fixture.downloads.recover() }
+        #expect(await fixture.card.wait { await gate.arrivals == 1 })
+        fixture.start()
+        #expect(await fixture.card.wait { fixture.downloads.isWaiting })
+        await #expect(throws: LibraryProblem.noAccess) {
+            try await fixture.access.use { _ -> Void in throw StoreIssue.storageUnavailable }
+        }
+        #expect(fixture.downloads.isWaiting && fixture.downloads.phase == .running(.recovering))
+        await gate.open()
+        await recovery.value
+        await fixture.downloads.settle()
+        #expect(fixture.downloads.phase == .finished(.completed) && !fixture.downloads.recoveryFailed)
+        #expect(await fixture.radio.files == ["one"])
+        #expect(await fixture.app.close())
+    }
 
     // The queue is refused before it has taken the library, so there is nothing to keep.
     @Test func queueThatWasNeverApprovedLetsTheLibraryGo() async throws {

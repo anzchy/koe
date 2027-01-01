@@ -75,6 +75,8 @@ public enum DownloadAction: Sendable, CaseIterable {
     case retry, skip, end
     /// Registers the complete file again. Nothing is requested from the card.
     case register
+    /// Tidies up on this Mac after a registered file. Nothing is requested from the card.
+    case finishSaving
     /// Reads the card's list once more.
     case checkCard
     case showFolder
@@ -85,7 +87,8 @@ public enum DownloadProblem: Equatable, Sendable {
     // Before or instead of a request.
     case connectionLost, libraryUnavailable, libraryChanged
     case listChanged, differentCard, checkFailed
-    /// The request went out, but it is not known whether the card received it.
+    /// Nothing of the file arrived. It is not known whether the card was asked for it: the
+    /// connection may have failed before the request.
     case notAnswered
     // While receiving.
     case interrupted, badContent
@@ -94,14 +97,17 @@ public enum DownloadProblem: Equatable, Sendable {
     /// A complete file was received and not put into the library.
     case notPublished
     case notRegistered
+    /// The recording is in the library. KoeKit could not remove the temporary file or confirm
+    /// the folder afterwards, and the card's list was not read yet.
+    case cleanupUnfinished
     case cannotRetry
     // On the card, after a successful download.
     case originalAbsent, originalAnomalous, originalUnknown
 
     static let all: [DownloadProblem] = [
         .connectionLost, .libraryUnavailable, .libraryChanged, .listChanged, .differentCard, .checkFailed, .notAnswered,
-        .interrupted, .badContent, .noSpace(nil), .notWritable, .storage, .notPublished, .notRegistered, .cannotRetry,
-        .originalAbsent, .originalAnomalous, .originalUnknown
+        .interrupted, .badContent, .noSpace(nil), .notWritable, .storage, .notPublished, .notRegistered, .cleanupUnfinished,
+        .cannotRetry, .originalAbsent, .originalAnomalous, .originalUnknown
     ]
 
     /// The first one is the page's main button. Every one of them works in this state.
@@ -111,6 +117,7 @@ public enum DownloadProblem: Equatable, Sendable {
         case .noSpace: [.retry, .showFolder, .skip, .end]
         case .notWritable: [.retry, .showFolder, .end]
         case .notRegistered: [.register, .end]
+        case .cleanupUnfinished: [.finishSaving, .showFolder, .end]
         case .originalUnknown: [.checkCard, .end]
         // The authorization is over, or later downloads must not go on.
         case .connectionLost, .libraryUnavailable, .libraryChanged, .listChanged, .differentCard, .cannotRetry,
