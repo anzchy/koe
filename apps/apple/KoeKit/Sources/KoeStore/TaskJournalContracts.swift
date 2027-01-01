@@ -101,3 +101,20 @@ public struct TaskJournalBatchHistory: Sendable {
     public let libraryID: LibraryID
     public internal(set) var items: [TaskJournalItemHistory]
 }
+
+/// Counts for one stored batch. Every item is registered, cancelled or unfinished.
+/// Details and the possible next step come from `TaskJournalStore.history(for:)`.
+public struct TaskJournalBatchSummary: Equatable, Identifiable, Sendable {
+    public let id: BatchID
+    public let itemCount: Int
+    /// Items with an actual library registration, even if the journal missed it.
+    public let registeredCount: Int
+    /// Items whose current attempt confirmed a cancellation and left no saved file behind.
+    public let cancelledCount: Int
+    /// Waiting, running, interrupted, failed, or saved without a confirmed registration.
+    public var unfinishedCount: Int { itemCount - registeredCount - cancelledCount }
+    public init(id: BatchID, itemCount: Int, registeredCount: Int, cancelledCount: Int) {
+        self.id = id; self.itemCount = itemCount
+        self.registeredCount = registeredCount; self.cancelledCount = cancelledCount
+    }
+}
