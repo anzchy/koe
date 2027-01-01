@@ -313,6 +313,14 @@ class AppleCheckDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result['failures'][0],{'check':'command-safety','records':[{'reason':'UNKNOWN'}]})
         self.serialized(result)
 
+    def test_app_test_failures_are_localized_under_their_own_check_name(self):
+        self.summary([self.row('koe-app-tests',
+            '✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:9: Expectation failed: '+SECRET+'\n')])
+        result=diagnostics.diagnose(self.repo)
+        self.assertEqual(result['failures'][0]['check'],'koe-app-tests')
+        self.assertEqual(result['failures'][0]['records'][0]['source'],{'basename':'ExampleTests.swift','line':3})
+        self.serialized(result)
+
     def test_source_scan_budget_is_explicit_and_an_unverified_head_is_not_substituted(self):
         from unittest.mock import patch
         self.summary([self.row('probe-tests','✘ Test keepsExistingCopy() recorded an issue at ExampleTests.swift:3:1: '+SECRET)])

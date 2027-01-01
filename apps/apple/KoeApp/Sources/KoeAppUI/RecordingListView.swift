@@ -2,14 +2,28 @@ import KoeAppCore
 import SwiftUI
 
 struct RecordingListView: View {
-    @Bindable var model: AppModel
+    @Bindable var library: LibraryModel
 
     var body: some View {
-        if model.libraryIsEmpty {
+        switch library.state {
+        case .loading:
+            ProgressView("正在读取录音库…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .failed:
+            ColumnNote("录音暂时无法显示")
+        case .ready where library.groups.isEmpty:
             ColumnNote("还没有录音")
-        } else {
-            List(model.recordings, selection: $model.selection) { RecordingRow(recording: $0) }
-                .accessibilityLabel("录音列表")
+        case .ready:
+            List(selection: $library.selection) {
+                ForEach(library.groups) { group in
+                    Section(group.title) {
+                        ForEach(group.recordings) { RecordingRow(recording: $0) }
+                    }
+                }
+            }
+            .contextMenu(forSelectionType: Recording.ID.self) { ids in
+                if let recording = library.recording(ids.first) { RecordingActions(library: library, recording: recording) }
+            }
+            .accessibilityLabel("录音列表")
         }
     }
 }
@@ -29,6 +43,10 @@ private struct RecordingRow: View {
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
                 Text(text.title(recording)).font(KoeFont.listTitle).lineLimit(1)
                 Text(text.subtitle(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
+            }
+            if recording.file != .present {
+                Spacer()
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(KoeTokens.Palette.warningGraphic.color)
             }
         }
         .frame(minHeight: KoeTokens.Size.rowMinHeight)
