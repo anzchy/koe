@@ -285,8 +285,11 @@ import Observation
         var answer: CardCheck?
         wantsCheck = false
         for _ in 0..<joinLimit {
+            // Nobody can join a hotspot that is off, so its port would never be asked.
+            let lost = await hotspot.lost()
             let now = await reader.wifi().wifiOnly
             guard !Task.isCancelled else { return .cancelled }
+            if let lost { return lost }
             if now == last {
                 equalReads += 1
             } else {

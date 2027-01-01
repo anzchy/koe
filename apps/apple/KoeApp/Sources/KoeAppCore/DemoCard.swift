@@ -103,6 +103,12 @@ actor DemoRadio: BluetoothRadio {
     /// The card goes away without being asked to.
     func dropLinks(_ reason: BluetoothNotice = .disconnected) async { for link in links { await link.drop(reason) } }
 
+    /// The card turns its hotspot off without being asked to, and says so.
+    func endHotspot() async {
+        isHotspotOn = false
+        for link in links { await link.hotspotEnded() }
+    }
+
     /// The files asked for, in order.
     var files: [String] { requests.compactMap(\.file) }
 
@@ -237,6 +243,8 @@ private actor DemoLink: BluetoothConnection, HotspotLink {
         if wanted, answer == .offAgain { hotspot.continuation.yield(HotspotReply(submission: submission, isOn: false)) }
         return .sent
     }
+
+    func hotspotEnded() { hotspot.continuation.yield(HotspotReply(submission: UUID(), isOn: false)) }
 
     func close() async {
         isOpen = false

@@ -213,6 +213,22 @@ import Testing
         await fixture.close()
     }
 
+    /// The Mac never joins, so the card's port is never asked.
+    @Test(arguments: [true, false])
+    func hotspotThatEndsBeforeTheMacJoinsIsNotWaitedFor(withBluetooth losesBluetooth: Bool) async throws {
+        let fixture = try await WiFiFixture()
+        await fixture.reader.stayAway()
+        #expect(await fixture.offer())
+        fixture.network.start()
+        #expect(await fixture.wait { fixture.network.phase == .joining(.waiting) })
+        if losesBluetooth { await fixture.radio.dropLinks() } else { await fixture.radio.endHotspot() }
+        #expect(await fixture.isOver())
+        #expect(fixture.report?.ending == .hotspotLost && fixture.downloads.phase == .paused(.hotspotLost))
+        #expect(fixture.report?.hotspot == (losesBluetooth ? .unknown : .closed))
+        #expect(fixture.server.connectionCount == 0 && fixture.base.results == [.waiting])
+        await fixture.close()
+    }
+
     @Test func lostBluetoothEndsTheTransferAfterTheCurrentRecording() async throws {
         let fixture = try await WiFiFixture(["one", "two"])
         fixture.server.hold("one")

@@ -67,6 +67,10 @@ struct ApprovedTransfer: Sendable {
         }
     }
 
+    func lost() async -> SwitchEnding? {
+        await transfer.connection.controller.isOpen ? nil : stop(.hotspotLost)
+    }
+
     func check() async -> CardCheck {
         let check = CardCheck(await transfer.source.checkPort())
         if case .over(let ending) = check { _ = stop(ending) }

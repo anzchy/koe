@@ -112,6 +112,9 @@ struct SwitchStopped: Error { let ending: SwitchEnding }
 /// `HotspotController` and `CardHotspotConnection.end()` do: see `HotspotTiming`.
 protocol CardHotspot: Sendable {
     func open() async throws
+    /// Why nothing can be transferred any more, if the hotspot went away after `open`. Asked
+    /// while the Mac has not joined, and answered at once without asking the card.
+    func lost() async -> SwitchEnding?
     /// Asks over Wi-Fi only.
     func check() async -> CardCheck
     /// Returns when the transfer has ended, for whatever reason, and its sockets are closed.
@@ -124,5 +127,6 @@ protocol CardHotspot: Sendable {
 }
 
 extension CardHotspot {
+    func lost() async -> SwitchEnding? { nil }
     @MainActor func unused() {}
 }
