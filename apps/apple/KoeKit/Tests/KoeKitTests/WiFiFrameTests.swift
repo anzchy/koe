@@ -82,6 +82,25 @@ import KoeProtocol
         #expect(throws: WiFiTransferFailure.trailingData) { try late.append(Data([0])) }
     }
 
+    // How the network cuts the bytes must not change what is reported.
+    @Test(arguments: [1, 5, 16, 1000])
+    func badBytesAreJudgedTheSameHoweverTheyArrive(step: Int) throws {
+        let size = wifiFrame(2, wifiWord(4)), data = wifiFrame(3, Data([1, 2, 3, 4])), done = wifiFrame(5), zeros = Data(count: 16)
+        let cases: [(bytes: Data, declared: Bool, trailing: Bool)] = [
+            (zeros, false, false), (size + zeros, true, false), (size + data + zeros, true, false),
+            (size + data + done + zeros, true, true), (size + data + done + wifiFrame(3, length: 9000), true, true)
+        ]
+        for (bytes, declared, trailing) in cases {
+            var receiver = WiFiDownloadReceiver(request: try wifiFile(size: 4)), failure: (any Error)?
+            for start in stride(from: 0, to: bytes.count, by: step) where failure == nil {
+                do { _ = try receiver.append(Data(bytes.dropFirst(start).prefix(step))) } catch { failure = error }
+            }
+            #expect(receiver.declared == declared)
+            if trailing { #expect(failure as? WiFiTransferFailure == .trailingData) }
+            else { #expect(failure as? ProtocolFailure == .malformedFrame) }
+        }
+    }
+
     @Test func onlyLiteralLocalAddressesAreAcceptedAndNeverPrinted() throws {
         for address in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.9.9", "169.254.1.1"] {
             _ = try WiFiEndpoint(address: address, port: 9)

@@ -36,19 +36,6 @@ The three independent stub tests demonstrate that tickets 02, 03 and 04 can star
 without waiting on each other's implementations. Paths and digest labels used by
 the stubs are synthetic descriptors; no recording files are opened.
 
-## What the App uses
-
-- `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
-  database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
-  `pendingReview`). `present` does not mean that the content was verified.
-- `TaskJournalStore.batches(unfinishedOnly:)` lists stored batches with item counts;
-  `history(for:)` has the details. Neither claims the task runtime or writes.
-- `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
-  `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
-
-`@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
-the App interface; App code must not import it.
-
 ## Wi-Fi transfer (#72)
 
 - `HotspotController` switches the card hotspot over one reserved, authenticated
@@ -66,6 +53,64 @@ the App interface; App code must not import it.
   cannot be detected from this channel alone.
 - KoeKit never joins a network and contains no hotspot name, secret or address; the
   protocol port is a constant. The caller supplies a literal local `WiFiEndpoint`; its value is redacted when printed.
+
+Connection checks and reasons (#95):
+
+- `LocalNetworkConnector()` requires a Wi-Fi interface and refuses a connection whose
+  actual path is not on Wi-Fi. A VPN that enforces its own routes can still override
+  an app's choice of interface; that case is not tested.
+- `WiFiDownloadSource.checkPort()` connects, sends nothing, and returns after closing.
+  It needs the same approval and open hotspot as a download, and uses neither an
+  attempt nor the approval. While it runs, `begin` is refused as `busy`, and the other
+  way round. Wait for its result before starting the queue.
+- `reachable` means only that something accepted the connection. `localNetworkDenied`,
+  `wifiUnavailable` and `timedOut` are reported when the connect time is up, because
+  the system reports a denial while its prompt is still open. `unknown` means that the
+  system gave no usable reason.
+- `onCardConfirmed` runs when the first real reply to a file request is well formed
+  and has the exact size. Until then the peer is not known to be the card.
+- A reply outside the card's protocol is `DownloadIssue.unexpectedReply` in the queue's
+  `failureHistory(for:)` and `issue` event. Task history keeps `invalidTransfer`, since
+  existing libraries accept a closed set of codes; the reason is lost on restart.
+
+## What the App uses
+
+- A complete list may contain recordings larger than `ReceiveLimits.maximumFileBytes`. They cannot be
+  selected (`ListingFailure.exceedsFileLimit`), authorized or queued; the other recordings can.
+- `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
+  database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
+  `pendingReview`). `present` does not mean that the content was verified.
+- `TaskJournalStore.batches(unfinishedOnly:)` lists stored batches with item counts;
+  `history(for:)` has the details. Neither claims the task runtime or writes.
+- `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
+  `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
+  One value serves one card: create a new one to use another card.
+
+To download and register several recordings over Bluetooth after one confirmation:
+
+1. `refresh()`, then `listing.prepareSelection(_:)` for each chosen recording.
+2. Make one `CardDownloadAuthorization` for all of them, then `makeDownloadSource(_:)`.
+3. `let review = try await access.makeDownloadReview(authorization)`, and pass it to
+   `DownloadRegistrationPolicy(library:selections:sessions:lists:)` as both `sessions`
+   and `lists`. `access.sessions` and `access.listing` work for the first file only.
+4. Run the `DownloadQueue`, then call `disconnect()`. When the user cancels the batch,
+   call `disconnect()` at the same time: `cancelRemaining()` alone waits for the running check.
+
+Before every file the policy reads the whole list once, directly before the download
+request, over new, authenticated connections to the same card. One list of `n` recordings
+takes `1 + 2 * ceil(n / 5)` connections, and the file takes one more: 42 for each file with
+100 recordings on the card. Another card, firmware or list ends the authorization, also
+when a check sees only a different count or contradictory values in one reply; restoring
+the old one does not revive it. An unreadable list pauses the queue, and an explicit retry
+checks everything again.
+
+An authorization or session that has already ended is refused before the registration
+intent is written. A changed list is found later, after that intent was written. Nothing is
+requested then; the attempt ends with an intent that has no receipt, and the recording can
+be chosen again from a new list.
+
+`@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
+the App interface; App code must not import it.
 
 ## Verification from the repository root
 

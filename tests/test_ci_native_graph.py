@@ -31,6 +31,31 @@ class NativePackageGraphTests(unittest.TestCase):
             else:raise AssertionError('Unexpected native-tool API')
             return subprocess.CompletedProcess(argv,0,json.dumps(data),'')
         return project,objects,dumps,run
+    def add_koe(self,root,objects,dumps,product='KoeStore'):
+        path=root/'apps/apple/KoeApp';path.mkdir();(path/'Package.swift').write_text('// synthetic, never executed')
+        objects['main']['targets'].append('koe');objects['main']['packageReferences'].append('koepkg')
+        objects['koe']=dict(isa='PBXNativeTarget',name='Koe',productType='com.apple.product-type.application',packageProductDependencies=['koeproduct'])
+        objects['koeproduct']=dict(isa='XCSwiftPackageProductDependency',productName='KoeAppUI')
+        objects['koepkg']=dict(isa='XCLocalSwiftPackageReference',relativePath=str(path))
+        dumps['KoeApp']=dict(products=[dict(name='KoeAppUI',targets=['KoeAppUI','KoeAppCore'])],
+            targets=[dict(name='KoeAppUI',type='regular',dependencies=[{'byName':['KoeAppCore',None]}]),
+                     dict(name='KoeAppCore',type='regular',dependencies=[{'product':[product,'KoeKit',None,None]}])],
+            dependencies=[{'fileSystem':[dict(identity='koekit',path=str(root/'apps/apple/KoeKit'))]}])
+    def test_koe_target_alone_can_require_the_pin(self):
+        for product,required in (('KoeStore',True),('KoeDownload',False)):
+            with self.subTest(product=product),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp);project,objects,dumps,run=self.fixture(root);self.add_koe(root,objects,dumps,product)
+                self.assertEqual(native_requires_grdb(root,project,run,project),required)
+    def test_koe_target_faults_fail_closed_even_when_probe_already_requires_the_pin(self):
+        for fault in ('absent','type','unlinked','product','root'):
+            with self.subTest(fault=fault),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp);project,objects,dumps,run=self.fixture(root,True);self.add_koe(root,objects,dumps)
+                if fault=='absent':objects['main']['targets'].remove('koe')
+                if fault=='type':objects['koe']['productType']='com.apple.product-type.tool'
+                if fault=='unlinked':objects['koe']['packageProductDependencies']=[]
+                if fault=='product':objects['koeproduct']['productName']='UnknownProduct'
+                if fault=='root':dumps['KoeApp']['dependencies'][0]['fileSystem'][0]['path']=str(root.parent/'outside-private-sentinel')
+                with self.assertRaisesRegex(PackageLockFailure,'^NATIVE_PACKAGE_GRAPH_UNVERIFIED$'):native_requires_grdb(root,project,run,project)
     def test_actual_consumed_graph_distinguishes_unrelated_store_and_consumed_store(self):
         for store in (False,True):
             with self.subTest(store=store),tempfile.TemporaryDirectory() as tmp:

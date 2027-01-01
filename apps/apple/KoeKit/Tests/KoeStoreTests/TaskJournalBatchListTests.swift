@@ -80,6 +80,36 @@ import KoeStore
         await f.cleanup()
     }
 
+    // Cancelled while the card's list was checked: the intent exists, but no file does.
+    // Startup reconciliation calls that pendingReview and must not reopen the item.
+    @Test func cancelledAttemptWithOnlyAnIntentStaysFinishedAfterReconciliation() async throws {
+        let f = try await PR46Fixture.make(count: 1), store = TaskJournalStore(library: f.library), batch = BatchID()
+        let seed = try TaskJournalItemSeed(selection: f.choices[0]), handoff = DownloadRegistrationHandoff(library: f.library)
+        try await store.prepare(); try await store.createBatch(batch, items: [seed])
+        let binding = try await c4Start(store, batch, seed), intent = c4HistoryIntent(f, batch, seed, binding)
+        try await handoff.persistIntent(intent)
+        try await store.record(c4Checkpoint(binding, 2, .settled, 0, operation: intent.operationID.rawValue, issue: .cancelled), for: binding)
+        let finished = [TaskJournalBatchSummary(id: batch, itemCount: 1, registeredCount: 0, cancelledCount: 1)]
+        #expect(try await store.batches() == finished)
+        #expect(try await handoff.reconcile().map(\.state) == [.pendingReview])
+        #expect(try await store.batches() == finished)
+        #expect(try await store.batches(unfinishedOnly: true).isEmpty)
+        await f.cleanup()
+    }
+
+    // The same state with a receipt names a real file, so the item stays unfinished.
+    @Test func cancelledAttemptWithAReceiptAwaitingReviewIsUnfinished() async throws {
+        let f = try await PR46Fixture.make(count: 1), store = TaskJournalStore(library: f.library), batch = BatchID()
+        let seed = try TaskJournalItemSeed(selection: f.choices[0])
+        try await store.prepare(); try await store.createBatch(batch, items: [seed])
+        let binding = try await c4Start(store, batch, seed)
+        _ = try await c4PublishForHistory(f, batch, seed, binding)
+        try c4Database(f.reference) { db in try db.execute(sql: "UPDATE download_registration_handoffs SET state='pendingReview'") }
+        try await store.record(c4Checkpoint(binding, 2, .settled, binding.targetBytes, issue: .cancelled), for: binding)
+        #expect(try await store.batches(unfinishedOnly: true) == [.init(id: batch, itemCount: 1, registeredCount: 0, cancelledCount: 0)])
+        await f.cleanup()
+    }
+
     @Test func listingWritesNothingSendsNothingAndHoldsNoRuntimeOccupancy() async throws {
         let f = try await PR46Fixture.make(), store = TaskJournalStore(library: f.library), batch = BatchID()
         let seeds = try f.choices.map { try TaskJournalItemSeed(selection: $0) }

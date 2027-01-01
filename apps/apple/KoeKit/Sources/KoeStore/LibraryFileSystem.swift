@@ -382,22 +382,37 @@ final class LibraryRootLease: @unchecked Sendable {
         }
     }
     // Metadata only: never opens a recording or follows a link. Anything other
-    // than a plain absence or the registered kind and size needs a review.
-    func audioFileStates(_ files: [(path: String, byteCount: UInt64)]) throws -> [RecordingFileState] {
+    // than a plain absence or the registered kind and size needs a review. A second
+    // name is accepted only if it is the temporary name in this copy's receipt.
+    func audioFileStates(_ copies: [LibraryCopy], receipts: [CopyID: DownloadPublicationReceipt] = [:]) throws
+        -> [(state: RecordingFileState, hasSecondName: Bool)] {
         try withValidatedAudioFD { audioFD in
-            files.map { file -> RecordingFileState in
-                let parts = file.path.split(separator: "/", omittingEmptySubsequences: false)
-                guard parts.count == 2, parts[0] == "audio", !parts[1].isEmpty else { return .pendingReview }
+            copies.map { copy -> (state: RecordingFileState, hasSecondName: Bool) in
+                let parts = copy.relativePath.value.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[0] == "audio" else { return (.pendingReview, false) }
+                // Look at the temporary name first: if it is removed right after, the
+                // registered file is seen with a single name again.
+                let temporary = receipts[copy.id].flatMap { publishedTemporary($0, of: copy, in: audioFD) }
                 var value = stat()
                 guard fstatat(audioFD, String(parts[1]), &value, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    return errno == ENOENT ? .missing : .pendingReview
+                    return (errno == ENOENT ? .missing : .pendingReview, false)
                 }
-                let matches = value.st_mode & S_IFMT == S_IFREG && value.st_uid == geteuid() && value.st_nlink == 1
-                    && UInt64(truncatingIfNeeded: value.st_dev) == identity.audio.device
-                    && value.st_size >= 0 && UInt64(value.st_size) == file.byteCount
-                return matches ? .present : .pendingReview
+                guard value.st_mode & S_IFMT == S_IFREG, value.st_uid == geteuid(),
+                      UInt64(truncatingIfNeeded: value.st_dev) == identity.audio.device,
+                      value.st_size >= 0, UInt64(value.st_size) == copy.byteCount else { return (.pendingReview, false) }
+                if value.st_nlink == 1 { return (.present, false) }
+                let explained = value.st_nlink == 2 && temporary == LibraryObjectID(value)
+                return (explained ? .present : .pendingReview, value.st_nlink == 2)
             }
         }
+    }
+    private func publishedTemporary(_ receipt: DownloadPublicationReceipt, of copy: LibraryCopy, in audioFD: Int32) -> LibraryObjectID? {
+        let part = receipt.part.value.split(separator: "/", omittingEmptySubsequences: false)
+        guard receipt.proposedCopy == copy, part.count == 2, part[0] == "audio", part[1].hasPrefix(".partial-") else { return nil }
+        var value = stat()
+        guard fstatat(audioFD, String(part[1]), &value, AT_SYMLINK_NOFOLLOW) == 0, value.st_mode & S_IFMT == S_IFREG,
+              value.st_uid == geteuid(), UInt64(value.st_ino) == receipt.partObject.inode else { return nil }
+        return LibraryObjectID(value)
     }
     private static func normalizedPath(_ url: URL) throws -> String {
         guard url.isFileURL, url.query == nil, url.fragment == nil,
