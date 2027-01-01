@@ -5,7 +5,7 @@ import KoeProtocol
 
 // Extends the mandatory suite so the CI command-safety gate runs these too.
 extension CommandSafety {
-    @Test func hotspotSenderRefusesEverythingElseBeforeTheLink() async throws {
+    @Test(.ownThreads) func hotspotSenderRefusesEverythingElseBeforeTheLink() async throws {
         let link = HotspotLinkStub(), sender = HotspotSender(link: link)
         let on = Data([1]), off = Data([0])
         for value in UInt32(0)...UInt32(UInt16.max) {
