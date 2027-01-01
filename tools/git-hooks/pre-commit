@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Optional quick checks before a commit. CI runs the same checks and more.
+#   Enable once:  git config core.hooksPath tools/git-hooks
+#   Disable:      git config --unset core.hooksPath
+#   Skip once:    git commit --no-verify
+# See tools/ci/README.md. Works with the bash 3.2 of macOS.
+set -u
+
+say() { printf 'pre-commit: %s\n' "$*" >&2; }
+
+if ! command -v python3 >/dev/null 2>&1; then
+    say 'python3 was not found, so nothing was checked:'
+    say 'SKIPPED  credentials'
+    say 'SKIPPED  design values'
+    say 'SKIPPED  Swift test waits'
+    exit 0
+fi
+
+# Check what will be committed, not the files in the folder: they can differ.
+git_dir=$(git rev-parse --absolute-git-dir) || exit 1
+index=${GIT_INDEX_FILE:-$git_dir/index}
+case $index in
+    /*) ;;
+    *) index=$PWD/$index ;;
+esac
+copy=$(mktemp -d "${TMPDIR:-/tmp}/koe-pre-commit.XXXXXX") || { say 'no temporary folder could be made'; exit 1; }
+trap 'rm -rf -- "${copy:?}"' EXIT
+trap 'exit 130' INT TERM HUP
+if ! GIT_INDEX_FILE=$index git checkout-index --all --prefix="$copy/"; then
+    say 'the staged files could not be copied, so nothing was checked'
+    exit 1
+fi
+
+failed=0
+check() { # label, script, arguments
+    local label=$1 script=$copy/tools/ci/$2 output
+    shift 2
+    if [ ! -f "$script" ]; then
+        say "SKIPPED  $label (this commit does not contain the check)"
+        return
+    fi
+    if output=$(GIT_DIR=$git_dir GIT_WORK_TREE=$copy GIT_INDEX_FILE=$index python3 -B "$script" "$@" --root "$copy" 2>&1); then
+        say "ok       $label"
+    else
+        say "FAILED   $label"
+        printf '%s\n' "$output" >&2
+        failed=1
+    fi
+}
+
+check 'credentials' credential_guard.py
+check 'design values' design_tokens.py check
+check 'Swift test waits' swift_test_waits.py check
+say 'not run  Swift credentials and all tests (they need a compiler; CI runs them)'
+
+if [ "$failed" -ne 0 ]; then
+    say 'Commit stopped. Fix the problems above, stage the files and commit again.'
+fi
+exit "$failed"
