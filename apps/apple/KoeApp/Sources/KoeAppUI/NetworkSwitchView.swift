@@ -1,13 +1,14 @@
 import KoeAppCore
 import SwiftUI
 
-/// The sheet over the main window. In the released App it only appears for a switch that an
-/// earlier run did not finish, until the transfer page offers a new one.
+/// The sheet over the main window, for a transfer over Wi-Fi or for a switch that an earlier
+/// run did not finish.
 struct NetworkSwitchSheet: View {
     let network: NetworkSwitchModel
+    let downloads: DownloadModel
 
     var body: some View {
-        NetworkSwitchView(network: network)
+        NetworkSwitchView(network: network, downloads: downloads)
             .frame(width: KoeTokens.Size.detailMin, height: KoeTokens.Size.detailMin) // fits the smallest window
             .interactiveDismissDisabled()
     }
@@ -16,6 +17,8 @@ struct NetworkSwitchSheet: View {
 /// Shows the state of a switch and the actions it allows. Every rule is in the model.
 struct NetworkSwitchView: View {
     let network: NetworkSwitchModel
+    let downloads: DownloadModel
+    private let text = DownloadText()
 
     var body: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.lg) {
@@ -50,32 +53,72 @@ struct NetworkSwitchView: View {
 
     private var isBusy: Bool {
         switch network.phase {
-        case .looking, .preparing, .joining, .connected, .closing, .restoring: true
-        case .idle, .confirming, .refused, .finished: false
+        case .looking, .preparing, .joining, .connected, .confirmed, .closing, .restoring: true
+        case .idle, .enteringLogin, .confirming, .refused, .finished: false
         }
     }
 
     @ViewBuilder private var content: some View {
         switch network.phase {
+        case .enteringLogin: HotspotLoginView(login: network.login)
         case .confirming(let notes):
             ForEach(notes, id: \.self) { NetworkNote(text: $0.text, isWarning: true) }
             HotspotLoginView(login: network.login)
         case .joining(let status):
             NetworkNote(text: status.text, isWarning: status.isWarning)
+            states
             HotspotLoginView(login: network.login)
         case .finished(let report):
-            SwitchReportView(report: report)
+            if let note = report.ending.note { NetworkNote(text: note, isWarning: true) }
+            // The strip with the same words is behind this sheet.
+            if report.ending == .lastTime, let note = earlierDownload { NetworkNote(text: note, isWarning: true) }
+            SwitchReportView(report: report, recordings: recordings)
             if network.markerRemains {
                 NetworkNote(text: "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(Self.finishTitle(report))”。", isWarning: true)
             }
-        case .idle, .looking, .refused, .preparing, .connected, .closing, .restoring:
-            EmptyView()
+        case .preparing, .connected, .confirmed, .closing, .restoring: states
+        case .idle, .looking, .refused: EmptyView()
         }
+    }
+
+    private var earlierDownload: String? {
+        text.interrupted(downloads.interrupted, recovered: downloads.recovered, failed: downloads.recoveryFailed)
+    }
+
+    /// `nil` when there is no batch, as after a restart.
+    private var recordings: String? {
+        guard !downloads.items.isEmpty else { return nil }
+        return text.savedOf(downloads.savedCount, total: downloads.items.count)
+    }
+
+    /// The recordings, this Mac's network and the card's hotspot. None stands for another.
+    private var states: some View {
+        VStack(alignment: .leading, spacing: KoeTokens.Spacing.md) {
+            if let recordings { state("录音", recordings) }
+            if network.phase == .confirmed || network.phase == .connected, let item = downloads.currentItem {
+                state("正在下载", item.title)
+                if downloads.phase == .running(.receiving) { DownloadProgressView(progress: downloads.progress) }
+            }
+            if let text = network.networkText { state("Mac 网络", text) }
+            if let text = network.hotspotText { state("卡热点", text) }
+        }
+    }
+
+    private func state(_ name: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
+            Text(name).font(KoeFont.listTitle)
+            Text(value).font(KoeFont.body).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name + "：" + value)
     }
 
     @ViewBuilder private var buttons: some View {
         switch network.phase {
         case .idle, .closing: EmptyView()
+        case .enteringLogin:
+            cancel("取消")
+            if network.login.state == .ready { primary("继续", action: network.useLogin) }
         case .looking, .preparing: cancel("取消")
         case .confirming:
             cancel("取消")
@@ -84,7 +127,7 @@ struct NetworkSwitchView: View {
         case .joining(let status):
             cancel("取消")
             primary("我已加入", action: network.checkNow).disabled(status == .checking)
-        case .connected: cancel("停止传输")
+        case .connected, .confirmed: cancel("停止传输")
         case .restoring: cancel("不再等待")
         case .finished(let report):
             if report.needsAttention {
@@ -139,9 +182,19 @@ private struct NetworkNote: View {
 /// The results one below the other, each with its own answer.
 private struct SwitchReportView: View {
     let report: SwitchReport
+    let recordings: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.md) {
+            if let recordings {
+                HStack(alignment: .firstTextBaseline, spacing: KoeTokens.Spacing.sm) {
+                    Image(systemName: "waveform").foregroundStyle(KoeTokens.Palette.textSecondary.color)
+                    Text("录音").font(KoeFont.listTitle)
+                    Text(recordings).font(KoeFont.body).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("录音：" + recordings)
+            }
             row("卡热点", report.hotspot?.text ?? "不知道是否已关闭", isGood: report.hotspot == .closed || report.hotspot == .notOpened)
             row("离开卡热点", report.left.leftText, isGood: report.left == .yes)
             row("原来的网络", report.original.text, isGood: report.original == .confirmed || report.original == .likely)

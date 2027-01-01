@@ -27,17 +27,10 @@ public struct KoeScenes: Scene {
             CommandMenu("录音卡") {
                 CardListCommands(list: card.list)
                 Divider()
-                DownloadCommands(downloads: model.downloads, card: card)
+                DownloadCommands(downloads: model.downloads, card: card, network: network)
             }
             CommandMenu("播放") { PlaybackCommands(player: model.player) }
-            CommandMenu("前往") {
-                PageCommands(model: model)
-                Button("未结束的网络切换") {
-                    network.show()
-                    quitter?.opensWindow?()
-                }
-                .disabled(network.phase == .idle || network.isPresented)
-            }
+            CommandMenu("前往") { PageCommands(model: model, network: network) }
         }
         Settings {
             SettingsView(card: card)
@@ -48,11 +41,13 @@ public struct KoeScenes: Scene {
 /// Also brings the window back: it can be closed while a download goes on.
 private struct PageCommands: View {
     let model: AppModel
+    let network: NetworkSwitchModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button("全部录音") { show(model.showLibrary) }.keyboardShortcut("1")
         Button("录音卡") { show(model.connectCard) }.keyboardShortcut("2")
+        Button("未结束的网络切换") { show(network.show) }.disabled(network.phase == .idle || network.isPresented)
     }
 
     private func show(_ page: () -> Void) {

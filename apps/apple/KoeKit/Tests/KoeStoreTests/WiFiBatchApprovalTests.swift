@@ -259,5 +259,46 @@ private func batchIntents(_ library: KoeLibrary) async throws -> Int {
         #expect(await card.hotspot.close() == .closed)
         await queue.shutdown(); await old.cleanup()
     }
+
+    // The same run of the App: the failed queue and its journal are still there, and hand
+    // their recording over to a queue with its own list check, approval and hotspot.
+    @Test func anExpiredApprovalIsReplacedByANewOneWithoutARestart() async throws {
+        let fixture = try await PR46Fixture.make(count: 1), batch = BatchID(), item = ItemID(), selection = fixture.choices[0]
+        func run(_ card: BatchCard, _ mode: DownloadRegistrationMode) async throws -> (DownloadQueue, TaskJournalDownloadJournal, UUID, TaskJournalQueueApproval) {
+            let approval = try await card.approve([fixture.request()])
+            let policy = DownloadRegistrationPolicy(library: fixture.library, selections: [selection], approvedBatch: approval, batchID: batch, mode: mode)
+            let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: fixture.library), batchID: batch)
+            let queue = DownloadQueue(source: card.source, directory: try DownloadDirectory(root: fixture.audio), managedPolicy: policy, lifecycleJournal: journal)
+            let id = try await queue.enqueue(fixture.request())
+            let queued = try #require(await queue.snapshot().items.first)
+            return (queue, journal, id, try .init(queued: queued, selection: selection, stableItemID: item, mode: mode))
+        }
+        let late = BatchCard(fixture, lifetime: .milliseconds(1))
+        let (first, firstJournal, firstID, firstApproval) = try await run(late, .ordinary)
+        try await firstJournal.approve([firstApproval])
+        try await ContinuousClock().sleep(for: .milliseconds(20))
+        try await late.hotspot.open()
+        let refused = await first.events(for: firstID)
+        try await first.start()
+        let refusal = try await pr46Report(refused)
+        #expect(refusal.download == .failed(.interrupted) && refusal.attemptCopyFact == .noneFromThisAttempt)
+        #expect(await late.network.connections() == 0)
+        #expect(await late.hotspot.close() == .closed)
+        await fixture.traffic.reconnect()
+
+        let fresh = BatchCard(fixture)
+        let (second, secondJournal, secondID, secondApproval) = try await run(fresh, .manualRetry)
+        try await secondJournal.authorizeRetry(from: first, item: firstID, approval: secondApproval)
+        try await fresh.hotspot.open()
+        let events = await second.events(for: secondID)
+        try await second.start()
+        #expect(try await pr46Report(events).attemptCopyFact == .savedRegistered)
+        #expect(await fresh.network.requestedNames() == [selection.entry.originalName])
+        let history = try #require(try await TaskJournalStore(library: fixture.library).history(for: batch))
+        #expect(history.items.map(\.attempts.count) == [2])
+        #expect(try await repairRows(fixture.library) == [1, 1, 1])
+        #expect(await fresh.hotspot.close() == .closed)
+        await first.shutdown(); await second.shutdown(); await fixture.cleanup()
+    }
 }
 #endif

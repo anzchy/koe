@@ -35,27 +35,48 @@ actor HotspotLinkStub: HotspotLink {
     enum Step: Sendable {
         case reply(Bool), silent, notSent, unknown, drop
         case hold // accepted, answered later by the test
+        case stuck // the write itself does not return until the test ends it
     }
     struct Write: Equatable { let command: UInt16; let body: Data }
     private var steps: [Step]
     private var writes: [Write] = []
     private var submissions: [UUID] = []
+    private var stuck: [Int: CheckedContinuation<SendOutcome, Never>] = [:]
+    private var isReleased = false
     private let pair = AsyncThrowingStream<HotspotReply, Error>.makeStream()
     init(_ steps: [Step] = [.reply(true), .reply(false)]) { self.steps = steps }
     func replies() -> AsyncThrowingStream<HotspotReply, Error> { pair.stream }
-    func write(command: UInt16, body: Data, submission: UUID) -> SendOutcome {
+    func write(command: UInt16, body: Data, submission: UUID) async -> SendOutcome {
         writes.append(Write(command: command, body: body)); submissions.append(submission)
         let step: Step = steps.isEmpty ? .silent : steps.removeFirst()
         switch step {
         case .reply(let value): pair.continuation.yield(HotspotReply(submission: submission, isOn: value)); return .sent
         case .silent, .hold: return .sent
+        case .stuck:
+            guard !isReleased else { return .sent }
+            let index = writes.count - 1
+            return await withCheckedContinuation { stuck[index] = $0 }
         case .notSent: return .notSent
         case .unknown: return .unknown
         case .drop: pair.continuation.finish(throwing: BluetoothFailure.disconnected); return .sent
         }
     }
+    func finishWrite(_ index: Int, _ outcome: SendOutcome) { stuck.removeValue(forKey: index)?.resume(returning: outcome) }
+    /// Ends every stuck write, also the coming ones.
+    func releaseWrites() {
+        isReleased = true
+        for index in Array(stuck.keys) { finishWrite(index, .sent) }
+    }
+    /// Without the limit under test the run would hang. This ends the writes long after it.
+    nonisolated func releasingWritesLater() -> Task<Void, Never> {
+        Task {
+            do { try await ContinuousClock().sleep(for: .seconds(30)) } catch { return }
+            await self.releaseWrites()
+        }
+    }
     func captured() -> [Write] { writes }
     func bodies() -> [Data] { writes.map(\.body) }
+    func submission(_ index: Int) -> UUID { submissions[index] }
     func answer(_ isOn: Bool, write index: Int) { pair.continuation.yield(HotspotReply(submission: submissions[index], isOn: isOn)) }
     func push(_ isOn: Bool) { pair.continuation.yield(HotspotReply(submission: UUID(), isOn: isOn)) }
     func disconnect() { pair.continuation.finish(throwing: BluetoothFailure.disconnected) }
@@ -63,6 +84,8 @@ actor HotspotLinkStub: HotspotLink {
 // Only for scripts that deliberately leave a command unanswered.
 let quickHotspot = HotspotTiming(open: .milliseconds(500), close: .milliseconds(500))
 let steadyHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5))
+// Only for writes that never return. The others must return within the same limit.
+let stuckHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(3))
 
 // The production connector with one change: it requires loopback instead of Wi-Fi.
 let loopbackNetwork = LocalNetworkConnector(interface: .loopback)

@@ -64,17 +64,21 @@ actor MemorySwitchMarker: SwitchMarker {
     private var kind: OriginalKind?
     private let failsSaving: Bool
     private var failsClearing: Bool
+    private let beforeSaving: @Sendable () async -> Void
 
-    init(_ kind: OriginalKind? = nil, failsSaving: Bool = false, failsClearing: Bool = false) {
+    init(_ kind: OriginalKind? = nil, failsSaving: Bool = false, failsClearing: Bool = false,
+         beforeSaving: @escaping @Sendable () async -> Void = {}) {
         self.kind = kind
         self.failsSaving = failsSaving
         self.failsClearing = failsClearing
+        self.beforeSaving = beforeSaving
     }
 
     func set(failsClearing: Bool) { self.failsClearing = failsClearing }
 
     func read() -> OriginalKind? { kind }
-    func save(_ kind: OriginalKind) throws {
+    func save(_ kind: OriginalKind) async throws {
+        await beforeSaving()
         if failsSaving { throw Refused() }
         self.kind = kind
     }

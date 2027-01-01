@@ -11,6 +11,9 @@ enum DemoDownloads {
         "check-failed", "not-answered", "failed", "bad-content", "list-changed", "no-space", "not-writable", "storage",
         "not-published", "not-registered", "cleanup-unfinished", "cannot-retry", "other-card",
         "original-absent", "original-anomalous", "original-unknown",
+        "wifi-approving", "wifi-switching", "wifi-requesting", "wifi-receiving", "wifi-closing", "wifi-confirming",
+        "wifi-not-used", "wifi-stopped", "wifi-expired", "hotspot-lost", "not-the-card", "hotspot-open", "wifi-unpublished",
+        "use-bluetooth",
         "completed", "partial", "cancelled", "not-started", "start-check-failed", "library-changed", "library-unavailable",
         "interrupted", "recovered"
     ]
@@ -52,6 +55,19 @@ enum DemoDownloads {
         case "original-absent": .paused(.originalAbsent)
         case "original-anomalous": .paused(.originalAnomalous)
         case "original-unknown": .paused(.originalUnknown)
+        case "wifi-approving": .running(.approving)
+        case "wifi-switching": .running(.switching)
+        case "wifi-requesting": .running(.requesting)
+        case "wifi-receiving": .running(.receiving)
+        case "wifi-closing": .running(.closing)
+        case "wifi-confirming": .running(.confirmingAll)
+        case "wifi-not-used": .paused(.wifiNotUsed)
+        case "wifi-stopped", "use-bluetooth": .paused(.wifiStopped)
+        case "wifi-expired": .paused(.approvalExpired)
+        case "hotspot-lost": .paused(.hotspotLost)
+        case "not-the-card": .paused(.notTheCard)
+        case "hotspot-open": .paused(.hotspotNotClosed)
+        case "wifi-unpublished": .paused(.unpublished)
         case "completed": .finished(.completed)
         case "partial": .finished(.partial)
         case "cancelled": .finished(.cancelled)
@@ -71,27 +87,43 @@ enum DemoDownloads {
         items[0].result = .saved
         items[0].original = .present
         // Before the first recording has its turn there is no current one.
-        let current = phase == .running(.recovering) || phase == .running(.preparing) ? nil : items[1].id
+        let withoutCurrent: [DownloadPhase] = [.running(.recovering), .running(.preparing), .running(.approving), .running(.switching),
+                                               .paused(.wifiNotUsed), .paused(.approvalExpired)]
+        let current = withoutCurrent.contains(phase) ? nil : items[1].id
         switch phase {
         case .idle: break
-        case .running(.recovering), .running(.preparing), .finished(.failed):
+        case .running(.recovering), .running(.preparing), .running(.approving), .running(.switching), .finished(.failed),
+             .paused(.wifiNotUsed), .paused(.approvalExpired):
             for index in items.indices {
-                if case .running = phase { items[index].result = .waiting } else { items[index].result = .cancelled }
+                if case .finished = phase { items[index].result = .cancelled } else { items[index].result = .waiting }
                 items[index].original = .notChecked
             }
         case .running(.confirming): items[1].result = .saved
+        case .running(.closing), .running(.confirmingAll):
+            for index in items.indices {
+                items[index].result = .saved
+                items[index].original = .pending
+            }
         case .running, .stopping: items[1].result = .active
         case .paused(let problem):
             items[1].result = problem.demoResult
             items[1].original = problem.demoOriginal
             if problem == .originalAnomalous { items[0].original = .anomalous }
+            if problem == .hotspotNotClosed {
+                items[0].original = .pending
+                items[1].original = .pending
+            }
         case .finished(let ending):
             for index in 1..<5 {
                 items[index].result = ending == .completed ? .saved : (ending == .partial && index == 1 ? .skipped : .cancelled)
                 if ending == .completed { items[index].original = .present }
             }
         }
-        downloads.show(phase, items: items, current: current, isCancelling: name == "cancelling")
+        // Over Wi-Fi an original is looked at only after the transfer.
+        if name == "wifi-requesting" || name == "wifi-receiving" { items[0].original = .pending }
+        let isOverWiFi = name.hasPrefix("wifi-") || ["hotspot-lost", "not-the-card", "hotspot-open", "use-bluetooth"].contains(name)
+        downloads.show(phase, items: items, current: current, isCancelling: name == "cancelling", isOverWiFi: isOverWiFi)
+        if name == "use-bluetooth" { downloads.perform(.useBluetooth) }
         if phase == .running(.receiving) {
             downloads.progress.show(received: 2_900_000, of: items[1].byteCount, remaining: name == "receiving" ? .seconds(95) : nil)
         }
@@ -101,9 +133,10 @@ enum DemoDownloads {
 private extension DownloadProblem {
     var demoResult: DownloadResult {
         switch self {
-        case .cleanupUnfinished, .originalAbsent, .originalAnomalous, .originalUnknown: .saved
+        case .cleanupUnfinished, .originalAbsent, .originalAnomalous, .originalUnknown, .hotspotNotClosed: .saved
+        case .unpublished: .unpublished
         case .notRegistered: .savedNotRegistered
-        case .listChanged, .differentCard: .waiting
+        case .listChanged, .differentCard, .wifiNotUsed, .approvalExpired: .waiting
         default: .failed
         }
     }
