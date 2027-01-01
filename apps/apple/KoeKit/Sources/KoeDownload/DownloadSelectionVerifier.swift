@@ -5,21 +5,24 @@ import KoeSession
 public struct DownloadSelectionVerifier: Sendable {
     private let sessions: any SessionProviding
     private let lists: any ListProviding
-    private let baseline: ListSnapshot
+    let baseline: ListSnapshot
     public init(sessions: any SessionProviding, lists: any ListProviding, baseline: ListSnapshot) {
         self.sessions = sessions; self.lists = lists; self.baseline = baseline
     }
-    public func check(_ request: DownloadRequest) async -> DownloadVerification {
+    public func check(_ request: DownloadRequest) async -> DownloadVerification { await check([request]) }
+    // Several selections from one list share a single fresh read of that list.
+    public func check(_ requests: [DownloadRequest]) async -> DownloadVerification {
         do {
-            guard complete(baseline) else { return .unknown }
+            guard complete(baseline), let request = requests.first else { return .unknown }
+            guard requests.allSatisfy({ $0.session == request.session }) else { return .changed }
             guard baseline.session == request.session, case .verifiedSerial(let serial) = request.session.identity, !serial.isEmpty else { return .changed }
             let currentSession = try await sessions.currentSession()
             guard currentSession == request.session else { return .changed }
             try await sessions.verify(request.session)
-            let selected = try downloadMetadata(request.entry)
+            let selected = try requests.map { try downloadMetadata($0.entry) }
             let originals = try baseline.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }
-            guard originals.filter({ $0.originalName == selected.originalName }).count == 1,
-                  originals.contains(selected), Set(originals.map(\.originalName)).count == originals.count else { return .changed }
+            guard selected.allSatisfy({ item in originals.filter({ $0.originalName == item.originalName }).count == 1 && originals.contains(item) }),
+                  Set(originals.map(\.originalName)).count == originals.count else { return .changed }
             let fresh = try await lists.revalidate(baseline)
             guard complete(fresh) else { return .unknown }
             let records = try fresh.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }

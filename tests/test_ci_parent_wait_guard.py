@@ -74,6 +74,15 @@ class ParentWaitGuardTests(unittest.TestCase):
         self.assertTrue(suites)
         self.assertEqual([name for name, moved in suites if not moved], [])
 
+    def test_heavy_wifi_tests_leave_the_shared_cooperative_pool(self):
+        folder = ROOT / "apps/apple/KoeKit/Tests/KoeKitTests"
+        for name, declaration in (
+            ("WiFiDownloadTests.swift", "@Suite(.ownThreads) struct WiFiDownloadTests"),
+            ("WiFiApprovalTests.swift", "@Suite(.ownThreads) struct WiFiApprovalTests"),
+            ("HotspotControlTests.swift", "@Test(.ownThreads) func hotspotSenderRefusesEverythingElseBeforeTheLink"),
+        ):
+            self.assertIn(declaration, GUARD.mask((folder / name).read_text()), name)
+
 
 if __name__ == "__main__":
     unittest.main()
