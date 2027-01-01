@@ -1,13 +1,23 @@
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 import red_controls as r
 
 PACKAGE = '''let package = Package(name: "%s", dependencies: [%s])'''
 GUARD = "func allowed(_ n: Int) -> Bool { n > 0 }\nlet limit = 3\nlet other = 3\n"
+
+
+def plain_signals():
+    """A shell job or nohup may have started these tests with some signals ignored."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
 
 
 class RepoCase(unittest.TestCase):
@@ -169,6 +179,55 @@ class RunTests(RepoCase):
             with self.subTest(status):
                 self.out = self.out.with_name(status)
                 self.assertEqual(self.go([(good, 0), (log, 1)], [item])["controls"][0]["status"], status)
+
+    def test_command_without_test_names_that_did_not_start_is_not_red(self):
+        item = self.item(package=None, command="make check", must_fail=True)
+        cases = (("  File \"x.py\", line 1\n    print(1\nSyntaxError: '(' was never closed\n", 1, "BUILD_ERROR"),
+                 ("x.sh: line 3: syntax error near unexpected token `fi'\n", 2, "BUILD_ERROR"),
+                 ("bash: x: command not found\n", 127, "NOT_STARTED"), ("bash: x: Permission denied\n", 126, "NOT_STARTED"),
+                 ("python3: can't open file 'x.py'\n", 2, "NOT_STARTED"), ("python3: No module named x\n", 1, "NOT_STARTED"),
+                 ("checked: 1 is wrong\n", 1, "RED"))
+        for number, (log, code, status) in enumerate(cases):
+            with self.subTest(log):
+                self.out = self.out.with_name("plain%d" % number)
+                self.assertEqual(self.go([("fine\n", 0), (log, code)], [item])["controls"][0]["status"], status)
+        self.out = self.out.with_name("same")
+        shown = "SyntaxError: shown by a passing check\n"
+        self.assertEqual(self.go([(shown, 0), (shown + "1 is wrong\n", 1)], [item])["controls"][0]["status"], "RED")
+
+    def test_real_syntax_error_in_a_plain_command_is_not_red(self):
+        self.write("plain.py", "print(1)\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qm", "plain"], check=True)
+        item = self.item(package=None, command="%s -B plain.py" % sys.executable, file="plain.py", old="print(1)", new="print(1", must_fail=True)
+        controls, problems = r.load([item], self.root)
+        self.assertEqual(problems, [])
+        self.assertEqual(r.execute(controls, self.root, self.out, report=lambda *_: None)["controls"][0]["status"], "BUILD_ERROR")
+
+    def test_closing_the_terminal_or_stopping_it_restores_the_file(self):
+        """Real processes: the tests must be gone and the file whole for each way to stop."""
+        guard = self.root / "apps/apple/KoeKit/Sources/Guard.swift"
+        mark = self.root.parent / "pid"
+        # Waits only when the code is broken; then it writes its number.
+        text = "if grep -q 'n >= 0' apps/apple/KoeKit/Sources/Guard.swift; then echo $$ > '%s.new'; mv '%s.new' '%s'; exec sleep 50; fi" % (mark, mark, mark)
+        spec = self.root.parent / "controls.json"
+        spec.write_text(json.dumps([self.item(package=None, command=text, must_fail=True)]))
+        for number in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            with self.subTest(number):
+                mark.unlink(missing_ok=True)
+                tool = subprocess.Popen([sys.executable, "-B", r.__file__, "run", str(spec), "--worktree", str(self.root),
+                                         "--out", str(self.root.parent / ("out%d" % number))], stdout=subprocess.DEVNULL, preexec_fn=plain_signals)
+                self.addCleanup(lambda tool=tool: tool.poll() is None and tool.kill())
+                ends = time.monotonic() + 20
+                while not mark.exists():
+                    self.assertLess(time.monotonic(), ends, "the control did not start")
+                    time.sleep(0.02)
+                self.assertNotEqual(guard.read_text(), GUARD)
+                tool.send_signal(number)
+                self.assertEqual(tool.wait(20), 128 + number)
+                self.assertEqual(guard.read_text(), GUARD)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(mark.read_text()), 0)
 
     def test_every_passing_python_test_is_seen(self):
         log = ("test_a (x.T.test_a) ... ok\ntest_b (x.T.test_b)\nWhat it does. ... ok\n"

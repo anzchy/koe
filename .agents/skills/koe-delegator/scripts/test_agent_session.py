@@ -169,6 +169,30 @@ class QueueTests(unittest.TestCase):
         error = self.stop("STOPPED_WITHOUT_END", herdr)
         self.assertIn("before this task", str(error))
 
+    def test_unknown_box_stops_soon_whatever_its_text_says(self):
+        # Made-up texts: no real Claude box was recorded, so nothing here may depend on the words.
+        for shown in ("You've hit your limit\n\nWhat do you want to do?\n❯ 1. Wait\n  2. Upgrade\n",
+                      "Something new\n> Option A\n  Option B\nEnter to choose\n"):
+            with self.subTest(shown):
+                herdr = FakeHerdr([("working", "x", None), ("idle", shown, None)])
+                error = self.stop("STOPPED_WITHOUT_END", herdr)
+                self.assertLess(herdr.now, 120)
+                self.assertEqual(len(herdr.prompts), 2)
+                self.assertIn(shown.strip(), str(error))
+
+    def test_countdown_in_an_unknown_box_is_not_progress(self):
+        turn = [("idle", "Limit. Try again in %d s\n❯ 1. Wait\n" % n, None) for n in range(500, 0, -1)]
+        herdr = FakeHerdr([("working", "x", None), *turn])
+        self.stop("STOPPED_WITHOUT_END", herdr)
+        self.assertLess(herdr.now, 120)
+
+    def test_changing_screen_or_working_agent_is_not_stopped_early(self):
+        words = [("idle", "line " + "a" * n, None) for n in range(20)]
+        herdr = FakeHerdr([("working", "x", None), *words, *[("working", "still", None)] * 20, ("idle", EMPTY, self.write(0)),
+                           ("working", "x", None), ("idle", EMPTY, self.write(1))])
+        s.audit(herdr.session(), self.items, report=lambda *_: None)
+        self.assertEqual(len(herdr.prompts), 4)
+
     def test_dialog_is_left_for_the_user(self):
         herdr = FakeHerdr([("working", "x", None), ("blocked", "Do you want to run it?", None)])
         self.stop("NEEDS_USER", herdr)

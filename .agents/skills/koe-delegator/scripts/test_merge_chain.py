@@ -16,8 +16,8 @@ class Hub:
 
     def __init__(self, root):
         self.root, self.origin, self.prs, self.writes = root, root / "origin.git", {}, []
-        self.checks = [dict(name="c%d" % n, bucket="pass") for n in range(10)]
-        self.broken, self.closing, self.before_merge, self.lose_merge_reply = set(), [], None, False
+        self.checks = [dict(name=name, bucket="pass") for name in (*m.FINAL_CHECKS, *("c%d" % n for n in range(8)))]
+        self.broken, self.closing, self.lose_merge_reply, self.merge_error = set(), [], False, None
 
     def ref(self, name):
         found = subprocess.run(["git", "-C", str(self.origin), "rev-parse", "-q", "--verify", "refs/heads/" + name],
@@ -26,7 +26,7 @@ class Hub:
 
     def view(self, number):
         pr = self.prs[number]
-        return dict(number=number, state=pr["state"], isDraft=pr["draft"], baseRefName="master",
+        return dict(number=number, title=pr["title"], body=pr["body"], state=pr["state"], isDraft=pr["draft"], baseRefName="master",
                     headRefOid=pr.get("merged_head") or self.ref(pr["branch"]), closingIssuesReferences=self.closing,
                     mergeCommit=pr.get("merge"), comments=pr["comments"])
 
@@ -52,7 +52,8 @@ class Hub:
         self.writes.append(name)
         if name == "pr create":
             number = 100 + len(self.prs)
-            self.prs[number] = dict(branch=words[words.index("--head") + 1], state="OPEN", draft=False, comments=[])
+            self.prs[number] = dict(branch=words[words.index("--head") + 1], state="OPEN", draft=False, comments=[],
+                                    title=words[words.index("--title") + 1], body=Path(words[words.index("--body-file") + 1]).read_text())
             return done("https://example.invalid/pull/%d\n" % number)
         pr = self.prs[int(words[2])]
         if name == "pr comment":
@@ -62,6 +63,8 @@ class Hub:
         elif name == "pr merge":
             if words[words.index("--match-head-commit") + 1] != self.ref(pr["branch"]):
                 return done(code=1, error="head changed")
+            if self.merge_error:
+                return done(code=1, error=self.merge_error)
             pr["merged_head"] = self.ref(pr["branch"])
             self.merge(pr)
             if self.lose_merge_reply:
@@ -132,7 +135,8 @@ class ChainTests(unittest.TestCase):
         return value
 
     def report(self, ticket, who, verdict="PASS", commit=None, end="AUDIT_REPORT_END"):
-        Path(ticket[who]).write_text("VERDICT: %s\n%s read %s\n%s\n" % (verdict, who, commit or ticket["audited"], end))
+        Path(ticket[who]).write_text("VERDICT: %s\n%s\n- base：`%s`\n- head：`%s`（已核对，工作树干净）\n%s\n" % (
+            verdict, who, "d" * 40, commit or ticket["audited"], end))
 
     def sleep(self, seconds):
         self.now += seconds
@@ -205,6 +209,25 @@ class ChainTests(unittest.TestCase):
         Path(ticket["agy"]).write_text(Path(ticket["opus"]).read_text())
         self.stops("AUDIT_NOT_PASSED", ticket)
 
+    def test_report_about_another_commit_is_refused_even_if_it_names_this_one(self):
+        ticket, other = self.tickets[0], "b" * 40
+        for lines in ("- base：`%s`\n- head：`%s`" % (ticket["audited"], other),
+                      "- **base**：`%s`\n- **head**：`%s`，base 是 `%s`" % (ticket["audited"], other, ticket["audited"]),
+                      "- base：`%s`" % ticket["audited"], "the head is %s" % ticket["audited"],
+                      "- Base/HEAD：`%s`" % ticket["audited"], "- head：`%s`" % ticket["audited"][:12],
+                      "- head：`%s`\n- head：`%s`" % (ticket["audited"], other)):
+            with self.subTest(lines):
+                Path(ticket["agy"]).write_text("VERDICT: PASS\n%s\nAUDIT_REPORT_END\n" % lines)
+                self.stops("AUDIT_NOT_PASSED", ticket)
+        self.assertEqual(self.hub.writes, [])
+
+    def test_both_ways_the_auditors_write_the_head_line_are_read(self):
+        commit = "a" * 40
+        for line in ("- head：`%s`", "- **head**：`%s`（已核对，与工作树 HEAD 一致）", "- head：`%s`，base：`" + "b" * 40 + "`",
+                     "- **head：** `%s`", "HEAD: %s"):
+            with self.subTest(line):
+                self.assertEqual(m.HEAD.findall("- base：`%s`\n%s\n" % ("b" * 40, line % commit)), [commit])
+
     def test_waiting_for_audits_ends_when_both_are_written(self):
         text = Path(self.tickets[0]["agy"]).read_text()
         Path(self.tickets[0]["agy"]).unlink()
@@ -235,6 +258,8 @@ class ChainTests(unittest.TestCase):
                              (good[:9] + [dict(name="x", bucket="fail")], "CI_FAILED"),
                              (good[:9] + [dict(name="x", bucket="cancel")], "CI_FAILED"),
                              (good[:9] + [dict(name="x", bucket="pending")], "CI_TIME_LIMIT"),
+                             (good[1:] + [dict(name="x", bucket="pass")], "CI_TIME_LIMIT"),
+                             (good[:1] + good[2:] + [dict(name="x", bucket="pass")], "CI_TIME_LIMIT"),
                              (good + [dict(name="x", bucket="skipping")], "CI_NOT_GREEN")):
             with self.subTest(code=code, count=len(checks)):
                 self.hub.checks = checks
@@ -247,6 +272,88 @@ class ChainTests(unittest.TestCase):
     def test_pull_request_that_closes_an_issue_is_refused(self):
         self.hub.closing = [dict(number=71)]
         self.stops("PR_CHANGED", self.tickets[0])
+
+    def test_final_checks_are_also_required_at_the_moment_of_merging(self):
+        original = m.Chain.wait_ci
+
+        def late(chain, *args):
+            original(chain, *args)
+            self.hub.checks = self.hub.checks[1:] + [dict(name="x", bucket="pass")]
+        m.Chain.wait_ci = late
+        self.addCleanup(setattr, m.Chain, "wait_ci", original)
+        self.assertIn("P1 final status=missing", str(self.stops("CI_NOT_GREEN", self.tickets[0])))
+
+    def test_final_check_that_appears_late_is_waited_for(self):
+        good = self.hub.checks
+        self.hub.checks = good[1:] + [dict(name="x", bucket="pass")]
+        self.effects = [lambda: None, lambda: setattr(self.hub, "checks", good)]
+        try:
+            self.chain(self.tickets[0]).merge()
+        except m.Stop as error:
+            self.fail("stopped instead of waiting: %s" % error)
+        self.assertEqual(self.record(71)["result"], "MERGED")
+
+    def test_closing_words_are_found_and_plain_references_are_not(self):
+        for text in ("Fixes #71", "closes: #71", "Resolved GH-71", "fix gh-71", "close anzchy/koe#71",
+                     "修复Closes #71", "Fixes https://github.com/anzchy/koe/issues/71", "fixed\n#71"):
+            with self.subTest(text):
+                self.assertTrue(m.CLOSES.search(text))
+        for text in ("连接录音卡并把密钥存入钥匙串（#67）", "fix(store): recover a refused hot retry (#76)", "Refs #99", "Refs GH-99",
+                     "Merge pull request #100 from anzchy/task/95-wifi-checks", "prefixes #7", "fix the list (#68)"):
+            with self.subTest(text):
+                self.assertFalse(m.CLOSES.search(text))
+
+    def message(self, text):
+        """Another audited commit on #71 with this message."""
+        work, ticket = self.root / "w71", self.tickets[0]
+        command(work, "commit", "-q", "--allow-empty", "-m", text)
+        command(work, "commit", "-q", "--allow-empty", "-m", "later (#71)")
+        ticket["audited"] = command(work, "rev-parse", "HEAD")
+        self.report(ticket, "opus")
+        self.report(ticket, "agy")
+        return ticket
+
+    def test_commit_message_that_closes_an_issue_is_refused(self):
+        ticket = self.message("work\n\nFixes GH-71")
+        row = self.chain(ticket).check()[0]
+        self.assertEqual(row["status"], "BLOCKED")
+        self.assertIn("COMMIT_CLOSES_ISSUE", row["problems"][0])
+        self.stops("COMMIT_CLOSES_ISSUE", ticket)
+        self.assertEqual((self.hub.writes, self.hub.ref("task/71")), ([], ""))
+
+    def test_commit_messages_are_read_again_at_the_moment_of_merging(self):
+        ticket = self.message("Fixes #71")
+        original = m.Chain.refuse_closing
+        seen = []
+
+        def second(chain, *args):
+            seen.append(args)
+            if len(seen) > 1:
+                original(chain, *args)
+        m.Chain.refuse_closing = second
+        self.addCleanup(setattr, m.Chain, "refuse_closing", original)
+        self.stops("COMMIT_CLOSES_ISSUE", ticket)
+
+    def test_closing_message_already_on_master_is_not_this_tickets_problem(self):
+        command(self.seed, "commit", "-q", "--allow-empty", "-m", "Fixes #5")
+        command(self.seed, "push", "-q", "origin", "HEAD:master")
+        self.chain(self.tickets[0]).merge()
+        self.assertEqual(self.record(71)["result"], "MERGED")
+
+    def test_title_and_body_of_an_existing_pull_request_are_read(self):
+        ticket = self.tickets[0]
+        command(self.root / "w71", "push", "-q", "origin", "task/71")
+        for change in (dict(title="Fixes #71"), dict(body="done\n\nCloses GH-71")):
+            with self.subTest(change):
+                self.hub.prs[100] = dict(dict(branch="task/71", state="OPEN", draft=False, comments=[], title="T", body="Refs #71"), **change)
+                self.assertIn("the PR closes an issue", self.chain(dict(ticket, pr=100)).check()[0]["problems"])
+                self.stops("PR_CHANGED", dict(ticket, pr=100))
+
+    def test_trailer_that_closes_an_issue_is_refused(self):
+        for trailer, text in (("Closes #71", "would close"), ("Fixes GH-71", "would close"), (7, "must be text")):
+            with self.subTest(trailer):
+                plan = dict(repo="anzchy/koe", target="master", tickets=[dict(self.tickets[0], trailer=trailer)])
+                self.assertIn(text, "\n".join(m.load_plan(plan, self.root)[1]))
 
     def test_files_that_differ_from_the_audited_commit_are_refused(self):
         self.commit(self.seed, "someone-else.txt")
@@ -290,6 +397,22 @@ class ChainTests(unittest.TestCase):
         self.chain(self.tickets[0]).merge()
         self.assertEqual(self.record(71)["result"], "MERGED")
         self.assertEqual(self.hub.writes.count("pr merge"), 1)
+
+    def test_failed_merge_command_is_unknown_until_github_is_read_again(self):
+        self.hub.merge_error = "error connecting to api.github.com"
+        with self.assertRaises(m.Stop) as caught:
+            self.chain(self.tickets[0]).merge()
+        self.assertEqual((caught.exception.code, self.record(71)["result"]), ("MERGE_NOT_CONFIRMED", "UNKNOWN"))
+        self.hub.merge(self.hub.prs[100])  # GitHub finished it later.
+        self.hub.prs[100]["merged_head"] = self.record(71)["head"]
+        self.chain(self.tickets[0]).merge()
+        self.assertEqual((self.record(71)["result"], self.hub.writes.count("pr merge")), ("MERGED", 1))
+
+    def test_merge_that_github_refused_is_stopped(self):
+        self.hub.merge_error = "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)"
+        with self.assertRaises(m.Stop) as caught:
+            self.chain(self.tickets[0]).merge()
+        self.assertEqual((caught.exception.code, self.record(71)["result"]), ("NOT_MERGED", "STOPPED"))
 
     def test_run_after_a_ci_failure_continues_with_the_same_pull_request(self):
         good, self.hub.checks = self.hub.checks, [dict(name="x", bucket="fail")]

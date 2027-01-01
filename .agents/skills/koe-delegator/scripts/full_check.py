@@ -7,7 +7,10 @@
   clear   remove the lock of a process that no longer exists
 
 A second run queues and shows the holder. If the holder is gone the run stops and says so:
-its build may have left work behind, so a person decides."""
+its build may have left work behind, so a person decides.
+
+When a run is interrupted, the command gets TERM and time to undo its changes. The lock is
+given back only after everything it started has ended; otherwise it stays, with the reason."""
 import argparse
 import contextlib
 import fcntl
@@ -15,7 +18,6 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -23,8 +25,10 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from dispatch import atomic
+from processes import catch_stop_signals, held_signals, interrupted, ps, stop_command
 
 LOCK = "~/.koe/delegator/full-check.lock"
+GRACE = 60  # Longer than red_controls.py gives the tests it runs.
 
 
 class LockStop(Exception):
@@ -35,9 +39,7 @@ class LockStop(Exception):
 
 def process_born(pid):
     """Start time, so that a reused process number is not taken for the holder."""
-    done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], text=True, capture_output=True,
-                          timeout=10, env=dict(os.environ, LC_ALL="C"), check=False)
-    return " ".join(done.stdout.split())
+    return " ".join(ps("-o", "lstart=", "-p", str(pid)).stdout.split())
 
 
 def process_alive(pid, born):
@@ -104,6 +106,7 @@ class Lock:
                     continue  # It ended normally between the two looks.
                 child = holder.get("child")
                 left = "; its command still runs as process group %d" % child if child and group_alive(child) else ""
+                left += "; " + holder["note"] if isinstance(holder.get("note"), str) else ""
                 raise LockStop("LOCK_HOLDER_GONE", "%s no longer exists%s. Nothing was changed. After checking, run: clear --token %s"
                                % (self.describe(holder), left, holder["token"]))
             waited = self.clock() - started
@@ -120,6 +123,14 @@ class Lock:
             if holder is None or holder["token"] != self.token:
                 raise LockStop("LOCK_LOST", "the lock was changed while it was held")
             atomic(self.path, dict(holder, child=group))
+
+    def keep(self, note):
+        """Leave the lock to a person, with the reason."""
+        with self.guard():
+            holder = self.holder()
+            if holder is not None and holder["token"] == self.token:
+                atomic(self.path, dict(holder, note=note))
+        self.report("LOCK_KEPT %s. After checking, run: clear --token %s" % (note, self.token))
 
     def release(self):
         with self.guard():
@@ -141,18 +152,24 @@ class Lock:
 
 def run_locked(lock, limit, argv, cwd, env=None):
     lock.acquire(limit)
-    process = None
+    process = code = None
     try:
-        process = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True)
-        lock.set_child(process.pid)
-        return process.wait()
+        with held_signals() as received:
+            process = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True)
+            lock.set_child(process.pid)
+        if received:
+            interrupted(received[0])
+        code = process.wait()
+        return code
     finally:
         # Ctrl-C and TERM arrive here; the command must not outlive the lock.
-        if process is not None and process.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-        lock.release()
+        with held_signals():
+            # A command ended by a signal may also have left its own children behind.
+            left = stop_command(process, GRACE) if process is not None and (code is None or code < 0) else ""
+            if left:
+                lock.keep(left)
+            else:
+                lock.release()
 
 
 def executed_tests(evidence):
@@ -193,10 +210,6 @@ def check(args, lock):
     return 1 if code or lost else 0
 
 
-def interrupted(number, _frame):
-    raise SystemExit(128 + number)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lock", type=Path, default=Path(os.environ.get("KOE_CHECK_LOCK", LOCK)))
@@ -214,7 +227,7 @@ def main():
     commands.add_parser("status")
     commands.add_parser("clear").add_argument("--token", required=True)
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, interrupted)
+    catch_stop_signals()
     place = args.repo.resolve() if args.command == "run" else Path.cwd()
     lock = Lock(args.lock.expanduser(), args.owner or place.name,
                 report=lambda text: print(time.strftime("%H:%M:%S"), text, flush=True))

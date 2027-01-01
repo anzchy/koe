@@ -4,7 +4,9 @@
   audit      a queue of review briefs for one auditor
   implement  one brief for an implementer in its own worktree
 
-Before each brief the session is cleared, and only when the previous turn has ended.
+Before each brief the session is cleared, and only when it is idle with an empty input box.
+Within a queue the previous report must also have ended. For the first brief this tool knows
+no earlier report: whoever starts it checks first that the previous one is complete.
 Dialogs are never answered. Every stop prints a code, the reason and the screen.
 Formal runs still register and send with dispatch.py; this tool keeps no run records."""
 import argparse
@@ -22,6 +24,7 @@ END = "AUDIT_REPORT_END"
 DIALOG = re.compile(r"esc close|Keyboard:|Do you want|Allow |Yes, |Permissions —|esc to")
 NOTICE = re.compile(r"You['’]ve reached your [^.]{1,60}?quota limit\.(?: Resets [^.]{1,40}\.)?")
 POLL = 10
+STILL = 6  # Looks without a change, one minute, before an agent that is not working counts as stopped.
 
 
 class Stop(Exception):
@@ -55,6 +58,11 @@ def input_ready(text):
     lines = tail(text, 12)
     return (any(re.fullmatch(r"\s*[>❯]\s*", line) for line in lines)
             and not DIALOG.search("\n".join(lines)) and not quota_box(text))
+
+
+def same_screen(before, now):
+    """Numbers are left out: a clock or a countdown is not progress."""
+    return before is not None and re.sub(r"\d+", "", before) == re.sub(r"\d+", "", now)
 
 
 def marker_line(text, marker):
@@ -150,10 +158,11 @@ class Session:
         """Send one brief and return when finished() is true and the agent has stopped."""
         before = self.screen()
         self.prompt("请完整阅读 %s 并按其执行。" % brief)
-        started, seen_working, previous = self.clock(), False, None
+        started, seen_working, previous, still = self.clock(), False, None, 0
         while True:
             status, text, spent = self.status(), self.screen(), self.clock() - started
             working = status == "working"
+            still = still + 1 if not working and same_screen(previous, text) else 0
             # A box on an unchanged screen is waiting for the user, whatever the status says.
             if quota_box(text) and (not working or text == previous):
                 self.stop("QUOTA_USED_UP", brief.name + ": the quota box is open; nothing was chosen")
@@ -166,10 +175,12 @@ class Session:
                     self.stop("QUOTA_USED_UP", brief.name)
                 if not seen_working and spent >= 60:
                     self.stop("NOT_STARTED", brief.name + ": do not send again before looking")
-                if spent > 120 and input_ready(text):
-                    old = quota_notices(text)
-                    self.stop("STOPPED_WITHOUT_END", brief.name + (
-                        ": a quota notice from before this task is on screen; it does not prove the cause" if old else ""))
+                # An unknown dialog has no empty input box, so its text must not be needed here.
+                if spent > 120 and input_ready(text) or still >= STILL:
+                    reason = "" if input_ready(text) else ": there is no empty input box; something may be waiting for an answer"
+                    if quota_notices(text):
+                        reason += ": a quota notice from before this task is on screen; it does not prove the cause"
+                    self.stop("STOPPED_WITHOUT_END", brief.name + reason)
             if spent >= limit:
                 self.stop("TIME_LIMIT", "%s: %ds" % (brief.name, limit))
             seen_working, previous = seen_working or working, text

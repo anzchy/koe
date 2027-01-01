@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Stop a command that this process started, and say what is still running afterwards.
+
+Used by full_check.py and red_controls.py. Only the command's own process group is ever
+signalled. Other descendants are recognised by number and start time, and only reported."""
+import contextlib
+import os
+import signal
+import subprocess
+import time
+
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def interrupted(number, _frame=None):
+    raise SystemExit(128 + number)
+
+
+def catch_stop_signals():
+    """Closing the terminal, Ctrl-C and TERM all end in the same cleanup. nohup stays in force."""
+    for number in STOP_SIGNALS:
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, interrupted)
+
+
+@contextlib.contextmanager
+def held_signals():
+    """Keep a start or a cleanup whole. Yields the signals that arrived meanwhile."""
+    received = []
+    before = {number: signal.getsignal(number) for number in STOP_SIGNALS}
+    for number, handler in before.items():
+        if handler != signal.SIG_IGN:
+            signal.signal(number, lambda got, _frame: received.append(got))
+    try:
+        yield received
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
+def ps(*options):
+    """A start time is compared as text, so the language and the time zone must not change it."""
+    return subprocess.run(["ps", *options], text=True, capture_output=True, timeout=10, check=False,
+                          env=dict(os.environ, LC_ALL="C", TZ="UTC"))
+
+
+def processes():
+    """Every running process: number -> (parent, group, start time). Ended ones are left out."""
+    done = ps("-axo", "pid=,ppid=,pgid=,stat=,lstart=")
+    if done.returncode or not done.stdout.strip():
+        raise OSError("ps failed")
+    rows = (line.split(None, 4) for line in done.stdout.splitlines())
+    return {int(row[0]): (int(row[1]), int(row[2]), " ".join(row[4].split())) for row in rows if not row[3].startswith("Z")}
+
+
+class Family:
+    """The command, its process group and its descendants, also those in other groups."""
+
+    def __init__(self, leader):
+        self.leader, self.known, self.in_group = leader, {}, True
+
+    def running(self):
+        table = processes()
+        alive = {pid for pid, born in self.known.items() if pid in table and table[pid][2] == born}
+        group = {pid for pid, row in table.items() if row[1] == self.leader}
+        alive |= group
+        self.in_group = bool(group)
+        while True:
+            more = {pid for pid, row in table.items() if row[0] in alive} - alive
+            if not more:
+                break
+            alive |= more
+        self.known.update({pid: table[pid][2] for pid in alive})
+        return sorted(alive)
+
+
+def signal_group(group, number):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, number)
+
+
+def stop_command(process, grace):
+    """TERM first, so that the command can undo its own changes; KILL after `grace` seconds.
+
+    `process` must lead its own group. Returns "" when everything ended and the command did
+    its own cleanup, otherwise what a person has to look at."""
+    family, left = Family(process.pid), None
+    try:
+        left = family.running()  # Before TERM: later the parents are gone and the tree is lost.
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    if family.in_group:
+        signal_group(process.pid, signal.SIGTERM)
+    ends = time.monotonic() + grace
+    while True:
+        ended = process.poll() is not None
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            left = family.running()
+            if ended and not left:
+                break
+        if time.monotonic() >= ends:
+            break
+        time.sleep(0.1)
+    killed = process.poll() is None or process.returncode == -signal.SIGKILL
+    if process.poll() is None or left is None or left:
+        if family.in_group:  # An empty group's number may already belong to someone else.
+            signal_group(process.pid, signal.SIGKILL)
+        process.wait()
+        time.sleep(0.2)
+        try:
+            left = family.running()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            left = None
+    notes = []
+    if killed:
+        notes.append("the command was killed and could not undo its changes")
+    if left is None:
+        notes.append("the running processes could not be listed")
+    elif left:
+        notes.append("still running: process " + ", ".join(map(str, left)))
+    return "; ".join(notes)

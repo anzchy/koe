@@ -1,11 +1,21 @@
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 import full_check as f
+
+
+def plain_signals():
+    """A shell job or nohup may have started these tests with some signals ignored."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
 
 
 class Time:
@@ -72,6 +82,14 @@ class LockTests(unittest.TestCase):
         self.lock("second", time, alive=ends).acquire(300)
         self.assertEqual(json.loads(self.path.read_text())["owner"], "second")
 
+    def test_start_time_does_not_depend_on_the_time_zone(self):
+        seen = set()
+        for zone in ("UTC", "Asia/Tokyo", "America/New_York"):
+            with mock.patch.dict(os.environ, TZ=zone):
+                seen.add(f.process_born(os.getpid()))
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen.pop())
+
     def test_reused_process_number_is_not_the_holder(self):
         self.assertTrue(f.process_alive(os.getpid(), f.process_born(os.getpid())))
         self.assertFalse(f.process_alive(os.getpid(), "another start time"))
@@ -112,6 +130,100 @@ class LockTests(unittest.TestCase):
         with self.assertRaises(OSError):
             f.run_locked(self.lock("me", Time()), 0, [str(Path(self.temp.name) / "absent")], self.temp.name)
         self.assertFalse(self.path.exists())
+
+
+class InterruptedTests(unittest.TestCase):
+    """Real processes. Only numbers written down by these tests are signalled."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.path, self.mark = self.root / "check.lock", self.root / "pid"
+        self.tools = Path(f.__file__).parent
+
+    def until(self, ready, what, limit=30):
+        ends = time.monotonic() + limit
+        while not ready():
+            self.assertLess(time.monotonic(), ends, what)
+            time.sleep(0.01)
+
+    def start(self, *argv, grace=None):
+        """full_check.py exec; `grace` shortens its patience."""
+        code = "import sys; sys.path.insert(0, %r); import full_check as f; f.GRACE = %r or f.GRACE; sys.exit(f.main())" % (str(self.tools), grace)
+        tool = subprocess.Popen([sys.executable, "-B", "-c", code, "--lock", str(self.path), "exec", "--", *argv],
+                                cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=plain_signals)
+        self.addCleanup(tool.stdout.close)
+        self.addCleanup(lambda: tool.poll() is None and tool.kill())
+        self.until(self.mark.exists, "the command did not start")
+        return tool, int(self.mark.read_text())
+
+    def script(self, name, text):
+        (self.root / name).write_text("import os, pathlib, signal, subprocess, sys, time\n"
+                                      "def mark(pid):\n    p = pathlib.Path(%r); q = p.with_suffix('.new'); q.write_text(str(pid)); q.replace(p)\n"
+                                      % str(self.mark) + text)
+        return [sys.executable, "-B", str(self.root / name)]
+
+    @staticmethod
+    def running(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def test_term_restores_the_file_and_ends_the_tests_before_the_lock_is_given_back(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "code.py").write_text("V = 1\n")
+        # Ends a second after TERM, so that a lock given back too early is seen.
+        self.script("slow.py", "def end(*_):\n    time.sleep(1); sys.exit(1)\nsignal.signal(signal.SIGTERM, end)\nmark(os.getpid())\ntime.sleep(50)\n")
+        (repo / "test_code.py").write_text(
+            "import pathlib, os, sys, unittest\nclass T(unittest.TestCase):\n    def test_value(self):\n"
+            "        if 'V = 2' in pathlib.Path('code.py').read_text():\n            os.execv(sys.executable, [sys.executable, '-B', %r])\n"
+            % str(self.root / "slow.py"))
+        for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"],
+                     ["config", "commit.gpgsign", "false"], ["add", "."], ["commit", "-qm", "base"], ["checkout", "-q", "--detach"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True)
+        spec = self.root / "controls.json"
+        spec.write_text(json.dumps([dict(id="v", file="code.py", old="V = 1", new="V = 2", must_fail=["test_value"],
+                                         command="python3 -B -m unittest discover -s . -p test_code.py -v")]))
+        tool, test = self.start(sys.executable, "-B", str(self.tools / "red_controls.py"), "run", str(spec),
+                                "--worktree", str(repo), "--out", str(self.root / "out"))
+        self.assertEqual((repo / "code.py").read_text(), "V = 2\n")
+        self.assertNotEqual(os.getpgid(test), json.loads(self.path.read_text())["child"])
+        tool.send_signal(signal.SIGTERM)
+        self.until(lambda: not self.path.exists(), "the lock was not given back")
+        self.assertEqual((repo / "code.py").read_text(), "V = 1\n")
+        self.assertFalse(self.running(test))
+        self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
+
+    def test_command_that_has_to_be_killed_keeps_the_lock_and_says_why(self):
+        tool, command = self.start(*self.script("deaf.py", "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nmark(os.getpid())\ntime.sleep(50)\n"), grace=0.5)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
+        self.assertFalse(self.running(command))
+        self.assertIn("LOCK_KEPT", tool.stdout.read())
+        with self.assertRaises(f.LockStop) as caught:
+            f.Lock(self.path, "next").acquire(0)
+        self.assertEqual(caught.exception.code, "LOCK_HOLDER_GONE")
+        self.assertIn("could not undo its changes", str(caught.exception))
+
+    def test_process_left_in_another_group_keeps_the_lock_and_is_named(self):
+        tool, left = self.start(*self.script("leaves.py",
+            "mark(subprocess.Popen(['sleep', '50'], start_new_session=True).pid)\ntime.sleep(50)\n"), grace=0.5)
+        self.addCleanup(lambda: self.running(left) and os.kill(left, signal.SIGKILL))
+        tool.send_signal(signal.SIGHUP)
+        self.assertEqual(tool.wait(20), 128 + signal.SIGHUP)
+        self.assertTrue(self.path.exists(), "the lock was given back")
+        self.assertIn(str(left), json.loads(self.path.read_text())["note"])
+
+    def test_command_killed_from_outside_keeps_the_lock(self):
+        tool, command = self.start(*self.script("plain.py", "mark(os.getpid())\ntime.sleep(50)\n"), grace=0.5)
+        os.kill(command, signal.SIGKILL)
+        tool.wait(20)
+        self.assertTrue(self.path.exists(), "the lock was given back")
+        self.assertIn("could not undo its changes", json.loads(self.path.read_text())["note"])
 
 
 class BaselineTests(unittest.TestCase):

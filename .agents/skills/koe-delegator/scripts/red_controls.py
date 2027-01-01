@@ -21,13 +21,15 @@ import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
 
+from processes import catch_stop_signals, held_signals, interrupted, stop_command
+
 APPS = "apps/apple"
 FIELDS = {"id", "file", "old", "new", "count", "edits", "package", "filter", "command", "must_fail", "note"}
+GRACE = 10
 STRICT = ["-Xswiftc", "-swift-version", "-Xswiftc", "6", "-Xswiftc", "-strict-concurrency=complete"]
 
 
@@ -234,15 +236,22 @@ def arguments(package, command, pattern):
 def invoke(argv, cwd, log, timeout):
     """Return the exit code, or None when the limit was reached. Never leaves the command running."""
     with open(log, "wb") as stream:
-        process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+        process = None
         try:
+            with held_signals() as received:
+                process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            if received:
+                interrupted(received[0])
             return process.wait(timeout)
         except subprocess.TimeoutExpired:
             return None
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            if process is not None and process.poll() is None:
+                with held_signals():
+                    # The tests have nothing to undo here, so only what still runs matters.
+                    left = stop_command(process, GRACE)
+                    if "still running" in left or "listed" in left:
+                        print("PROCESSES_LEFT " + left, file=sys.stderr, flush=True)
 
 
 def observe(log, swift):
@@ -268,6 +277,19 @@ def observe(log, swift):
     return dict(failed=failed, passed=passed, named=ran or bool(passed), broken=broken)
 
 
+def not_started(code, log, before):
+    """For a control without test names: why a failure proves nothing, or None.
+
+    `before` is the log of the passing baseline. Text that was already there is not a reason."""
+    def new(pattern):
+        return len(re.findall(pattern, log, re.M)) > len(re.findall(pattern, before, re.M))
+    if new(r"^\s*(?:SyntaxError|IndentationError|TabError)\b") or new(r"syntax error near|syntax error:"):
+        return "BUILD_ERROR"
+    if code in (126, 127) or new(r"can't open file|: No module named "):
+        return "NOT_STARTED"
+    return None
+
+
 def baselines(controls):
     """One unbroken run per package or command, covering all of its named tests."""
     groups = {}
@@ -289,12 +311,16 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
     out.mkdir(parents=True, mode=0o700)
     untouched = git(root, "status", "--porcelain", "--untracked-files=no")
     result = dict(status="BASELINE_FAILED", head=git(root, "rev-parse", "HEAD").strip(), baseline=[], controls=[])
+    passed_logs = {}
 
     def attempt(name, argv, control):
         started, log = time.monotonic(), out / (name + ".log")
         code = run(argv, root, log, timeout)
         seen = observe(log.read_text(encoding="utf-8", errors="replace"), is_swift(control))
         return code, seen, round(time.monotonic() - started)
+
+    def text(name):
+        return (out / (name + ".log")).read_text(encoding="utf-8", errors="replace")
 
     def save():
         (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
@@ -306,6 +332,7 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
             "TIMEOUT" if code is None else seen["broken"] if code and seen["broken"] else "FAILED" if code else "TESTS_NOT_RUN")
         row = dict(status=state, failed=sorted(seen["failed"]), not_run=absent, seconds=seconds)
         result["baseline"].append(row)
+        passed_logs[first["command"]] = text("baseline%d" % number)
         report("baseline%d %s failed=%s not_run=%s %ds" % (number, state, row["failed"], absent, seconds))
     save()
     if any(row["status"] != "PASS" for row in result["baseline"]):
@@ -320,12 +347,17 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
                 path.write_bytes(path.read_bytes().replace(edit["old"].encode(), edit["new"].encode()))
             code, seen, seconds = attempt(control["id"], arguments(control["package"], control["command"], control["filter"]), control)
         finally:
-            for path, data in before.items():
-                path.write_bytes(data)
+            with held_signals() as received:
+                for path, data in before.items():
+                    path.write_bytes(data)
+            if received:
+                interrupted(received[0])
         if git(root, "status", "--porcelain", "--untracked-files=no") != untouched:
             raise ValueError("%s: the command changed tracked files" % control["id"])
         names = control["must_fail"]
         missing = [] if names is True else sorted(set(names) - seen["failed"])
+        if names is True and code and not seen["broken"]:
+            seen["broken"] = not_started(code, text(control["id"]), passed_logs[control["command"]])
         state = ("TIMEOUT" if code is None else "NOT_RED" if code == 0 else seen["broken"]
                  or ("NOT_RED" if missing else "RED"))
         row = dict(id=control["id"], status=state, failed=sorted(seen["failed"]), missing=missing, seconds=seconds)
@@ -346,10 +378,6 @@ def require_disposable(root):
         raise ValueError("%s has changes" % root)
 
 
-def interrupted(number, _frame):
-    raise SystemExit(128 + number)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("check", "run"))
@@ -360,7 +388,7 @@ def main():
     parser.add_argument("--out", type=Path, help="run: new directory for logs and result.json")
     parser.add_argument("--timeout", type=int, default=1800, help="run: seconds for one test run")
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, interrupted)
+    catch_stop_signals()
     try:
         items = json.loads(args.controls.read_text(encoding="utf-8"))
         root = Path(git(args.worktree, "rev-parse", "--show-toplevel").strip())

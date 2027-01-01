@@ -28,10 +28,21 @@ from agent_session import Stop, report_text_ended, say
 from dispatch import atomic
 
 SHA = re.compile(r"[0-9a-f]{40}")
-CLOSES = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+(?:[\w.-]+/[\w.-]+)?(?:#|https://\S+/issues/)\d+", re.I)
+CLOSES = re.compile(r"(?<![a-z0-9_])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::\s*|\s+)"
+                    r"(?:(?:[\w.-]+/[\w.-]+)?#|GH-|https?://\S+/(?:issues|pull)/)\d+", re.I)
+# The line in a report that says what was audited: "- head：`<40 hex>`", also with **head**.
+HEAD = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|`)?head(?:\*\*|`)?[ \t]*[:：][ \t]*(?:\*\*)?[ \t]*`?([0-9a-f]{40})(?![0-9a-f])", re.I | re.M)
 MIN_CHECKS = 10
+# GitHub lists these two only after the jobs before them have ended, so a count is not enough.
+FINAL_CHECKS = ("P1 final status", "Delegator final status")
+# Answers after which the merge certainly did not happen. Anything else stays UNKNOWN.
+REFUSED = re.compile(r"head branch was modified|is not mergeable", re.I)
 TRIES = 6
 FIELDS = {"issue", "worktree", "branch", "audited", "opus", "agy", "registered", "pr", "title", "body_file", "after", "trailer"}
+
+
+def merge_message(target, ticket):
+    return "Merge %s into %s" % (target, ticket["branch"]) + ("\n\n" + ticket["trailer"] if ticket.get("trailer") else "")
 
 
 def load_plan(value, folder):
@@ -78,6 +89,10 @@ def load_plan(value, folder):
                     found.append("the PR text would close an issue")
             except (OSError, UnicodeError, KeyError, TypeError):
                 found.append("body_file is needed to open the PR")
+        if item.get("trailer") is not None and not isinstance(item["trailer"], str):
+            found.append("trailer must be text")
+        elif CLOSES.search(merge_message(value.get("target"), dict(branch="", trailer=item.get("trailer")))):
+            found.append("the trailer would close an issue")
         ticket.setdefault("after", [])
         if not isinstance(ticket["after"], list) or not all(type(n) is int for n in ticket["after"]):
             found.append("after must list issue numbers")
@@ -87,7 +102,7 @@ def load_plan(value, folder):
 
 
 def audit_problems(ticket):
-    """Both reports must start with PASS, name the same commit, have ended and be two reports."""
+    """Both reports must start with PASS, say that head is the audited commit, have ended and be two reports."""
     problems, texts = [], []
     for key in ("opus", "agy"):
         try:
@@ -98,13 +113,18 @@ def audit_problems(ticket):
         texts.append(text)
         if text.splitlines()[:1] != ["VERDICT: PASS"]:
             problems.append("%s report is not a PASS" % key)
-        if ticket["audited"] not in text:
-            problems.append("%s report does not name the audited commit" % key)
+        # A stacked ticket's report names this commit as its base, so only the head line counts.
+        if {found.lower() for found in HEAD.findall(text)} != {ticket["audited"]}:
+            problems.append("%s report does not say that head is the audited commit" % key)
         if not report_text_ended(text):
             problems.append("%s report has not ended" % key)
     if len(texts) == 2 and texts[0] == texts[1]:
         problems.append("both reports are the same text")
     return problems
+
+
+def missing_checks(checks):
+    return [name for name in FINAL_CHECKS if name not in {row[0] for row in checks}]
 
 
 def audits_ended(ticket):
@@ -153,10 +173,10 @@ class Chain:
         return self.ask(["gh", *words], read)
 
     def view(self, pr):
-        fields = "number,state,isDraft,baseRefName,headRefOid,closingIssuesReferences,mergeCommit"
+        fields = "number,title,body,state,isDraft,baseRefName,headRefOid,closingIssuesReferences,mergeCommit"
         return self.gh("pr", "view", str(pr), "-R", self.repo, "--json", fields, parse=lambda v: dict(
             state=v["state"], draft=v["isDraft"], target=v["baseRefName"], head=v["headRefOid"],
-            closes=len(v["closingIssuesReferences"]), merge=(v["mergeCommit"] or {}).get("oid")))
+            closes=len(v["closingIssuesReferences"]) + bool(CLOSES.search(v["title"] + "\n" + (v["body"] or ""))), merge=(v["mergeCommit"] or {}).get("oid")))
 
     def checks(self, pr):
         def read(answer):
@@ -190,6 +210,13 @@ class Chain:
 
     def contains(self, ticket, old, new):
         return self.git(ticket, "merge-base", "--is-ancestor", old, new, accept=(0, 1)).returncode == 0
+
+    def refuse_closing(self, ticket, base, head):
+        """GitHub also closes issues named in commits that reach the default branch."""
+        text = self.git(ticket, "log", "--no-show-signature", "--format=%h%n%B%x00", "%s..%s" % (base, head))
+        found = [entry.split()[0] for entry in text.split("\0") if CLOSES.search(entry)]
+        if found:
+            raise Stop("COMMIT_CLOSES_ISSUE", "the message of " + ", ".join(found))
 
     def remote_branch(self, ticket):
         """The published commit, or None when the branch was never pushed."""
@@ -279,15 +306,17 @@ class Chain:
         if problems:
             raise Stop("AUDIT_NOT_PASSED", "; ".join(problems))
         self.same_files(ticket, head)
+        self.refuse_closing(ticket, base, head)
         if not self.contains(ticket, base, head):
             raise Stop("MASTER_MISSING", "%s does not contain %s" % (head, base))
         checks = self.checks(pr)
         bad = ["%s=%s" % row for row in checks if row[1] != "pass"]
+        bad += [name + "=missing" for name in missing_checks(checks)]
         if len(checks) < MIN_CHECKS or bad:
             raise Stop("CI_NOT_GREEN", "%d checks; not passed: %s" % (len(checks), ", ".join(bad) or "none"))
         now = self.view(pr)
         if (now["state"], now["target"], now["head"], now["closes"]) != ("OPEN", self.target, head, 0):
-            raise Stop("PR_CHANGED", "state %(state)s, target %(target)s, head %(head)s, closes %(closes)d issues" % now)
+            raise Stop("PR_CHANGED", "state %(state)s, target %(target)s, head %(head)s, issues it would close: %(closes)d" % now)
         if self.live_target() != base:
             raise Stop("MASTER_MOVED", "%s is no longer %s" % (self.target, base))
         return now
@@ -308,6 +337,7 @@ class Chain:
                 base = self.fetch_target(ticket)
                 row["pr"] = ticket.get("pr") or self.find_pr(ticket)
                 start = self.start_commit(ticket, record)
+                self.refuse_closing(ticket, base, start)
                 self.preview(ticket, start, base)
                 if row["pr"]:
                     now = self.view(row["pr"])
@@ -354,9 +384,11 @@ class Chain:
                     if failed:
                         raise Stop("CI_FAILED", ", ".join(failed))
                     pending = [name for name, bucket in checks if bucket == "pending"]
-                    if len(checks) >= MIN_CHECKS and not pending:
+                    missing = missing_checks(checks)
+                    if len(checks) >= MIN_CHECKS and not pending and not missing:
                         return
-                    last = Stop("CI_TIME_LIMIT", "%d checks, %d pending" % (len(checks), len(pending)))
+                    last = Stop("CI_TIME_LIMIT", "%d checks, %d pending, missing: %s" % (
+                        len(checks), len(pending), ", ".join(missing) or "none"))
             except Stop as error:
                 if error.code != "QUERY_FAILED":
                     raise
@@ -369,11 +401,11 @@ class Chain:
         """Put the audited files on top of the current target and push them."""
         branch = ticket["branch"]
         start = self.start_commit(ticket, record)
+        self.refuse_closing(ticket, base, start)
         self.preview(ticket, start, base)
         self.git(ticket, "checkout", "-q", "-B", branch, start)
         if not self.contains(ticket, base, start):
-            message = "Merge %s into %s" % (self.target, branch) + ("\n\n" + ticket["trailer"] if ticket.get("trailer") else "")
-            self.git(ticket, "merge", "-q", "--no-ff", "-m", message, base)
+            self.git(ticket, "merge", "-q", "--no-ff", "-m", merge_message(self.target, ticket), base)
         head = self.git(ticket, "rev-parse", "HEAD")
         self.same_files(ticket, head)
         self.save(record, "prepared", head=head, base=base)
@@ -445,8 +477,11 @@ class Chain:
             if self.read_back(record):
                 return
             self.sleep(5)
-        self.save(record, "merging", "STOPPED")
-        raise Stop("NOT_MERGED", (answer.stderr.strip().splitlines() or ["GitHub still shows the PR open"])[0])
+        detail = (answer.stderr.strip().splitlines() or ["GitHub still shows the PR open"])[0]
+        if answer.returncode and REFUSED.search(answer.stderr):
+            self.save(record, "merging", "STOPPED")
+            raise Stop("NOT_MERGED", detail)
+        raise Stop("MERGE_NOT_CONFIRMED", detail + "; the next run reads GitHub first")
 
     def merge(self):
         previous = None
