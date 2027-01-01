@@ -197,7 +197,10 @@ class QueueTests(unittest.TestCase):
         shown = "✻ Cooked for 11m 15s · done 2:47 AM · 1 shell still running\n" + EMPTY
         herdr = FakeHerdr([("working", "x", None), *[("idle", shown, None)] * 40, ("working", "x", None), ("idle", EMPTY, self.write(0)),
                            ("working", "x", None), ("idle", EMPTY, self.write(1))])
-        s.audit(herdr.session(), self.items, report=lambda *_: None)
+        try:
+            s.audit(herdr.session(), self.items, report=lambda *_: None)
+        except s.Stop as error:
+            self.fail("the running command was not waited for: %s" % error)
         self.assertEqual(len(herdr.prompts), 4)
         # The line of an earlier turn says nothing about the last one.
         herdr = FakeHerdr([("working", "x", None), ("idle", shown.replace(EMPTY, "✻ Cooked for 1m\n" + EMPTY), None)])
