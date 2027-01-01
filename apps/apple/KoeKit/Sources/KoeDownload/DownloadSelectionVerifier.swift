@@ -5,7 +5,7 @@ import KoeSession
 public struct DownloadSelectionVerifier: Sendable {
     private let sessions: any SessionProviding
     private let lists: any ListProviding
-    private let baseline: ListSnapshot
+    let baseline: ListSnapshot
     public init(sessions: any SessionProviding, lists: any ListProviding, baseline: ListSnapshot) {
         self.sessions = sessions; self.lists = lists; self.baseline = baseline
     }

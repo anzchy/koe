@@ -10,8 +10,11 @@ public enum WiFiTransferFailure: Error, Equatable, Sendable {
 // caller supplies it after joining the hotspot. Only literal local IPv4 addresses
 // are accepted, so a file request can never leave for a public host or a name.
 public struct WiFiEndpoint: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    // Fixed by the card's file protocol. The address is not: it comes from the caller.
+    private static let cardPort: UInt16 = 8080
     let address: String
     let port: UInt16
+    public init(cardAddress: String) throws { try self.init(address: cardAddress, port: Self.cardPort) }
     public init(address: String, port: UInt16) throws {
         let parts = address.split(separator: ".", omittingEmptySubsequences: false)
         let octets = parts.compactMap { part -> UInt8? in
@@ -31,8 +34,9 @@ public struct WiFiEndpoint: Equatable, Sendable, CustomStringConvertible, Custom
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-// One connection serves one file. `receive` returns nil at an orderly end, must
-// stop when its task is cancelled, and `close` returns once the socket is gone.
+// One connection serves one file. `receive` returns nil ONLY when the peer ended the
+// stream in order. After a cancelled task or a local `close`, reads and writes throw
+// CancellationError. `close` returns once the socket is gone.
 public protocol WiFiByteStream: Sendable {
     func send(_ bytes: Data) async throws
     func receive(upTo maximum: Int) async throws -> Data?

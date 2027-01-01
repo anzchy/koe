@@ -95,9 +95,14 @@ public actor HotspotController {
     deinit { pump?.cancel() }
 
     public var isOpen: Bool { on && !lost && closing == nil }
+    // For binding a list check to this one opening: it must have finished while the
+    // controller was still unused. A controller never opens twice.
+    package private(set) var openingStarted: ContinuousClock.Instant?
+    package var isUnused: Bool { opening == nil && closing == nil }
 
     public func open() async throws {
         guard opening == nil, closing == nil else { throw HotspotFailure.alreadyUsed }
+        openingStarted = .now
         let task = Task { await self.performOpen() }
         opening = task
         let verdict = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }

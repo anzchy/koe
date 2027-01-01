@@ -6,8 +6,25 @@ import KoeTransport
 public struct WiFiDownloadTiming: Sendable {
     public let connect: Duration
     public let trailingQuiet: Duration
-    public init(connect: Duration = .seconds(10), trailingQuiet: Duration = .milliseconds(250)) {
-        self.connect = connect; self.trailingQuiet = trailingQuiet
+    // Longest time from starting the list check to starting the hotspot. Time spent
+    // with the hotspot open does not count; a long batch is not cut short by it.
+    public let approvalLifetime: Duration
+    public init(connect: Duration = .seconds(10), trailingQuiet: Duration = .milliseconds(250), approvalLifetime: Duration = .seconds(120)) {
+        self.connect = connect; self.trailingQuiet = trailingQuiet; self.approvalLifetime = approvalLifetime
+    }
+}
+
+// Evidence of one real, successful list check, issued only by the source that ran
+// it. It holds no "valid" flag: every use asks that source again whether this check
+// is still the current one and its hotspot is still open to the same card.
+public struct WiFiBatchApproval: Sendable {
+    let id: UUID
+    let baseline: ListSnapshot
+    let issuer: WiFiDownloadSource
+    // `snapshot` is the list the user selected from; it must be the checked one.
+    public func confirm(_ request: DownloadRequest, listedIn snapshot: ListSnapshot) async -> DownloadVerification {
+        guard snapshot == baseline else { return .changed }
+        return await issuer.standing(of: id, request)
     }
 }
 
@@ -24,13 +41,19 @@ public actor WiFiDownloadSource: DownloadSource {
         let opening: Task<any WiFiByteStream, any Error>
         var closing = false
     }
+    private struct Approval {
+        let id: UUID
+        let requests: [DownloadRequest]
+        let checkStarted: ContinuousClock.Instant
+    }
     private let verifier: DownloadSelectionVerifier
     private let hotspot: HotspotController
     private let hotspotSession: SessionContext
     private let network: any WiFiByteConnecting
     private let endpoint: @Sendable () async throws -> WiFiEndpoint
     private let timing: WiFiDownloadTiming
-    private var approved: [DownloadRequest] = []
+    private var approval: Approval?
+    private var latestCheck: UUID?
     private var active: Active?
     private var used: Set<UUID> = []
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -45,30 +68,56 @@ public actor WiFiDownloadSource: DownloadSource {
     }
 
     // Full existing selection check against a fresh list. Replaces any earlier
-    // approval, and refuses a hotspot that belongs to another card.
+    // approval, refuses a hotspot that belongs to another card, and counts only if
+    // it finished before the hotspot was first used.
     public func approve(_ requests: [DownloadRequest]) async -> DownloadVerification {
-        approved = []
+        let id = UUID(), started = ContinuousClock.now
+        latestCheck = id; approval = nil
         guard requests.allSatisfy({ $0.session.identity == hotspotSession.identity && $0.session.firmware == hotspotSession.firmware }) else { return .changed }
         let result = await verifier.check(requests)
-        if case .unchanged = result { approved = requests }
-        return result
+        guard case .unchanged = result else { return result }
+        guard await hotspot.isUnused, latestCheck == id else { return .unknown }
+        approval = Approval(id: id, requests: requests, checkStarted: started)
+        return .unchanged
+    }
+    // For DownloadRegistrationPolicy. Nil unless the latest check succeeded.
+    public var approvedBatch: WiFiBatchApproval? {
+        approval.map { WiFiBatchApproval(id: $0.id, baseline: verifier.baseline, issuer: self) }
     }
     public func verify(_ request: DownloadRequest) async -> DownloadVerification {
-        guard approved.contains(request) else { return .changed }
-        return await hotspot.isOpen ? .unchanged : .unknown
+        guard let approval else { return .changed }
+        return await standing(of: approval.id, request)
+    }
+    // No card traffic: the approved selection, the age of the check, and the live
+    // state of the one Bluetooth connection that holds the hotspot.
+    func standing(of id: UUID, _ request: DownloadRequest) async -> DownloadVerification {
+        guard let current = approval, current.id == id, current.requests.contains(request) else { return .changed }
+        if let opened = await hotspot.openingStarted, current.checkStarted.duration(to: opened) > timing.approvalLifetime { return .changed }
+        let open = await hotspot.isOpen
+        guard approval?.id == id else { return .changed } // replaced while waiting
+        return open ? .unchanged : .unknown
+    }
+    private func requireStanding(of id: UUID, _ request: DownloadRequest) async throws {
+        switch await standing(of: id, request) {
+        case .unchanged: return
+        case .changed: throw DownloadIssue.reselectRequired
+        case .unknown: throw DownloadIssue.sendUnconfirmed
+        }
     }
 
     public func begin(_ request: DownloadRequest, attempt: UUID) async throws -> DownloadTransferStart {
         guard active == nil else { throw DownloadIssue.busy }
-        guard approved.contains(request), case .verifiedSerial(let serial) = request.session.identity else { throw DownloadIssue.reselectRequired }
+        guard let approval, approval.requests.contains(request), case .verifiedSerial(let serial) = request.session.identity else { throw DownloadIssue.reselectRequired }
         guard used.insert(attempt).inserted else { throw DownloadIssue.staleAttempt }
         let file = try BluetoothDownloadRequest(generation: request.session.generation, attempt: attempt, verifiedSerial: serial,
                                                 originalName: request.entry.originalName, byteCount: request.entry.byteCount)
-        let hotspot = hotspot, network = network, endpoint = endpoint, timing = timing
+        let approvalID = approval.id, network = network, endpoint = endpoint, timing = timing
         let opening = Task { () async throws -> any WiFiByteStream in
-            guard await hotspot.isOpen else { throw DownloadIssue.sendUnconfirmed }
+            try await self.requireStanding(of: approvalID, request)
             let stream = try await network.connect(to: endpoint(), timeout: timing.connect)
             do {
+                // Connecting can take seconds; ask again right before the request.
+                try await self.requireStanding(of: approvalID, request)
                 try Task.checkCancellation()
                 try await stream.send(WiFiFileRequest.encoded(file))
                 return stream
@@ -122,7 +171,7 @@ private actor WiFiTransferReader {
             // The card sends no end-of-window marker after "done". Require a short
             // silence (or the peer's close) and shut the socket before reporting
             // the window as ended, so no later byte can follow a saved file.
-            guard await !hasTrailingBytes() else { throw WiFiTransferFailure.trailingData }
+            guard try await !hasTrailingBytes() else { throw WiFiTransferFailure.trailingData }
             try Task.checkCancellation()
             finished = true
             await stream.close()
@@ -133,18 +182,18 @@ private actor WiFiTransferReader {
             throw Self.issue(error)
         }
     }
-    private func hasTrailingBytes() async -> Bool {
+    // False needs evidence: the quiet time passed, or the PEER ended or reset the
+    // connection. Stopping here (cancellation, close) throws instead.
+    private func hasTrailingBytes() async throws -> Bool {
         let stream = stream, quiet = quiet
-        return await withTaskGroup(of: Bool.self) { group in
+        return try await withThrowingTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
             group.addTask {
-                // An ended or reset connection carries no extra data.
-                guard let bytes = try? await stream.receive(upTo: 1) else { return false }
-                return !bytes.isEmpty
+                do { return try await stream.receive(upTo: 1)?.isEmpty == false }
+                catch WiFiTransferFailure.disconnected { return false }
             }
-            group.addTask { try? await ContinuousClock().sleep(for: quiet); return false }
-            let extra = await group.next() ?? false
-            group.cancelAll()
-            return extra
+            group.addTask { try await ContinuousClock().sleep(for: quiet); return false }
+            return try await group.next() ?? false
         }
     }
     private static func issue(_ error: any Error) -> DownloadIssue {

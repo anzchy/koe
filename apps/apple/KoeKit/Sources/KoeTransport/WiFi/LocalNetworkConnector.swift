@@ -31,7 +31,7 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
     private var closers: [CheckedContinuation<Void, Never>] = []
     private var started = false
     private var ended = false // the peer finished sending
-    private var stopped = false // cancel was requested here
+    private var stopped = false // closed or cancelled here; outranks anything the peer did
     private var released = false // the connection reported .cancelled
 
     init(_ connection: NWConnection) { self.connection = connection }
@@ -52,7 +52,7 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
                     }
                 }
             }
-        } onCancel: { queue.async { self.stop(CancellationError()) } }
+        } onCancel: { queue.async { self.stop() } }
     }
     private func changed(_ state: NWConnection.State) {
         switch state {
@@ -73,10 +73,10 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
         let continuation = opening; opening = nil
         continuation?.resume(with: result)
     }
-    private func stop(_ error: any Error) {
+    private func stop() {
         guard !stopped else { return }
         stopped = true
-        finishOpening(.failure(error))
+        finishOpening(.failure(CancellationError()))
         if started { connection.cancel() }
     }
 
@@ -84,14 +84,15 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 queue.async {
-                    guard !self.stopped else { continuation.resume(throwing: WiFiTransferFailure.disconnected); return }
+                    guard !self.stopped else { continuation.resume(throwing: CancellationError()); return }
                     self.connection.send(content: bytes, completion: .contentProcessed { error in
-                        if error == nil { continuation.resume() }
+                        if self.stopped { continuation.resume(throwing: CancellationError()) }
+                        else if error == nil { continuation.resume() }
                         else { continuation.resume(throwing: WiFiTransferFailure.disconnected) }
                     })
                 }
             }
-        } onCancel: { queue.async { self.stop(CancellationError()) } }
+        } onCancel: { queue.async { self.stop() } }
     }
     // Pull only: nothing more is read from the socket until the caller asks, so
     // the kernel window, not app memory, absorbs a faster card.
@@ -99,9 +100,12 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, any Error>) in
                 queue.async {
-                    guard !self.stopped else { continuation.resume(throwing: WiFiTransferFailure.disconnected); return }
+                    guard !self.stopped else { continuation.resume(throwing: CancellationError()); return }
                     guard !self.ended else { continuation.resume(returning: nil); return }
                     self.connection.receive(minimumIncompleteLength: 1, maximumLength: maximum) { data, _, complete, error in
+                        // A connection cancelled here can also finish a pending read as
+                        // "complete, no error". That is not the peer's orderly end.
+                        guard !self.stopped else { continuation.resume(throwing: CancellationError()); return }
                         if complete { self.ended = true }
                         if let data, !data.isEmpty { continuation.resume(returning: data) }
                         else if error == nil, complete { continuation.resume(returning: nil) }
@@ -109,12 +113,12 @@ private final class LocalNetworkStream: WiFiByteStream, @unchecked Sendable {
                     }
                 }
             }
-        } onCancel: { queue.async { self.stop(CancellationError()) } }
+        } onCancel: { queue.async { self.stop() } }
     }
     func close() async {
         await withCheckedContinuation { continuation in
             queue.async {
-                self.stop(WiFiTransferFailure.disconnected)
+                self.stop()
                 if self.released || !self.started { continuation.resume() } else { self.closers.append(continuation) }
             }
         }
