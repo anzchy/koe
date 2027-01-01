@@ -63,6 +63,22 @@ the stubs are synthetic descriptors; no recording files are opened.
   `history(for:)` has the details. Neither claims the task runtime or writes.
 - `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
   `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
+  One value serves one card: create a new one to use another card.
+
+To download and register several recordings over Bluetooth after one confirmation:
+
+1. `refresh()`, then `listing.prepareSelection(_:)` for each chosen recording.
+2. Make one `CardDownloadAuthorization` for all of them, then `makeDownloadSource(_:)`.
+3. `let review = try await access.makeDownloadReview(authorization)`, and pass it to
+   `DownloadRegistrationPolicy(library:selections:sessions:lists:)` as both `sessions`
+   and `lists`. `access.sessions` and `access.listing` work for the first file only.
+4. Run the `DownloadQueue`, then call `disconnect()`.
+
+Before every file the policy reads the whole list twice, each time over new,
+authenticated connections to the same card. One list of `n` recordings takes
+`1 + 2 * ceil(n / 5)` connections, and the file takes one more. Another card, firmware or
+list ends the authorization; restoring the old one does not revive it. An unreadable
+list pauses the queue, and an explicit retry checks everything again.
 
 `@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
 the App interface; App code must not import it.

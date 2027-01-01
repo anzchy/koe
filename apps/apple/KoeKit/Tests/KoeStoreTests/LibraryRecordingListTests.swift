@@ -70,6 +70,44 @@ import KoeStore
         await library.close()
     }
 
+    // After registration the file may keep its temporary name as a second hard link,
+    // for a moment or until a local repair. Only the name in its receipt explains that.
+    @Test func leftoverPublicationNameDoesNotMakeAGoodRecordingNeedReview() async throws {
+        let fixture = try await PR46Fixture.make(), residue = try await repairResidue(fixture), files = FileManager.default
+        func states() async throws -> [RecordingFileState] { try await fixture.library.recordings().map(\.fileState) }
+        #expect(try repairFiles(fixture.audio) == .init(partials: 1, formals: 1, inodes: 1))
+        #expect(try await states() == [.present])
+        // A third name is not explained by the receipt.
+        let other = fixture.audio.appendingPathComponent("synthetic-other-name")
+        try files.linkItem(at: residue.formal, to: other)
+        #expect(try await states() == [.pendingReview])
+        // Two links again, but the receipt's name is gone: the second one is unknown.
+        let away = fixture.parent.appendingPathComponent("moved-part")
+        try files.removeItem(at: residue.part)
+        #expect(try await states() == [.pendingReview])
+        // The receipt's name exists, but it is a different file with the same bytes.
+        try fixture.bytes.write(to: residue.part, options: .withoutOverwriting)
+        #expect(try await states() == [.pendingReview])
+        try files.moveItem(at: residue.part, to: away)
+        try files.removeItem(at: other)
+        #expect(try await states() == [.present])
+        await fixture.cleanup()
+    }
+
+    // Written by nothing in this package; the list must not be more lenient than `recording(_:)`.
+    @Test(arguments: ["UPDATE recording_sources SET byte_count=134217729; UPDATE local_copies SET byte_count=134217729",
+                      "UPDATE local_copies SET relative_path='audio/../synthetic.ogg'"])
+    func rowsThatASingleLookupRefusesAreNotListed(change: String) async throws {
+        let f = try C1Fixture(), library = try await KoeLibrary.open(.createNew(f.root))
+        let value = try copy(of: f, name: "altered", time: "20260101000000", title: nil)
+        try await register(f, library, value)
+        try c4Database(f.root) { try $0.execute(sql: change) }
+        let single = await c2Issue { _ = try await library.recording(value.recordingID) }
+        #expect(single != nil)
+        #expect(await c2Issue { _ = try await library.recordings() } == single)
+        await library.close()
+    }
+
     @Test func listingNeverOpensAudioFiles() async throws {
         let f = try C1Fixture(), library = try await KoeLibrary.open(.createNew(f.root))
         let value = try copy(of: f, name: "unreadable", time: "20260101000000", title: nil)
