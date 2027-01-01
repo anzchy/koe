@@ -31,16 +31,20 @@ EXPECTED = frozenset('Contents/' + name for name in (
     'Info.plist', 'PkgInfo', 'MacOS/koe', 'Resources/Assets.car', 'Resources/' + NOTICES, '_CodeSignature/CodeResources',
     'Resources/GRDB_GRDB.bundle/Contents/Info.plist', 'Resources/GRDB_GRDB.bundle/Contents/Resources/PrivacyInfo.xcprivacy'))
 FOLDERS = frozenset(str(parent) for name in EXPECTED for parent in Path(name).parents if str(parent) != '.')
-# Everything that is compiled into the app and is not ours: package and its source folder.
-THIRD_PARTY = {'GRDB.swift': 'GRDB'}
+# Everything that is compiled into the app and is not ours: package and its source folders.
+THIRD_PARTY = {'GRDB.swift': ('GRDB', 'Sources')}
+# Any line that speaks of a copyright, however it is written. Too much is found rather than
+# too little: a line that is not in the notices stops the package until somebody has looked.
+COPYRIGHT = re.compile(r'copyright|\u00a9|&copy;|\(c\)\s*[0-9]{4}', re.I)
 # What is compiled into the app and is ours. Tests are not.
 SOURCES = ('KoeApp/App', 'KoeApp/Sources', 'KoeKit/Sources')
 DESCRIPTIONS = ('NSBluetoothAlwaysUsageDescription', 'NSLocalNetworkUsageDescription')
 SENSITIVE_NAME = re.compile(r'^\.env(\..*)?$|^\.signing|\.(provisionprofile|mobileprovision|p12|pfx|pem|key|cer|crt|keychain(-db)?)$', re.I)
 # A card key and the transport configuration are 32 hexadecimal digits. The compiler
-# writes names of the same form, always after an underscore.
-KEY_LIKE = re.compile(rb'(?<![0-9A-Za-z_])[0-9A-Fa-f]{32}(?![0-9A-Za-z])|-----BEGIN |'
-                      rb'(?<!\0[0-9A-Za-z_]\0)(?:[0-9A-Fa-f]\0){32}(?![0-9A-Za-z]\0)|' + re.escape('-----BEGIN '.encode('utf-16-le')))
+# writes names of the same form, always after an underscore. Of the letters and digits that
+# can stand in front, only 0x is looked for.
+KEY_LIKE = re.compile(rb'(?:(?<![0-9A-Za-z_])|(?<=0[xX]))[0-9A-Fa-f]{32}(?![0-9A-Za-z])|-----BEGIN |'
+                      rb'(?:(?<!\0[0-9A-Za-z_]\0)|(?<=0\0[xX]\0))(?:[0-9A-Fa-f]\0){32}(?![0-9A-Za-z]\0)|' + re.escape('-----BEGIN '.encode('utf-16-le')))
 # Where a word ends. In UTF-8 a zero byte ends the text and the next one may follow at once.
 # In UTF-16 it is half of a letter; the zero before that letter tells it from the end of UTF-8 text.
 WORD = {'utf-8': (rb'(?<![0-9A-Za-z])', rb'(?![0-9A-Za-z])'),
@@ -77,13 +81,17 @@ def this_machine():
     return Machine(home=user.pw_dir, user=user.pw_name, full_name=user.pw_gecos.split(',')[0], checkout=str(ROOT))
 
 
+class HotspotValueUnknown(Exception):
+    """There is nothing to compare with, so nothing can be said about the hotspot value."""
+
+
 def known_hotspot_values(root):
     """The one hotspot value this repository holds, as identified by the credential policy."""
     name = 'getseed-cli/wifi_download_probe.py'
     path = Path(root) / name
-    if not path.exists(): return []
-    node = _owner_parameter_node(ast.parse(path.read_text(encoding='utf-8')), name)
-    if node is None: raise ValueError('HOTSPOT_VALUE_NOT_IDENTIFIED')
+    try: node = _owner_parameter_node(ast.parse(path.read_text(encoding='utf-8')), name)
+    except (OSError, ValueError, SyntaxError): node = None
+    if node is None: raise HotspotValueUnknown() from None
     return [node.value]
 
 
@@ -174,16 +182,28 @@ def source_codes(root, hotspot):
     return sorted(codes)
 
 
+def copyright_lines(path):
+    """Each line of a text file that speaks of a copyright, without the marks of a comment."""
+    data = path.read_bytes()
+    if b'\0' in data: return [] # a picture or another binary file
+    lines = data.decode('utf-8', 'replace').splitlines()
+    return [' '.join(re.sub(r'^[\s/*#;<!-]+|[\s*/>-]+$', '', line).split()) for line in lines if COPYRIGHT.search(line)]
+
+
 def license_codes(checkouts, notices):
     """The notices must hold the license and every copyright line of what was really compiled."""
     checkouts, notices = Path(checkouts), notices.decode('utf-8')
     if {path.name for path in checkouts.iterdir() if path.is_dir()} != set(THIRD_PARTY): return ['THIRD_PARTY_CODE_DIFFERS']
-    wanted = []
-    for package, folder in THIRD_PARTY.items():
-        wanted.append((checkouts / package / 'LICENSE').read_text(encoding='utf-8').strip())
-        for path in (checkouts / package / folder).rglob('*.swift'):
-            wanted += re.findall(r'Copyright \(c\) .*\S', path.read_text(encoding='utf-8'), re.I)
-    return [] if all(text and text in notices for text in wanted) else ['LICENSE_NOTICE_INCOMPLETE']
+    licenses, lines = [], []
+    for package, folders in THIRD_PARTY.items():
+        licenses.append((checkouts / package / 'LICENSE').read_text(encoding='utf-8').strip())
+        for folder in folders:
+            files = [path for path in (checkouts / package / folder).rglob('*') if path.is_file()]
+            if not files: return ['THIRD_PARTY_CODE_DIFFERS']
+            for path in files: lines += copyright_lines(path)
+    given = {' '.join(line.split()) for line in notices.splitlines()}
+    complete = all(text and text in notices for text in licenses) and given.issuperset(lines)
+    return [] if complete else ['LICENSE_NOTICE_INCOMPLETE']
 
 
 def content_codes(data, machine, hotspot):
@@ -269,6 +289,7 @@ def main(argv=None):
             print(facts.version)
             return 0
         return report('app', check_app(args.path, facts, this_machine(), known_hotspot_values(ROOT)))
+    except HotspotValueUnknown: return report(args.kind, ['HOTSPOT_VALUE_UNKNOWN'])
     except Exception: # the text of an error may hold a path
         return report(args.kind, ['CHECK_COULD_NOT_RUN'])
 

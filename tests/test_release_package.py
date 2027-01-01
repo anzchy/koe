@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -173,6 +174,18 @@ class AppTests(unittest.TestCase):
         for text in (HEX * 2, '_' + HEX): # a digest, a name made by the compiler
             with self.subTest(length=len(text)): self.assertEqual(self.program(b'\0\0' + text.encode('utf-16-le')), [])
 
+    def test_keys_after_0x_are_refused(self):
+        for prefix in ('0x', '0X', 'key=0x', '_0x', 'a0x'):
+            for encoding in ('utf-8', 'utf-16-le'):
+                with self.subTest(prefix=prefix, encoding=encoding):
+                    self.assertEqual(self.program(b'\0\0' + (prefix + HEX + ' y').encode(encoding)), ['KEY_LIKE_VALUE'])
+
+    def test_a_digest_after_0x_is_not_a_key(self):
+        for text in ('0x' + HEX * 2, '0X' + HEX.upper() * 2, '0x' + HEX + 'ab', '0x' + HEX[:-1]):
+            for encoding in ('utf-8', 'utf-16-le'):
+                with self.subTest(length=len(text), encoding=encoding):
+                    self.assertEqual(self.program(b'\0\0' + (text + ' y').encode(encoding)), [])
+
     def test_names_made_by_the_compiler_are_not_keys(self):
         self.assertEqual(self.program(b'$s3App4Item33_' + HEX.upper().encode() + b'LLV (Item in _' + HEX.upper().encode() + b')'), [])
         self.assertEqual(self.program((HEX * 2).encode()), []) # a digest
@@ -327,10 +340,19 @@ class ProjectTests(unittest.TestCase):
     def test_the_known_hotspot_value_is_found_without_being_repeated_here(self):
         self.assertTrue(len(rc.known_hotspot_values(ROOT)) == 1)
         with tempfile.TemporaryDirectory() as temp:
-            self.assertEqual(rc.known_hotspot_values(temp), [])
+            with self.assertRaises(rc.HotspotValueUnknown): rc.known_hotspot_values(temp)
             (Path(temp) / 'getseed-cli').mkdir()
-            (Path(temp) / 'getseed-cli/wifi_download_probe.py').write_text('synthetic = 1\n')
-            with self.assertRaises(ValueError): rc.known_hotspot_values(temp)
+            for text in (b'', b'synthetic = 1\n', b'not python (', b'\xff'):
+                (Path(temp) / 'getseed-cli/wifi_download_probe.py').write_bytes(text)
+                with self.subTest(length=len(text)), self.assertRaises(rc.HotspotValueUnknown): rc.known_hotspot_values(temp)
+
+    def test_without_a_hotspot_value_source_and_app_are_refused(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(rc, 'known_hotspot_values', side_effect=rc.HotspotValueUnknown):
+            for arguments in (['source'], ['app', str(make_app(temp))]):
+                output = io.StringIO()
+                with self.subTest(kind=arguments[0]), contextlib.redirect_stdout(output):
+                    self.assertEqual(rc.main(arguments), 1)
+                self.assertIn('"findings": ["HOTSPOT_VALUE_UNKNOWN"]', output.getvalue())
 
 
 class SourceTests(unittest.TestCase):
@@ -367,6 +389,9 @@ class LicenseTests(unittest.TestCase):
         self.source = self.checkouts / 'GRDB.swift/GRDB/Some.swift'
         self.source.parent.mkdir(parents=True)
         self.source.write_text('// Copyright (c) 2001 Second Synthetic\n')
+        self.header = self.checkouts / 'GRDB.swift/Sources/Shim/shim.h'
+        self.header.parent.mkdir(parents=True)
+        self.header.write_text('#include <synthetic.h>\n')
         (self.checkouts / 'GRDB.swift/LICENSE').write_text('Copyright (C) 2000 First Synthetic\n\nSynthetic terms.\n')
         self.notices = b'x\nCopyright (C) 2000 First Synthetic\n\nSynthetic terms.\n\nCopyright (c) 2001 Second Synthetic\n'
 
@@ -377,6 +402,39 @@ class LicenseTests(unittest.TestCase):
                 self.assertEqual(rc.license_codes(self.checkouts, self.notices.replace(missing, b'')), ['LICENSE_NOTICE_INCOMPLETE'])
         (self.checkouts / 'GRDB.swift/LICENSE').write_text('')
         self.assertEqual(rc.license_codes(self.checkouts, self.notices), ['LICENSE_NOTICE_INCOMPLETE'])
+
+    def test_every_way_to_write_a_copyright_is_found(self):
+        for line in ('\u00a9 2002 Third Synthetic', 'Copyright 2002 Third Synthetic', 'Copyright \u00a9 2002 Third Synthetic', '(c) 2002 Third Synthetic',
+                     'Copyright Third Synthetic', 'COPYRIGHT: Third Synthetic', 'SPDX-FileCopyrightText: 2002 Third Synthetic',
+                     '&copy; 2002 Third Synthetic', 'Portions (C)2002 Third Synthetic'):
+            for form in ('// {}\n', '/* {} */\n', ' *   {}\r\n', '# {}', 'let x = 1\n\n/// {}\n'):
+                with self.subTest(line=line, form=form):
+                    self.source.write_bytes(form.format(line).encode('utf-8'))
+                    self.assertEqual(rc.license_codes(self.checkouts, self.notices), ['LICENSE_NOTICE_INCOMPLETE'])
+                    self.assertEqual(rc.license_codes(self.checkouts, self.notices + line.encode('utf-8') + b'\n'), [])
+
+    def test_part_of_a_copyright_line_is_not_enough(self):
+        self.source.write_text('// Copyright 2001 Second\n')
+        notices = self.notices + b'Copyright 2001 Second Synthetic\n'
+        self.assertEqual(rc.license_codes(self.checkouts, notices), ['LICENSE_NOTICE_INCOMPLETE'])
+
+    def test_every_kind_of_source_file_is_searched(self):
+        for name in ('GRDB/Some.c', 'GRDB/Some.h', 'GRDB/Inner/Some.mm', 'GRDB/Some.metal', 'GRDB/Some', 'Sources/Shim/Other.h'):
+            with self.subTest(name=name):
+                path = self.checkouts / 'GRDB.swift' / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('/* Copyright 2002 Third Synthetic */\n')
+                self.assertEqual(rc.license_codes(self.checkouts, self.notices), ['LICENSE_NOTICE_INCOMPLETE'])
+                path.unlink()
+
+    def test_code_and_pictures_are_not_a_copyright(self):
+        self.source.write_text('// Copyright (c) 2001 Second Synthetic\nlet value = call(c)\nlet other = (c) + 2002\n')
+        (self.source.parent / 'Some.png').write_bytes(b'\x89PNG\0\xc2\xa9\n')
+        self.assertEqual(rc.license_codes(self.checkouts, self.notices), [])
+
+    def test_a_source_folder_that_moved_is_refused(self):
+        shutil.rmtree(self.header.parent)
+        self.assertEqual(rc.license_codes(self.checkouts, self.notices), ['THIRD_PARTY_CODE_DIFFERS'])
 
     def test_a_new_package_is_refused_until_it_is_listed(self):
         (self.checkouts / 'Another').mkdir()
@@ -462,7 +520,11 @@ class ScriptTests(unittest.TestCase):
         for name in ('apps/apple/project.yml', 'apps/apple/KoeApp/Info.plist', f'apps/apple/KoeApp/App/{rc.NOTICES}'):
             shutil.copy(ROOT / name, repo / name)
         package = temp / 'checkouts/GRDB.swift'
-        (package / 'GRDB').mkdir(parents=True)
+        for name in ('GRDB', 'Sources'):
+            (package / name).mkdir(parents=True)
+            (package / name / 'Some.swift').write_text('let synthetic = 1\n')
+        (repo / 'getseed-cli').mkdir()
+        shutil.copy(ROOT / 'getseed-cli/wifi_download_probe.py', repo / 'getseed-cli')
         (package / 'LICENSE').write_text('Copyright (C) 2015-2025 Gwendal Roué\n', encoding='utf-8')
         (repo / 'apps/apple/KoeApp/.signing.local').write_text('Synthetic Identity 0000\n')
         for folder in ('tools/ci', '.agents/skills/koe-delegator/scripts'):
@@ -552,8 +614,6 @@ class ScriptTests(unittest.TestCase):
     def test_source_with_the_hotspot_value_is_refused_before_the_build(self):
         value = rc.known_hotspot_values(ROOT)[0]
         def prepare(temp):
-            (temp / 'repo/getseed-cli').mkdir()
-            shutil.copy(ROOT / 'getseed-cli/wifi_download_probe.py', temp / 'repo/getseed-cli')
             (temp / 'repo/apps/apple/KoeKit/Sources/Some.swift').write_text(f'let synthetic = "{value}"\n')
         code, output, log = self.package(prepare=prepare)
         self.assertEqual(code, 1)
@@ -561,6 +621,20 @@ class ScriptTests(unittest.TestCase):
         self.assertFalse(value in output + log) # without showing it if this fails
         self.assertNotIn('xcodebuild ', log)
         self.assertEqual(self.packages(), [])
+
+    def test_without_a_hotspot_value_to_compare_there_is_no_package(self):
+        value = rc.known_hotspot_values(ROOT)[0]
+        name = 'repo/getseed-cli/wifi_download_probe.py'
+        def other(temp): # no longer the value the credential policy knows
+            (temp / name).write_text((temp / name).read_text(encoding='utf-8').replace(value, value + '0'), encoding='utf-8')
+        for prepare in (lambda temp: (temp / name).unlink(), other):
+            code, output, log = self.package(prepare=prepare)
+            self.assertEqual(code, 1)
+            self.assertIn('HOTSPOT_VALUE_UNKNOWN', output)
+            self.assertIn('FAIL: source check. ', output)
+            self.assertFalse(value in output + log) # without showing it if this fails
+            self.assertNotIn('xcodebuild ', log)
+            self.assertEqual(self.packages(), [])
 
     def test_missing_or_empty_license_notices_leave_no_package(self):
         notices = f'repo/apps/apple/KoeApp/App/{rc.NOTICES}'
