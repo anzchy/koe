@@ -119,11 +119,12 @@ class RepositoryTests(unittest.TestCase):
         self.assertIn("CODE_SIGN_IDENTITY: '-'", project)
         self.assertIn("DEVELOPMENT_TEAM: ''", project)
 
-    def test_app_explains_its_use_of_bluetooth(self):
+    def test_app_explains_its_use_of_bluetooth_and_the_local_network(self):
         with (ROOT / 'apps/apple/KoeApp/Info.plist').open('rb') as stream:
-            text = plistlib.load(stream)['NSBluetoothAlwaysUsageDescription']
+            info = plistlib.load(stream)
         target = (ROOT / 'apps/apple/project.yml').read_text().split('\n  Koe:\n', 1)[1]
-        self.assertEqual(re.search(r'NSBluetoothAlwaysUsageDescription: (.+)', target).group(1), text)
+        for key in ('NSBluetoothAlwaysUsageDescription', 'NSLocalNetworkUsageDescription'):
+            self.assertEqual(re.search(key + r': (.+)', target).group(1), info[key])
 
     def test_app_uses_only_the_public_kit_interface(self):
         for path in (ROOT / 'apps/apple/KoeApp').glob('[AST]*/**/*.swift'):

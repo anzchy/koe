@@ -4,7 +4,10 @@ import SwiftUI
 struct MainView: View {
     let model: AppModel
     let card: CardModel
+    let network: NetworkSwitchModel
+    let quitter: AppQuitter?
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         @Bindable var library = model.library
@@ -34,6 +37,7 @@ struct MainView: View {
         .navigationSubtitle(model.isDemo ? "演示模式 · 模拟数据" : "")
         .tint(KoeTokens.Palette.accent.color)
         .sheet(item: $library.renaming) { TitleEditor(library: library, recording: $0) }
+        .sheet(isPresented: isSwitching) { NetworkSwitchSheet(network: network) }
         .alert(library.notice ?? "", isPresented: hasNotice) {}
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()
@@ -45,7 +49,13 @@ struct MainView: View {
             if let text { AccessibilityNotification.Announcement(text).post() }
         }
         .task { await model.load() }
+        .task { network.load() }
+        .onAppear { quitter?.opensWindow = { openWindow(id: KoeScenes.mainWindow) } } // kept after the window closes
     }
+
+    // The model alone decides when the sheet goes away. One sheet at a time: it waits
+    // while a title is being edited, so that no typing is lost.
+    private var isSwitching: Binding<Bool> { Binding { network.isPresented && model.library.renaming == nil } set: { _ in } }
 
     private var hasNotice: Binding<Bool> {
         Binding { model.library.notice != nil } set: { if !$0 { model.library.notice = nil } }
