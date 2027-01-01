@@ -84,7 +84,10 @@ struct ApprovedTransfer: Sendable {
     }
 
     func close() async -> HotspotClosure {
-        let closure = await transfer.connection.controller.close()
+        await transfer.connection.controller.close()
+    }
+
+    func closed(_ closure: HotspotClosure) async {
         switch closure {
         case .closed, .notOpened, .unknown(.connectionLost):
             // Nothing more can be asked of this connection, and the list needs a new one.
@@ -92,7 +95,6 @@ struct ApprovedTransfer: Sendable {
             downloads?.hotspotClosed(self, HotspotEnd(closure), isOver: true)
         case .stillOpen, .unknown: downloads?.hotspotClosed(self, HotspotEnd(closure), isOver: false)
         }
-        return closure
     }
 
     var canClose: Bool { !transfer.connection.isGone }

@@ -33,7 +33,8 @@ import Observation
     public private(set) var isOverWiFi = false
     /// The user is asked whether the rest may be downloaded over Bluetooth.
     public private(set) var isConfirmingBluetooth = false
-    /// The card did not confirm that its hotspot was closed.
+    /// The card did not confirm that its hotspot was closed. Only a later confirmation ends
+    /// this, also in the next batch: that the user has dealt with it is not one.
     public private(set) var mayHotspotBeOpen = false
 
     /// Given to KoeKit when a card is connected.
@@ -85,6 +86,7 @@ import Observation
     @ObservationIgnored private var waiting: CheckedContinuation<Void, Never>?
     #if DEBUG
     @ObservationIgnored private var isDemo = false
+    @ObservationIgnored private var demoCanCloseHotspot = false
     #endif
 
     init(library: LibraryAccess?, sleep: any IdleSleepBlocking = IdleSleepBlocker(), storage: DownloadStorage = DownloadStorage(),
@@ -104,6 +106,21 @@ import Observation
         case .running, .paused, .stopping: true
         case .idle, .finished: false
         }
+    }
+    /// Whether something is being checked or transferred. Not while the user decides.
+    public var isTransferring: Bool {
+        switch phase {
+        case .idle, .running(.switching), .paused, .finished: false
+        case .running, .stopping: true
+        }
+    }
+    /// Whether the card can still be asked to close its hotspot, from the result of the switch.
+    /// Nobody is told when that ends, so a page has to ask again.
+    public var canCloseHotspot: Bool {
+        #if DEBUG
+        if isDemo { return demoCanCloseHotspot }
+        #endif
+        return network?.canCloseAgain == true
     }
     public var currentItem: DownloadItem? { items.first { $0.id == current } }
     /// Includes the current one.
@@ -824,8 +841,9 @@ import Observation
     #if DEBUG
     /// Shows a state without a card, a library or files.
     func show(_ phase: DownloadPhase, items: [DownloadItem]? = nil, current: DownloadItem.ID? = nil, isCancelling: Bool = false,
-              isOverWiFi: Bool = false) {
+              isOverWiFi: Bool = false, canCloseHotspot: Bool = false) {
         isDemo = true
+        demoCanCloseHotspot = canCloseHotspot
         if let items {
             self.items = items
             self.current = current

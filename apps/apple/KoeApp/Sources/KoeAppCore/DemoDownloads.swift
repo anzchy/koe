@@ -12,7 +12,7 @@ enum DemoDownloads {
         "not-published", "not-registered", "cleanup-unfinished", "cannot-retry", "other-card",
         "original-absent", "original-anomalous", "original-unknown",
         "wifi-approving", "wifi-switching", "wifi-requesting", "wifi-receiving", "wifi-closing", "wifi-confirming",
-        "wifi-not-used", "wifi-stopped", "wifi-expired", "hotspot-lost", "not-the-card", "hotspot-open", "wifi-unpublished",
+        "wifi-not-used", "wifi-stopped", "wifi-expired", "hotspot-lost", "not-the-card", "hotspot-open", "hotspot-not-closable", "wifi-unpublished",
         "use-bluetooth",
         "completed", "partial", "cancelled", "not-started", "start-check-failed", "library-changed", "library-unavailable",
         "interrupted", "recovered"
@@ -66,7 +66,7 @@ enum DemoDownloads {
         case "wifi-expired": .paused(.approvalExpired)
         case "hotspot-lost": .paused(.hotspotLost)
         case "not-the-card": .paused(.notTheCard)
-        case "hotspot-open": .paused(.hotspotNotClosed)
+        case "hotspot-open", "hotspot-not-closable": .paused(.hotspotNotClosed)
         case "wifi-unpublished": .paused(.unpublished)
         case "completed": .finished(.completed)
         case "partial": .finished(.partial)
@@ -121,8 +121,9 @@ enum DemoDownloads {
         }
         // Over Wi-Fi an original is looked at only after the transfer.
         if name == "wifi-requesting" || name == "wifi-receiving" { items[0].original = .pending }
-        let isOverWiFi = name.hasPrefix("wifi-") || ["hotspot-lost", "not-the-card", "hotspot-open", "use-bluetooth"].contains(name)
-        downloads.show(phase, items: items, current: current, isCancelling: name == "cancelling", isOverWiFi: isOverWiFi)
+        let isOverWiFi = name.hasPrefix("wifi-") || ["hotspot-lost", "not-the-card", "hotspot-open", "hotspot-not-closable", "use-bluetooth"].contains(name)
+        downloads.show(phase, items: items, current: current, isCancelling: name == "cancelling", isOverWiFi: isOverWiFi,
+                       canCloseHotspot: name == "hotspot-open")
         if name == "use-bluetooth" { downloads.perform(.useBluetooth) }
         if phase == .running(.receiving) {
             downloads.progress.show(received: 2_900_000, of: items[1].byteCount, remaining: name == "receiving" ? .seconds(95) : nil)

@@ -150,6 +150,26 @@ import Testing
         await fixture.close()
     }
 
+    @Test func loginCanBeEnteredAgainBetweenTheCheckAndTheSwitch() async throws {
+        let fixture = try await WiFiFixture(), login = fixture.network.login
+        #expect(await fixture.startUntilApproving())
+        #expect(login.lock == .transferring)
+        await fixture.radio.release()
+        #expect(await fixture.isAsked())
+        #expect(login.lock == nil)
+        login.edit()
+        #expect(login.save(name: SyntheticHotspot.newName, phrase: SyntheticHotspot.newPhrase) == nil)
+        await login.settle()
+        fixture.server.hold("one")
+        fixture.network.start()
+        #expect(await fixture.wait { fixture.server.isHolding })
+        #expect(login.lock == .switching && login.name == SyntheticHotspot.newName)
+        fixture.server.release()
+        #expect(await fixture.isOver())
+        #expect(fixture.downloads.phase == .finished(.completed) && login.lock == nil)
+        await fixture.close()
+    }
+
     @Test func cancellingTheLoginChangesNothing() async throws {
         let fixture = try await WiFiFixture(["one", "two"], hasLogin: false), card = fixture.base.card.model
         let requests = await fixture.radio.requests, attempts = await fixture.radio.attempts
@@ -439,6 +459,43 @@ import Testing
         await fixture.close()
     }
 
+    enum Gone: CaseIterable, Sendable { case bluetooth, result }
+
+    // The page stays as it is while the way to close the hotspot goes away.
+    @Test(arguments: Gone.allCases) func noteAboutTheOpenHotspotPromisesOnlyWhatIsPossible(gone: Gone) async throws {
+        let fixture = try await WiFiFixture(close: .seconds(1)), downloads = fixture.downloads
+        func note() -> String {
+            DownloadText().note(downloads.phase, saved: 1, unregistered: 0, total: 1, canCloseHotspot: downloads.canCloseHotspot)
+        }
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(downloads.phase == .paused(.hotspotNotClosed) && downloads.canCloseHotspot && note().contains("再请录音卡关闭"))
+        switch gone {
+        case .bluetooth: await fixture.radio.dropLinks()
+        case .result: await fixture.finishSwitch()
+        }
+        #expect(await fixture.wait { !downloads.canCloseHotspot })
+        #expect(downloads.phase == .paused(.hotspotNotClosed) && note().contains("无法关闭"))
+        await fixture.close()
+    }
+
+    // KoeKit's connection is given up only after the answer was noted.
+    @Test func quittingWhileBluetoothEndsSaysThatTheHotspotIsClosed() async throws {
+        let fixture = try await WiFiFixture()
+        fixture.server.hold("one")
+        #expect(await fixture.offer())
+        fixture.network.start()
+        #expect(await fixture.wait { fixture.server.isHolding })
+        await fixture.radio.holdClosing()
+        fixture.server.release()
+        #expect(await fixture.wait { await fixture.radio.isHoldingAClosing })
+        #expect(!fixture.network.canQuit && fixture.network.quitNotice == .alreadyClosed)
+        await fixture.radio.release()
+        #expect(await fixture.isOver())
+        #expect(fixture.report?.hotspot == .closed && fixture.downloads.phase == .finished(.completed))
+        await fixture.close()
+    }
+
     @Test func checkWithoutASavedRecordingSaysSo() async throws {
         let fixture = try await WiFiFixture(replies: ["one": .breaks(after: 10)], close: .seconds(1))
         await fixture.radio.update { $0.hotspot = .staysOn }
@@ -455,8 +512,10 @@ import Testing
         // Another try that opens nothing says nothing about the first hotspot.
         await fixture.reader.stayAway() // the hotspot is on, but the Mac has left it
         await fixture.finishSwitch()
+        #expect(fixture.downloads.mayHotspotBeOpen) // the user's word is not the card's
         fixture.downloads.perform(.useWiFi)
         #expect(await fixture.isAsked())
+        #expect(fixture.downloads.mayHotspotBeOpen)
         await fixture.radio.update { $0.connectFailure = .bluetoothOff }
         fixture.network.start()
         #expect(await fixture.isOver())

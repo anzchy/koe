@@ -28,6 +28,11 @@ import Observation
     /// `nil` until the hotspot was asked to close, and after a restart.
     public private(set) var hotspotEnd: HotspotEnd?
     private var isHidden = false
+    /// The card whose hotspot was on without the Mac reaching it, from joining until the
+    /// switch is over. Its serial number, never shown.
+    private var unreached: String?
+    /// The app's download, which may use the login. Does not belong to the switch.
+    @ObservationIgnored private weak var downloads: DownloadModel?
     /// Offered, and not begun yet. It is told when that will not happen any more.
     private var offered: (number: Int, hotspot: any CardHotspot)?
     @ObservationIgnored private var offers = 0
@@ -42,6 +47,8 @@ import Observation
     /// How many readings to wait for the user to join.
     @ObservationIgnored private let joinLimit: Int
     @ObservationIgnored private var hotspot: (any CardHotspot)?
+    /// The serial number of its card.
+    @ObservationIgnored private var account: String?
     @ObservationIgnored private var before = OriginalWiFi(kind: .unclear)
     @ObservationIgnored private var ending = SwitchEnding.lastTime
     /// How many times the card was asked to close its hotspot and the asking has ended.
@@ -58,23 +65,31 @@ import Observation
     @ObservationIgnored private var isCancelWanted = false
 
     init(reader: any NetworkReader, marker: any SwitchMarker, login: HotspotLoginModel, pause: @escaping Pause,
-         joinLimit: Int = 300, isDemo: Bool = false) {
+         joinLimit: Int = 300, downloads: DownloadModel? = nil, isDemo: Bool = false) {
         self.reader = reader
         self.marker = marker
         self.login = login
         self.pause = pause
         self.joinLimit = joinLimit
+        self.downloads = downloads
         self.isDemo = isDemo
+        login.findLock = { [weak self] in self?.loginLock }
     }
 
     /// The real network and keychain, or simulated ones in demo mode. Touches neither yet.
-    public static func from(arguments: [String]) -> NetworkSwitchModel {
+    /// While `app` downloads, the hotspot's login cannot be replaced.
+    public static func from(arguments: [String], app: AppModel) -> NetworkSwitchModel {
+        from(arguments: arguments, downloads: app.downloads)
+    }
+
+    static func from(arguments: [String], downloads: DownloadModel? = nil) -> NetworkSwitchModel {
         #if DEBUG
-        if let demo = DemoSwitches.model(arguments: arguments) { return demo }
+        if let demo = DemoSwitches.model(arguments: arguments, downloads: downloads) { return demo }
         #endif
         let pause: Pause = { try? await Task.sleep(for: $0) }
         let login = HotspotLoginModel(store: KeychainCredentialStore(), pasteboard: SystemPasteboard(), pause: pause)
-        return NetworkSwitchModel(reader: SystemNetworkReader(), marker: SwitchMarkerFile.standard, login: login, pause: pause)
+        return NetworkSwitchModel(reader: SystemNetworkReader(), marker: SwitchMarkerFile.standard, login: login, pause: pause,
+                                  downloads: downloads)
     }
 
     /// Whether there is something to show.
@@ -97,8 +112,59 @@ import Observation
         guard hotspot.canClose else { return .cannotClose }
         return hotspotEnd == nil ? .stopsAndCloses : .closesAgain
     }
+    /// Whether `recheck` can still ask the card to close a hotspot that may be open.
+    var canCloseAgain: Bool { isClosingUnconfirmed && hotspot?.canClose == true }
     /// The card was asked to close its hotspot, but did not confirm it.
     private var isClosingUnconfirmed: Bool { hotspotEnd == .stillOpen || hotspotEnd == .unknown }
+
+    // MARK: The hotspot's login
+
+    /// While the user is asked whether to switch, nothing was done yet, and the login can
+    /// still be replaced.
+    private var loginLock: HotspotLoginLock? {
+        switch phase {
+        case .looking, .preparing, .joining, .connected, .confirmed, .closing, .restoring: return .switching
+        case .idle where !canOffer: return .switching // about to begin
+        case .idle, .enteringLogin, .confirming, .refused, .finished: break
+        }
+        return downloads?.isTransferring == true ? .transferring : nil
+    }
+
+    /// Whether the switch failed in a way that a wrong name or password would explain: the
+    /// hotspot was on, and the Mac never reached the card. koe does not see why.
+    public var mayLoginBeWrong: Bool {
+        guard case .finished(let report) = phase, let unreached else { return false }
+        return report.ending != .expired && login.isLoaded(for: unreached)
+    }
+
+    /// Whether `login` is that of the connected card.
+    public func hasLogin(of card: CardModel) -> Bool {
+        card.connectedCard.map { login.isLoaded(for: $0.serial) } ?? false
+    }
+
+    /// Whether the settings may read the login of the connected card. Not while a switch
+    /// shows or needs the one of another card.
+    public func canLoadLogin(of card: CardModel) -> Bool {
+        guard card.connectedCard != nil, !hasLogin(of: card) else { return false }
+        switch phase {
+        case .idle: return canOffer
+        case .finished: return true
+        default: return false
+        }
+    }
+
+    public func loadLogin(of card: CardModel) {
+        run {
+            guard self.canLoadLogin(of: card), let serial = card.connectedCard?.serial else { return }
+            await self.login.load(for: serial)
+        }
+    }
+
+    /// The settings have gone. A form in the window of the switch stays.
+    public func leaveLogin() {
+        login.conceal()
+        if !isPresented { login.endEditing() }
+    }
 
     // MARK: What the user and the transfer ask for
 
@@ -126,7 +192,7 @@ import Observation
 
     /// The user has entered the login and goes on.
     public func useLogin() {
-        guard phase == .enteringLogin, login.state == .ready else { return }
+        guard phase == .enteringLogin, login.isUsable else { return }
         phase = .idle
         goOnAfterLogin()
     }
@@ -159,6 +225,7 @@ import Observation
                 self.phase = .refused(refusal)
             } else if let found {
                 self.hotspot = hotspot
+                self.account = account
                 self.phase = .confirming(Self.notes(found))
             }
         }
@@ -166,10 +233,10 @@ import Observation
 
     /// The user agreed.
     public func start() {
-        guard case .confirming = phase, login.state == .ready, let hotspot else { return }
+        guard case .confirming = phase, login.isUsable, let hotspot, let account else { return }
         phase = .preparing
         run {
-            guard let ending = await self.cancellably({ await self.connect(hotspot) }) else { return } // nothing was changed
+            guard let ending = await self.cancellably({ await self.connect(hotspot, account: account) }) else { return } // nothing was changed
             self.ending = ending
             await self.closeHotspot()
             await self.checkRestored(within: Self.returnLimit)
@@ -242,7 +309,7 @@ import Observation
     // MARK: Joining
 
     /// `nil` if nothing was changed.
-    private func connect(_ hotspot: any CardHotspot) async -> SwitchEnding? {
+    private func connect(_ hotspot: any CardHotspot, account: String) async -> SwitchEnding? {
         let reading = await steadyReading(reads: Self.readsToStart, within: Self.recheckLimit) { _ in true }
         guard !Task.isCancelled else { reset(); return nil }
         guard let reading, Self.refusal(reading) == nil else {
@@ -264,6 +331,7 @@ import Observation
             return Task.isCancelled ? .cancelled : (error as? SwitchStopped)?.ending ?? .notOpened
         }
         guard !Task.isCancelled else { return .cancelled }
+        unreached = account
         phase = .joining(.waiting)
         let failure = await waitForCard(hotspot, from: reading)
         // The password has served its purpose, or is no longer needed.
@@ -271,6 +339,7 @@ import Observation
         login.conceal()
         guard !Task.isCancelled else { return .cancelled }
         if let failure { return failure }
+        unreached = nil
         phase = .connected
         await hotspot.use { [weak self] in
             if self?.phase == .connected { self?.phase = .confirmed }
@@ -382,7 +451,10 @@ import Observation
     private func closeHotspot() async {
         guard let hotspot else { return }
         phase = .closing
-        hotspotEnd = HotspotEnd(await hotspot.close())
+        let closure = await hotspot.close()
+        // Noted before the connection ends, which takes time: the user may quit meanwhile.
+        hotspotEnd = HotspotEnd(closure)
+        await hotspot.closed(closure)
         closings += 1
     }
 
@@ -450,10 +522,13 @@ import Observation
         afterLogin = nil
         dropOffer()
         hotspot = nil
+        account = nil
+        unreached = nil
         hotspotEnd = nil
         isHidden = false
         login.clearClipboard()
         login.conceal()
+        login.endEditing()
     }
 
     private func dropOffer() {

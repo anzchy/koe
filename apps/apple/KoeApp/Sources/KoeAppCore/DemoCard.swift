@@ -81,6 +81,8 @@ actor DemoRadio: BluetoothRadio {
     private(set) var requests: [DemoRequest] = []
     private var heldRequest: (@Sendable (DemoRequest) -> Bool)?
     private var held: (link: UUID, answer: CheckedContinuation<Void, Never>)?
+    private var holdsClosing = false
+    private var closings: [CheckedContinuation<Void, Never>] = []
     private var changeBefore: (@Sendable (DemoRequest, inout DemoRadioBehavior) -> Void)?
     private(set) var scans = 0
     private(set) var attempts = 0
@@ -118,8 +120,20 @@ actor DemoRadio: BluetoothRadio {
     func release() {
         held?.answer.resume()
         held = nil
+        holdsClosing = false
+        for closing in closings { closing.resume() }
+        closings = []
     }
-    fileprivate func closed(_ link: UUID) { if held?.link == link { release() } }
+    /// From now on connections take until `release` to end.
+    func holdClosing() { holdsClosing = true }
+    var isHoldingAClosing: Bool { !closings.isEmpty }
+    fileprivate func closed(_ link: UUID) async {
+        if let held, held.link == link {
+            held.answer.resume()
+            self.held = nil
+        }
+        if holdsClosing { await withCheckedContinuation { closings.append($0) } }
+    }
 
     /// Runs before each request is answered, also by this answer.
     func onRequest(_ change: (@Sendable (DemoRequest, inout DemoRadioBehavior) -> Void)?) { changeBefore = change }
@@ -273,14 +287,14 @@ private extension DemoTransfer {
 enum DemoCards {
     /// Key and transport configuration of the simulated card.
     static let sampleSecret = String(repeating: "0", count: 32)
-    static let connected = ConnectedCard(name: "Get-Demo", firmware: "0.2.5")
+    static let connected = ConnectedCard(name: "Get-Demo", firmware: "0.2.5", serial: "DEMO-CARD")
 
     @MainActor static func model(arguments: [String], copies: (any CardCopySource)?) -> CardModel? {
         guard arguments.contains(where: { $0 == "--demo" || $0.hasPrefix("--demo=") }) else { return nil }
         let option = "--card="
         let name = arguments.first { $0.hasPrefix(option) }.map { String($0.dropFirst(option.count)) } ?? "idle"
         let list = DemoLists.name(arguments)
-        var card = DemoCard(name: connected.name, prefix: 0xd0, serial: "DEMO-CARD", key: sampleSecret, transport: sampleSecret)
+        var card = DemoCard(name: connected.name, prefix: 0xd0, serial: connected.serial, key: sampleSecret, transport: sampleSecret)
         card.recordings = DemoLists.recordings(list)
         // KoeKit connects again for every five recordings.
         let radio = DemoRadio(cards: [card], delay: list == "many" ? .zero : .milliseconds(600))

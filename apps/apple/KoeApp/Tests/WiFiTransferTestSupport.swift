@@ -310,7 +310,8 @@ private final class Patience: Sendable {
         let pause: Pause = { _ in if !patience.isOver { try? await Task.sleep(for: .milliseconds(1)) } }
         let logins = HotspotLoginModel(store: store, pasteboard: StubPasteboard()) { try? await Task.sleep(for: $0) }
         // Longer than any test waits. Without pauses, as after `letGo`, it is over soon.
-        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000)
+        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000,
+                                     downloads: base.downloads)
     }
 
     // The time limit of the suite cancels only the test. The steps of the models run in tasks

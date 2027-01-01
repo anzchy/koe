@@ -72,6 +72,10 @@ struct NetworkSwitchView: View {
             if let note = report.ending.note { NetworkNote(text: note, isWarning: true) }
             // The strip with the same words is behind this sheet.
             if report.ending == .lastTime, let note = earlierDownload { NetworkNote(text: note, isWarning: true) }
+            if network.mayLoginBeWrong {
+                NetworkNote(text: "如果加入时提示密码不对，或者找不到这个热点，可能是存错了。可以在这里重新输入。", isWarning: false)
+                HotspotLoginView(login: network.login)
+            }
             SwitchReportView(report: report, recordings: recordings)
             if network.markerRemains {
                 NetworkNote(text: "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(Self.finishTitle(report))”。", isWarning: true)
@@ -118,17 +122,19 @@ struct NetworkSwitchView: View {
         case .idle, .closing: EmptyView()
         case .enteringLogin:
             cancel("取消")
-            if network.login.state == .ready { primary("继续", action: network.useLogin) }
+            if network.login.isUsable { primary("继续", action: network.useLogin) }
         case .looking, .preparing: cancel("取消")
         case .confirming:
             cancel("取消")
-            if network.login.state == .ready { primary("打开热点并切换", action: network.start) }
+            if network.login.isUsable { primary("打开热点并切换", action: network.start) }
         case .refused: primary("好", action: network.cancel)
         case .joining(let status):
             cancel("取消")
             primary("我已加入", action: network.checkNow).disabled(status == .checking)
         case .connected, .confirmed: cancel("停止传输")
         case .restoring: cancel("不再等待")
+        // The form has its own buttons, and the Return key belongs to it.
+        case .finished where network.login.isEditing && network.mayLoginBeWrong: EmptyView()
         case .finished(let report):
             if report.needsAttention {
                 Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction)
@@ -144,7 +150,8 @@ struct NetworkSwitchView: View {
     private static func finishTitle(_ report: SwitchReport) -> String { report.needsAttention ? "已处理好，结束" : "完成" }
 
     private func cancel(_ title: String) -> some View {
-        Button(title, action: network.cancel).keyboardShortcut(.cancelAction)
+        // While the login is entered again, the Escape key only ends that.
+        Button(title, action: network.cancel).keyboardShortcut(network.login.isEditing ? nil : .cancelAction)
     }
 
     private func primary(_ title: String, action: @escaping () -> Void) -> some View {

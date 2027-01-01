@@ -261,7 +261,7 @@ import Observation
                 throw ConnectionIssue.identityChanged
             }
             self.attempt = nil
-            phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion))
+            phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion, serial: serial))
             list.begin(with: access)
             watch(access)
             if attempt.typed != nil, let marker = card.marker {

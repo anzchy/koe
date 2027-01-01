@@ -14,6 +14,8 @@ public enum CardPhase: Equatable, Sendable {
 public struct ConnectedCard: Equatable, Sendable {
     public let name: String
     public let firmware: String
+    /// Verified by the card. It finds the card's hotspot login, and is never shown.
+    let serial: String
 }
 
 public enum TransportState: Equatable, Sendable { case unknown, missing, ready }

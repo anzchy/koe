@@ -225,6 +225,20 @@ extension HotspotLoginNotice {
         switch self {
         case .copied: "密码已拷贝，1 分钟后从剪贴板清除。"
         case .notSaved: "没有保存。请确认登录钥匙串已解锁，再试一次。"
+        case .replaced: "已换成新的热点名称和密码。"
+        case .notReplaced: "没有保存，原来的热点名称和密码没有改动。请确认登录钥匙串已解锁，再试一次。"
+        case .kept: "原来保存的热点名称和密码没有改动。"
+        }
+    }
+
+    public var isWarning: Bool { self == .notSaved || self == .notReplaced }
+}
+
+extension HotspotLoginLock {
+    public var text: String {
+        switch self {
+        case .switching: "正在切换网络，现在不能修改热点名称和密码。如果密码不对，请先取消这次切换，结束后再重新输入。"
+        case .transferring: "正在下载，现在不能修改热点名称和密码。下载暂停或结束后就可以。"
         }
     }
 }

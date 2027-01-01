@@ -1,24 +1,36 @@
 import KoeAppCore
 import SwiftUI
 
-/// The hotspot's name and password for the Wi-Fi menu, or the form to enter them once.
+/// The hotspot's name and password for the Wi-Fi menu, or the form to enter them. Used where
+/// the network is switched, and in the settings.
 struct HotspotLoginView: View {
     let login: HotspotLoginModel
+    /// Without a stored login the form is shown at once. The settings show a button instead.
+    var asksAtOnce = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: KoeTokens.Spacing.sm) {
             switch login.state {
             case .unknown: EmptyView()
-            case .missing: HotspotLoginForm(login: login)
+            case .missing:
+                if asksAtOnce || login.isEditing {
+                    HotspotLoginForm(login: login, canCancel: login.isEditing)
+                } else {
+                    LabeledContent("还没有保存") { editButton("输入…", label: "输入热点名称和密码") }
+                }
             case .unreadable:
                 Text("读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。").foregroundStyle(KoeTokens.Palette.errorText.color)
                 Button("重试", action: login.reload)
-            case .ready: stored
+            case .ready:
+                if login.isEditing { HotspotLoginForm(login: login, canCancel: true) } else { stored }
+            }
+            if let lock = login.lock, login.state == .ready || login.state == .missing {
+                Text(lock.text).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
             }
             if let notice = login.notice {
                 Text(notice.text)
                     .font(KoeFont.listSubtitle)
-                    .foregroundStyle(notice == .notSaved ? KoeTokens.Palette.errorText.color : KoeTokens.Palette.textSecondary.color)
+                    .foregroundStyle(notice.isWarning ? KoeTokens.Palette.errorText.color : KoeTokens.Palette.textSecondary.color)
             }
         }
         .font(KoeFont.body)
@@ -36,36 +48,62 @@ struct HotspotLoginView: View {
                 .accessibilityLabel(login.isRevealed ? login.shownPhrase : "已隐藏")
         }
         HStack(spacing: KoeTokens.Spacing.sm) {
+            Label("已保存", systemImage: "checkmark.circle.fill")
+                .font(KoeFont.listSubtitle)
+                .foregroundStyle(KoeTokens.Palette.successText.color)
+                .accessibilityLabel("热点名称和密码已保存")
             Spacer()
             Button(login.isRevealed ? "隐藏" : "显示", action: login.toggleReveal)
                 .accessibilityLabel(login.isRevealed ? "隐藏热点密码" : "显示热点密码")
             Button("拷贝密码", action: login.copyPhrase)
+            editButton("重新输入…", label: "重新输入热点名称和密码")
         }
+    }
+
+    private func editButton(_ title: String, label: String) -> some View {
+        Button(title, action: login.edit)
+            .accessibilityLabel(label)
+            .accessibilityHint(login.lock?.text ?? "")
+            .disabled(login.lock != nil)
     }
 }
 
 /// The entries live only in this view, and are cleared once accepted or when it goes away.
 private struct HotspotLoginForm: View {
     let login: HotspotLoginModel
+    let canCancel: Bool
     @State private var name = ""
     @State private var phrase = ""
     @State private var problem: HotspotLoginProblem?
     @FocusState private var isNameFocused: Bool
 
     var body: some View {
-        Text("请输入录音卡热点的名称和密码。只需输入一次，只存入本机钥匙串。").foregroundStyle(.secondary)
+        Text(login.state == .ready ? "请重新输入这张录音卡热点的名称和密码。存入钥匙串后才会替换原来的。"
+                                   : "请输入录音卡热点的名称和密码。只需输入一次，只存入本机钥匙串。")
+            .foregroundStyle(.secondary)
         TextField("热点名称", text: $name)
             .focused($isNameFocused)
-            .onAppear { isNameFocused = true }
+            .onAppear {
+                name = login.name ?? "" // shown anyway, and often right
+                isNameFocused = true
+            }
         SecureField("热点密码", text: $phrase).onSubmit(save)
         if let problem {
             Label(problem.text, systemImage: "exclamationmark.triangle.fill")
                 .font(KoeFont.listSubtitle)
                 .foregroundStyle(KoeTokens.Palette.errorText.color)
         }
-        HStack {
+        HStack(spacing: KoeTokens.Spacing.sm) {
             Spacer()
-            Button("存入钥匙串", action: save).buttonStyle(KoePrimaryButtonStyle())
+            if canCancel {
+                Button("不改了", action: login.cancelEditing)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel("不修改热点名称和密码")
+                    .disabled(login.isSaving)
+            }
+            Button("存入钥匙串", action: save)
+                .buttonStyle(KoePrimaryButtonStyle())
+                .disabled(login.isSaving || login.lock != nil)
         }
         .onDisappear {
             name = ""

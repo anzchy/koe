@@ -53,7 +53,7 @@ import Testing
     @Test func keyIsSavedAfterAuthenticationAndUsedNextTime() async throws {
         let fixture = await CardFixture()
         await fixture.pair()
-        #expect(fixture.model.connectedCard == ConnectedCard(name: "Get-Synthetic", firmware: "0.2.5"))
+        #expect(fixture.model.connectedCard == ConnectedCard(name: "Get-Synthetic", firmware: "0.2.5", serial: "SYNTHETIC-01"))
         #expect(fixture.model.notice == .keySaved)
         #expect(try await fixture.savedKey() == Synthetic.key)
         fixture.model.disconnect()

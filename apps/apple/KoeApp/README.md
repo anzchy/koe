@@ -74,7 +74,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 已暂停：`check-failed`、`not-answered`、`failed`、`bad-content`、`list-changed`、`other-card`、`no-space`、`not-writable`、`storage`、
   `not-published`、`not-registered`（已保存待登记）、`cleanup-unfinished`（已入库，本机收尾没完成）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
 - Wi-Fi 快传：`wifi-approving`、`wifi-switching`、`wifi-requesting`、`wifi-receiving`、`wifi-closing`、`wifi-confirming`、`wifi-not-used`、
-  `wifi-stopped`、`wifi-expired`、`hotspot-lost`、`not-the-card`、`hotspot-open`、`wifi-unpublished`、`use-bluetooth`（改用蓝牙前的确认）。
+  `wifi-stopped`、`wifi-expired`、`hotspot-lost`、`not-the-card`、`hotspot-open`、`hotspot-not-closable`（热点没确认关闭，koe 也不能再请卡关闭）、`wifi-unpublished`、`use-bluetooth`（改用蓝牙前的确认）。
 - 已结束：`completed`、`partial`、`cancelled`、`not-started`、`start-check-failed`、`library-changed`、`library-unavailable`。
 - 上次运行留下的：`interrupted`（中断）、`recovered`（已补登记）。
 
@@ -85,6 +85,8 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 过程：`login`（先录入热点名称和密码）、`looking`、`confirm`、`notes`、`similar-confirm`、`import`、`unreadable`、`preparing`、`joining`、`wifi-off`、`no-address`、
   `similar`、`cannot-tell`、`checking`、`refused`、`timed-out`、`no-wifi-route`、`denied`、`unreachable`、`connected`（可能已连上）、
   `card-confirmed`（已确认是录音卡）、`closing`、`restoring`。
+- 重新输入热点名称和密码：`login-again`（正在输入）、`login-kept`（取消）、`login-replaced`（已替换）、`login-not-replaced`（没能保存）。没有连上录音卡的提示看 `not-joined`。
+- 设置里的同一入口：用 `--demo=connect --card=connected` 启动后按 ⌘,。加 `--network=no-login` 看没有保存过，加 `--download=receiving` 看下载中不能修改。
 - 没有开始：`no-adapter`、`several`、`unsettled`、`not-recorded`。
 - 结果：`likely`、`confirmed`、`different`、`on-card`、`not-connected`、`no-ipv4`、`wifi-still-off`、`wifi-still-on`、`unknown`、`offline`、
   `cancelled`、`not-opened`、`not-joined`、`expired`（核对已过期）、`hotspot-lost`（热点提前关闭）、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
@@ -145,7 +147,8 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 - **不会自己改用蓝牙。** 用户点“改用蓝牙下载…”并再次确认后才开始。取消后不保留这个意图。已入库的不重传。
 - **检查网络恢复期间不能开始蓝牙下载。** 蓝牙本身不依赖 Mac 的网络，但卡的连接要等热点关闭才空出来，这时用户也可能要处理网络。有了结果就可以开始，网络没恢复也行。
 - **热点没有确认关闭时** 停下，保留连接。连接还在时，在切换结果里“重新检查”会再请卡关闭一次；也可以放弃这条连接，直接核对原件。
-  放弃、结束下载或蓝牙断开之后，koe 不能再请卡关闭，只提示热点可能还开着，请用户自己确认。
+  放弃、结束下载或蓝牙断开之后，或者用户已经点了“已处理好，结束”，koe 不能再请卡关闭，只提示热点可能还开着，请用户自己确认。
+- **“热点可能还开着”只有录音卡确认关闭后才清除。** 用户点“已处理好，结束”不算确认，所以下一批核对原件时可能还会这样提示。
 - **收完但没有入库的文件** 显示“已收完、待核对”，保留在本机，不自动发布。已入库、没登记的只在本机补登记。
 - **每一步都有时限。** 蓝牙写入一直不返回时，5 秒后按“可能已发送”处理，不说成没发送；热点没有确认关闭就如实说明。
 - **取消和退出** 先停止传输，再关热点，再结束队列，最后关库。这期间不主动断开蓝牙，因为只有它能关热点。
@@ -174,7 +177,14 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
   确认网络恢复、并且确认卡热点已关闭，或用户点“完成”“已处理好，结束”后才清除；“很可能已恢复”不算确认，重启后也不知道热点是否关闭。
 - **没有结束时退出** 会先询问。提示按当时的状态说明会做什么：正在进行的步骤会停止并请录音卡关闭热点；
   热点没有确认关闭、连接也还在时再请求一次；连接已经放弃或断开，或者是上次遗留的切换，都请用户自己确认。标记都会保留。此时关闭窗口不会退出 App。
+  录音卡已确认关闭、koe 还在断开蓝牙时，也按“已经关闭”提示。
 - **热点名称和密码** 由用户输入一次，按录音卡存入钥匙串。名称直接显示，因为要在 Wi-Fi 菜单里找它；密码默认遮住。
+- **重新输入热点名称和密码** 在切换前的确认页、没有连上录音卡的结果页，和“设置 > 录音卡 > 当前录音卡的热点”里。规则都在 `HotspotLoginModel`，设置和快传共用同一份：
+  - 钥匙串接受之后才替换。取消或保存失败时原来的不变，并说明没有改动。只写当前这张卡的条目。
+  - 替换后，剪贴板里还没清除的旧密码立即清除。
+  - 正在切换网络或下载时不能修改，页面说明原因。确认页还没有开始切换，可以修改；下载暂停时也可以。表单开着或钥匙串还没答复时，不能开始切换。
+  - 在确认页重新输入，时间算在核对清单的 2 分钟有效期内。
+- **热点打开后 Mac 一直没有连上录音卡** 时，结果页提示可能是名称或密码存错了，并可以直接重新输入。koe 看不到系统提示的密码错误，所以不断定原因，也不清除已保存的内容。核对过期时不提示。
 - **拷贝的密码** 1 分钟后、连上录音卡后、切换结束或正常退出时从剪贴板清除；用户又拷贝了别的内容就不动。剪贴板对所有 App 可见，所以不长期保留。
   它不会传到用户的其他设备，并带有剪贴板工具约定的“保密”标记。强制退出时来不及清除。
 

@@ -101,6 +101,15 @@ import Testing
         }
     }
 
+    @Test func openHotspotIsClosedAgainOnlyIfThatIsPossible() {
+        func note(_ canClose: Bool) -> String {
+            text.note(.paused(.hotspotNotClosed), saved: 1, unregistered: 0, total: 1, canCloseHotspot: canClose)
+        }
+        #expect(note(true).contains("再请录音卡关闭") && !note(true).contains("无法关闭"))
+        #expect(!note(false).contains("重新检查") && note(false).contains("无法关闭") && note(false).contains("请自己确认"))
+        for canClose in [true, false] { #expect(note(canClose).contains("可能还开着")) }
+    }
+
     @Test func expiredCheckIsNotAnInterruption() {
         #expect(!DownloadProblem.approvalExpired.title.contains("中断"))
         #expect(DownloadProblem.approvalExpired.note.contains("重新核对"))
@@ -244,6 +253,11 @@ private final class TestClock: @unchecked Sendable {
         #expect(model.isConfirmingBluetooth && !model.remainingItems.isEmpty)
         model.confirmBluetooth()
         #expect(model.phase == .running(.receiving) && !model.isConfirmingBluetooth)
+    }
+
+    @Test func bothNotesAboutAnOpenHotspotCanBeLookedAt() throws {
+        let open = try downloads("hotspot-open"), gone = try downloads("hotspot-not-closable")
+        #expect(open.phase == gone.phase && open.canCloseHotspot && !gone.canCloseHotspot)
     }
 
     @Test func everyStepCanBeLookedAt() throws {
