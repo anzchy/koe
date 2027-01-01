@@ -1,0 +1,35 @@
+# Ticket 69 · 本机录音库列表：验证摘要
+
+## 结论
+
+离线验收已通过本机测试。执行源码 `37cde57`。此后的提交只增加本文。
+
+- App 测试 58 项全部通过。Koe 的 Release、Debug 构建和 KoeProbe 构建通过，Release 包里没有演示内容。
+- 1000 条录音（真实 SQLite）：打开并读取约 0.02 秒，再次读取约 0.01 秒，单次运行。
+- 环境是 macOS 27.0.1、Swift 6.4.4，不代替目标 macOS 26 CI。
+
+## 失败对照
+
+逐个改坏实现后运行对应测试，9 项全部按预期失败：
+
+| 改坏的规则 | 失败的测试 |
+|---|---|
+| 没有记录但文件夹已存在，仍然新建 | `libraryWithoutASavedLocationIsNotTakenForAFirstStart` |
+| 读不出的记录当成首次启动 | `unreadableLocationIsNotTakenForAFirstStart` 等 3 个 |
+| 原库缺失时重新建库 | `missingLibraryIsNeverReplacedByAnEmptyOne` 等 2 个 |
+| 忽略建库后未确认的状态 | `libraryCreatedWithoutConfirmationIsOpenedAgainNotReplaced` 等 2 个 |
+| 损坏报告成没有权限 | `damagedLibraryIsNotAnEmptyOne` |
+| 允许覆盖已有的位置记录 | `aSavedLocationIsNeverOverwrittenByASecondFirstStart` |
+| 文件缺失显示为正常 | `listedFactsAndFileStatesComeFromTheLibrary` 等 2 个 |
+| 较早的读取覆盖较新的结果 | `olderReadDoesNotReplaceANewerOne` |
+| 演示模式打开真实录音库 | `demoCreatesNothing` |
+
+## 已知限制
+
+- 录音没有时长信息，列表显示大小。
+- “没有权限”和“空间不足”合用一页说明，因为 KoeKit 返回同一个结果。
+- 位置记录丢失或数据库损坏时，用户还不能在界面里自己恢复，由 #83 处理。
+
+## 未验证
+
+需要人工查看：1000 行滚动、浅色与深色、1120 × 720 与 1020 × 560、键盘、VoiceOver，以及 ⌘Q 退出。
