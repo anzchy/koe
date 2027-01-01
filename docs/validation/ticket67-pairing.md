@@ -2,17 +2,17 @@
 
 ## 结论
 
-离线验收已通过本机测试。功能源码 `f86d23b`，测试修正后的执行源码见提交记录，叠在待合入的 #66、#78 上。
+离线验收已通过本机测试。执行源码 `9f802a5`，此后只改本文，叠在待合入的 #66、#78 上。
 
-- App 50 个测试方法全部通过，其中新增的连接测试使用模拟录音卡和内存存储，不碰真实蓝牙或钥匙串。
-- Koe Release、Koe Debug、KoeProbe 构建通过；Release 包中没有演示内容。
+- App 67 个测试方法全部通过，其中新增的连接测试使用模拟录音卡和内存存储，不碰真实蓝牙或钥匙串。
+- Koe Release、Koe Debug、KoeProbe 构建通过；Release 包中没有演示内容，也没有钥匙串实测入口。
 - Python 688 项、设计值检查和 Swift 凭据检查通过。
 - Faber 静态检查通过，运行时未测。唯一一条 `macos.layout.tokens` 指向自动生成的 `KoeTokens.swift`，是已知误报。
 - 环境是 macOS 27.0.1、Swift 6.4.4，不代替目标 macOS 26 CI。
 
 ## 失败对照
 
-逐个改坏实现后运行连接测试，10 项全部按预期失败：
+逐个改坏实现后运行连接测试，24 项全部按预期失败：
 
 | 改坏的规则 | 失败的测试 |
 |---|---|
@@ -26,6 +26,17 @@
 | 镜像泄露内容 | `secretsNeverPrintThemselves` |
 | 密钥类型不脱敏 | `secretsNeverPrintThemselves` 等 2 个 |
 | 部分演示参数使用真卡 | `demoNeverUsesTheRealCard` |
+| 断开后连接另一张卡时不重新扫描 | `anotherCardCanBeConnectedAfterAnUnexpectedDisconnect` |
+| 重连同一张卡也重新扫描 | `unexpectedDisconnectIsReportedAndCanBeReconnected` |
+| 处理已结束连接的迟到事件 | `lateLossOfAnEndedConnectionIsIgnored` 等 2 个 |
+| 重新扫描后仍用旧结果中的卡，或找不到时保留旧列表（2 项） | `cardThatHasLeftIsNotFoundInTheNewScan` |
+| 扫描中断给出没有作用的按钮 | `interruptedScanCanBeStartedAgain` 等 |
+| 卡自身信息矛盾说成“与保存的不一致” | `onlyAComparedSerialIsCalledDifferentFromTheSavedOne` 等 |
+| 断开后保留未保存的密钥（2 项） | `unsavedKeyIsForgottenWithItsConnection` |
+| “重试保存”跟随提示而不是密钥 | `anotherNoticeDoesNotHideTheUnsavedKey` |
+| 取消后导入或读取仍改状态（2 项） | `importThatEndsAfterDisconnectingDoesNotReplaceTheNotice`、`readThatEndsAfterCancellingDoesNotChangeThePhase` |
+| 读完已保存的内容前就接受导入 | `transportIsNotImportedBeforeTheSavedValuesWereRead` |
+| 钥匙串恢复后回到起始页 | `keychainThatFailsWhileConnectingCanBeReadAgain` |
 
 ## 已知限制
 
