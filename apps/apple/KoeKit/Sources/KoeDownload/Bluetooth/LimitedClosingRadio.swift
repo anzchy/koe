@@ -23,8 +23,10 @@ public final class LimitedClosingRadio: BluetoothRadio {
     /// itself, so that it counts only if that did not help either. Tests give a `wait`, which
     /// returns when the limit is over.
     ///
-    /// The real wait is not a closure here: built with Swift 6.3.3, a default argument that
-    /// sleeps on `ContinuousClock` ended the process when it was cancelled.
+    /// Without a `wait` this uses the clock of the other card deadlines. Do not put the real
+    /// wait into a default argument: built with Swift 6.3.3, that ended the test process
+    /// ("freed pointer was not the last allocation") when the wait was cancelled. Why is not
+    /// known; small programs with the same code did not show it.
     public init(_ base: any BluetoothRadio, limit: Duration = .seconds(10),
                 wait: (@Sendable (Duration) async throws -> Void)? = nil) {
         self.base = base; self.limit = limit
