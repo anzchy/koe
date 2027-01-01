@@ -46,8 +46,9 @@ struct MainView: View {
         .task { network.load() }
     }
 
-    // The model alone decides when the sheet goes away.
-    private var isSwitching: Binding<Bool> { Binding { network.isPresented } set: { _ in } }
+    // The model alone decides when the sheet goes away. One sheet at a time: it waits
+    // while a title is being edited, so that no typing is lost.
+    private var isSwitching: Binding<Bool> { Binding { network.isPresented && model.library.renaming == nil } set: { _ in } }
 
     private var hasNotice: Binding<Bool> {
         Binding { model.library.notice != nil } set: { if !$0 { model.library.notice = nil } }
