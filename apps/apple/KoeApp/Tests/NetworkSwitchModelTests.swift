@@ -179,6 +179,19 @@ import Testing
         #expect(earlier.report?.ending == .lastTime && !earlier.model.mayLoginBeWrong)
     }
 
+    /// The Mac had reached the card, so the login was right.
+    @Test func loginIsNotBlamedWhenTheTransferIsCancelled() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot()
+        await hotspot.gate(.use).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.gate(.use).arrival()
+        fixture.model.cancel()
+        await hotspot.gate(.use).open()
+        await fixture.settle()
+        #expect(fixture.report?.ending == .cancelled && !fixture.model.mayLoginBeWrong)
+    }
+
     // The settings and the switch share one login, and the switch goes first.
     @Test func settingsShowOnlyTheLoginOfTheConnectedCard() async {
         let fixture = SwitchFixture(joinLimit: 3), model = fixture.model
