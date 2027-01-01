@@ -19,6 +19,7 @@ enum DemoContent {
 
     static func library(arguments: [String]) -> DemoLibrary? {
         guard let page = page(arguments) else { return nil }
+        if DemoLists.name(arguments) == "unavailable" { return DemoLibrary(.problem(.inUse)) }
         if let problem = problems[page] { return DemoLibrary(.problem(problem)) }
         switch page {
         case "library", "playing", "paused", "file-missing", "undecodable": return DemoLibrary(.recordings(recordings))

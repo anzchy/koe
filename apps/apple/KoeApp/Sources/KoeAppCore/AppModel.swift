@@ -8,6 +8,8 @@ import Observation
     public let player: PlayerModel
     public let isDemo: Bool
     private var settingsRequested: Bool
+    /// The same library, asked what was downloaded from a card.
+    @ObservationIgnored private(set) var cardCopies: (any CardCopySource)?
     /// Demo mode only: play as soon as the chosen recording is shown.
     private var playsFirstSelection = false
 
@@ -19,12 +21,15 @@ import Observation
             let player = PlayerModel(files: { DemoContent.file(of: $0) }, engine: DemoPlaybackEngine(), controls: nil,
                                      positions: first.map { [$0.selection: $0.position] } ?? [:])
             self.init(.from(arguments: arguments), library: demo, player: player)
+            cardCopies = demo
             self.library.selection = first?.selection
             playsFirstSelection = first?.plays ?? false
             return
         }
         #endif
-        self.init(.from(arguments: arguments), library: LibraryAccess(place: place), controls: SystemMediaControls())
+        let library = LibraryAccess(place: place)
+        self.init(.from(arguments: arguments), library: library, controls: SystemMediaControls())
+        cardCopies = library
     }
 
     convenience init(_ start: AppStart, library: any LibrarySource, engine: any PlaybackEngine = AudioFileEngine(),

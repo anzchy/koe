@@ -10,6 +10,7 @@ let package = Package(
     dependencies: [.package(path: "../KoeKit")],
     targets: [
         .target(name: "KoeAppCore", dependencies: [
+            .product(name: "KoeProtocol", package: "KoeKit"),
             .product(name: "KoeSession", package: "KoeKit"),
             .product(name: "KoeDownload", package: "KoeKit"),
             .product(name: "KoeTransport", package: "KoeKit"),
