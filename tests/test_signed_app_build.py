@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -30,6 +31,12 @@ case "$*" in
   *--sign*) exit "${FAKE_SIGN_EXIT:-0}";;
 esac
 '''
+# Only where the system has none (Linux CI); a Mac runs its own.
+PLUTIL = '''#!/bin/bash
+[[ $# -eq 5 && "$1 $2 $3" == "-replace CFBundleVersion -string" && -f $5 ]] || exit 1
+echo "build number $4" >> "$5"
+'''
+SYSTEM_PATH = '/usr/bin:/bin'
 
 
 class SignedBuildTests(unittest.TestCase):
@@ -47,12 +54,15 @@ class SignedBuildTests(unittest.TestCase):
                 (repo / 'apps/apple/KoeApp/.signing.local').write_text(local)
             tools = temp / 'bin'
             tools.mkdir()
-            for name, text in (('xcodegen', XCODEGEN), ('xcodebuild', XCODEBUILD), ('codesign', CODESIGN)):
+            stand_ins = {'xcodegen': XCODEGEN, 'xcodebuild': XCODEBUILD, 'codesign': CODESIGN}
+            if shutil.which('plutil', path=SYSTEM_PATH) is None:
+                stand_ins['plutil'] = PLUTIL
+            for name, text in stand_ins.items():
                 (tools / name).write_text(text)
                 (tools / name).chmod(0o755)
             log = temp / 'log'
             log.touch()
-            environment = {'PATH': f'{tools}:/usr/bin:/bin', 'HOME': str(temp), 'FAKE_LOG': str(log), 'FAKE_IDENTITY': IDENTITY,
+            environment = {'PATH': f'{tools}:{SYSTEM_PATH}', 'HOME': str(temp), 'FAKE_LOG': str(log), 'FAKE_IDENTITY': IDENTITY,
                            'FAKE_PLIST': str(ROOT / 'apps/apple/KoeApp/Info.plist'), 'FAKE_TEAM': team, 'FAKE_SIGN_EXIT': sign_exit}
             if identity is not None:
                 environment['KOE_SIGN_IDENTITY'] = identity
@@ -92,9 +102,11 @@ class SignedBuildTests(unittest.TestCase):
     def test_a_failed_or_unstable_signature_is_an_error(self):
         code, output, _ = self.run_script(identity=IDENTITY, sign_exit='1')
         self.assertEqual(code, 1)
+        self.assertIn('FAIL: signing.', output)
         self.assertNotIn(IDENTITY, output)
         code, output, _ = self.run_script(identity=IDENTITY, team='not set')
         self.assertEqual(code, 1)
+        self.assertIn('no developer team', output)
         self.assertNotIn(IDENTITY, output)
 
 
