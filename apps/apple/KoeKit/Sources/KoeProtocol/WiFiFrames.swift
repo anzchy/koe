@@ -20,9 +20,15 @@ public struct WiFiFrameDecoder: Sendable {
 
     // Holds at most one header plus one checked body, whatever the card declares.
     public mutating func append(_ bytes: Data) throws -> [WiFiFrame] {
+        var frames: [WiFiFrame] = []
+        try append(bytes) { frames.append($0) }
+        return frames
+    }
+    // Hands over each frame as soon as it is whole, so bad bytes later in the same
+    // read cannot hide the good frames before them.
+    public mutating func append(_ bytes: Data, each: (WiFiFrame) throws -> Void) throws {
         if let failure { throw failure }
         do {
-            var frames: [WiFiFrame] = []
             var rest = bytes[...]
             while !rest.isEmpty {
                 let part = rest.prefix(Self.headerBytes + (header?.length ?? 0) - buffer.count)
@@ -34,15 +40,16 @@ public struct WiFiFrameDecoder: Sendable {
                     header = try Self.parse(buffer)
                 }
                 guard let header, buffer.count == Self.headerBytes + header.length else { continue }
+                let frame: WiFiFrame
                 switch header.kind {
-                case .size: frames.append(.size(Self.word(buffer, 16)))
-                case .data: frames.append(.data(Data(buffer[Self.headerBytes...])))
-                case .done: frames.append(.done)
+                case .size: frame = .size(Self.word(buffer, 16))
+                case .data: frame = .data(Data(buffer[Self.headerBytes...]))
+                case .done: frame = .done
                 }
                 self.header = nil
                 buffer.removeAll(keepingCapacity: true)
+                try each(frame)
             }
-            return frames
         } catch let error as ProtocolFailure {
             failure = error
             throw error

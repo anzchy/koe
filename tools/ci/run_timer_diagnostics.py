@@ -48,7 +48,7 @@ STAGES = ('sleepEntered', 'sleepReturned', 'sleepCancelled', 'clockRead', 'endEn
 STEPS = ('firstReportSeen', 'verifierHeld', 'operationThrew', 'operationFinished')
 ERRORS = ('none', 'invalidSize', 'invalidTransfer', 'invalidOgg', 'missingCompletion', 'stalled', 'completionTimeout',
           'storageFailure', 'cancelled', 'staleAttempt', 'sendUnconfirmed', 'reselectRequired', 'stateUnknown', 'busy',
-          'invalidOrder', 'watchdog', 'cancellation', 'otherError')
+          'invalidOrder', 'unexpectedReply', 'watchdog', 'cancellation', 'otherError')
 ORIGINAL_STAGES = ('timerNotAtClock', 'sleeping', 'awakened', 'deadlineRead', 'failureRecorded', 'cleanupEntered', 'cleanupReturned', 'reportPublished')
 ORIGINAL_TIMES = ('waitStarted', 'waitEnded', 'lastPoll', *ORIGINAL_STAGES[1:])
 EXECUTOR_VIEWS = ('NOT_APPLICABLE', 'POOL_WIDE_DELAY', 'POOL_RESPONSIVE', 'UNRESOLVED')
