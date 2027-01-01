@@ -38,9 +38,11 @@ import Observation
     @ObservationIgnored private var before = OriginalWiFi(kind: .unclear)
     @ObservationIgnored private var ending = SwitchEnding.lastTime
     @ObservationIgnored private var hotspotEnd: HotspotEnd?
+    /// How many times the card was asked to close its hotspot and the asking has ended.
+    @ObservationIgnored private var closings = 0
     @ObservationIgnored private var hasReadMarker = false
     @ObservationIgnored private var wantsCheck = false
-    @ObservationIgnored private var isQuitting = false
+    @ObservationIgnored private(set) var isQuitting = false
     /// Everything happens in this chain, one step after the other.
     @ObservationIgnored private var work: Task<Void, Never>?
     /// Cancels the running part of `work` that the user may cancel. What has to follow is
@@ -146,6 +148,7 @@ import Observation
     public func recheck() {
         guard case .finished = phase else { return }
         phase = .restoring
+        markerRemains = false
         run {
             if self.isClosingUnconfirmed { await self.closeHotspot() }
             await self.checkRestored(within: Self.recheckLimit)
@@ -166,15 +169,16 @@ import Observation
     public func show() { isHidden = false }
 
     /// Ends the transfer and asks the hotspot to close, without waiting for the network. A
-    /// closing that was not confirmed before is asked for once more.
+    /// closing that was not confirmed before is asked for once more, unless a running step
+    /// just did so.
     /// The marker stays, so the next start checks again.
     public func endForQuit() async {
-        let wasUnconfirmed = isClosingUnconfirmed
+        let wasUnconfirmed = isClosingUnconfirmed, closingsBefore = closings
         isQuitting = true
         login.clearClipboard()
         stopStep()
         await work?.value
-        if wasUnconfirmed, isClosingUnconfirmed { await closeHotspot() }
+        if wasUnconfirmed, isClosingUnconfirmed, closings == closingsBefore { await closeHotspot() }
     }
 
     // MARK: Joining
@@ -304,6 +308,7 @@ import Observation
         guard let hotspot else { return }
         phase = .closing
         hotspotEnd = HotspotEnd(await hotspot.close())
+        closings += 1
     }
 
     /// Only watches. What the system or the user does in the meantime is reported as it is.
@@ -319,8 +324,10 @@ import Observation
         let left = judgement?.left ?? .unknown, original = judgement?.original ?? .unknown
         var internet = InternetAnswer.unknown // on the card's hotspot the system's view means nothing
         if left == .yes { internet = await reader.systemReportsNetwork() ? .reported : .unavailable }
-        if original == .confirmed { _ = await clearMarker() }
-        phase = .finished(SwitchReport(ending: ending, hotspot: hotspotEnd, left: left, original: original, internet: internet))
+        let report = SwitchReport(ending: ending, hotspot: hotspotEnd, left: left, original: original, internet: internet)
+        // The network alone is not enough: the card's hotspot may still be open.
+        if original == .confirmed, !report.needsAttention { _ = await clearMarker() }
+        phase = .finished(report)
         isCancelWanted = false // came too late for this check, and must not stop the next one
     }
 
