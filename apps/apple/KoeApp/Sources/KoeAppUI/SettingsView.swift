@@ -1,6 +1,9 @@
+import KoeAppCore
 import SwiftUI
 
 struct SettingsView: View {
+    let card: CardModel
+
     var body: some View {
         TabView {
             Tab("通用", systemImage: "gearshape") {
@@ -13,9 +16,7 @@ struct SettingsView: View {
                 }
             }
             Tab("录音卡", systemImage: "sensor.tag.radiowaves.forward") {
-                Form {
-                    LabeledContent("录音卡", value: "还没有添加")
-                }
+                CardSettingsView(card: card)
             }
             Tab("关于", systemImage: "info.circle") {
                 Form {

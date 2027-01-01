@@ -162,6 +162,8 @@ public protocol BluetoothConnection: Sendable {
     // Called only after the command has actually been submitted by this
     // transport, never for preflight/authentication/not-sent failures.
     func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart
+    // Reserves this authenticated connection for hotspot control until close().
+    func hotspotLink() async throws -> any HotspotLink
     func notices() async -> AsyncStream<BluetoothNotice>
     func close() async
 }
@@ -169,6 +171,7 @@ public extension BluetoothConnection {
     // Compatibility does NOT invent a marker for an old implementation.
     func download(_ request: BluetoothDownloadRequest, onSubmitted: @escaping @Sendable (ContinuousClock.Instant) async -> Void) async throws -> BluetoothDownloadStart { try await download(request) }
     func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart { throw TransportFailure.forbiddenCommand }
+    func hotspotLink() async throws -> any HotspotLink { throw TransportFailure.forbiddenCommand }
 }
 public protocol BluetoothRadio: Sendable {
     func availability() async -> BluetoothAvailability
@@ -210,6 +213,12 @@ struct BluetoothControlReceiver: Sendable {
         usedWindow = true
         return BluetoothDownloadReceiver(request: request, decoder: decoder, pushFrames: frameCount, pushBodyBytes: bodyCount)
     }
+    mutating func takeHotspot() throws -> BluetoothHotspotReceiver {
+        if let failure { throw failure }
+        guard !usedWindow, command == nil else { throw BluetoothFailure.busy }
+        usedWindow = true
+        return BluetoothHotspotReceiver(generation: generation, decoder: decoder)
+    }
     mutating func append(_ packet: BluetoothPacket) throws {
         if let failure { throw failure }
         do {
@@ -240,6 +249,26 @@ struct BluetoothControlReceiver: Sendable {
     }
 }
 
+// A hotspot connection stays open for a whole batch, so it stores nothing and has
+// no cumulative budget. Only an exact one-byte 0/1 body is a hotspot answer.
+// Other valid frames are ignored: dropping the connection over an unrelated
+// notice would also lose the only way to switch the hotspot off.
+struct BluetoothHotspotReceiver: Sendable {
+    private let generation: UUID
+    private var decoder: FrameDecoder
+    private var submission: UUID?
+    init(generation: UUID, decoder: FrameDecoder) { self.generation = generation; self.decoder = decoder }
+    mutating func submitted(_ id: UUID) { submission = id }
+    mutating func append(_ packet: BluetoothPacket) throws -> [HotspotReply] {
+        guard packet.generation == generation else { throw BluetoothFailure.staleGeneration }
+        return try decoder.append(packet.bytes).compactMap { frame in
+            guard let submission, frame.command == HotspotCommandPolicy.command, frame.body.count == 1,
+                  let value = frame.body.first, value <= 1 else { return nil }
+            return HotspotReply(submission: submission, isOn: value == 1)
+        }
+    }
+}
+
 // Public request boundary retained for callers/tests; the native driver owns
 // the same receiver from subscription time, so idle pushes use identical rules.
 public struct BluetoothReadWindow: Sendable {
@@ -262,11 +291,13 @@ final class BluetoothConnectionWaiters {
     var window: CheckedContinuation<[Data], any Error>?
     var closers: [CheckedContinuation<Void, Never>] = []
     var download: AsyncThrowingStream<BluetoothDownloadEvent, Error>.Continuation?
+    var hotspot: AsyncThrowingStream<HotspotReply, Error>.Continuation?
     func failOperations(_ error: any Error) {
         let acquisition = acquisition; self.acquisition = nil; acquisition?.resume(throwing: error)
         let reader = reader; self.reader = nil; reader?.resume(throwing: error)
         let window = window; self.window = nil; window?.resume(throwing: error)
         let download = download; self.download = nil; download?.finish(throwing: error)
+        let hotspot = hotspot; self.hotspot = nil; hotspot?.finish(throwing: error)
     }
     func finish(_ error: any Error, notice: BluetoothNotice = .disconnected) {
         failOperations(error)

@@ -34,6 +34,7 @@ enum KoeTokens {
     }
     enum Opacity {
         static let badgeFill: Double = 0.14
+        static let disabled: Double = 0.48
         static let pressed: Double = 0.8
     }
     enum Radius {
