@@ -89,7 +89,45 @@ public struct Report: Sendable {
     ]
 }
 
+struct Reading: Equatable { let verdict: RestoreVerdict; let left: Answer }
+
+/// 切换开始后的所有读数都经过这里，记住哪些请求已被接受、地址是否真的变过。
+private final class Watch {
+    let control: any WiFiControl
+    let original: Snapshot
+    let target: Secret
+    /// 是否执行过可能改变网络的步骤。
+    var touched = false
+    var powerOnAccepted = false
+    var joinAccepted = false
+    private var moved = false
+
+    init(control: any WiFiControl, original: Snapshot, target: Secret) {
+        self.control = control; self.original = original; self.target = target
+    }
+
+    func look() -> Snapshot {
+        let now = control.snapshot()
+        // 只看开关和地址：加入途中可能短暂显示未加入，而地址仍是旧的。
+        if touched && (!now.powerOn || now.address != original.address) { moved = true }
+        return now
+    }
+
+    func reading() -> Reading {
+        let now = look()
+        let verdict = restoreVerdict(original: original, now: now)
+        // 加入已成功、没有名称、地址却从未变过：读到的可能是旧地址，不能证明回来了或离开了卡。
+        if joinAccepted && !moved && now.associated && now.name == nil {
+            return Reading(verdict: verdict.acceptable ? .unknown : verdict, left: .unknown)
+        }
+        return Reading(verdict: verdict, left: leftCard(original: original, now: now, target: target))
+    }
+}
+
 public struct SwitchSession {
+    /// 系统异步更新状态，旧读数可能停留数秒。这个次数是估计值，须由实测校正。
+    static let stableReads = 10
+
     let control: any WiFiControl
     let options: Options
     let isCancelled: () -> Bool
@@ -107,10 +145,11 @@ public struct SwitchSession {
             report.join = .failed(.stateChanged)
             return report
         }
+        let watch = Watch(control: control, original: original, target: target)
         do {
-            report.join = try connect(original, target: target, secret: secret, touched: &report.touched)
+            report.join = try connect(watch, target: target, secret: secret)
             say("已加入卡热点，保持 \(options.hold) 秒。")
-            try hold(original, samples: &report.samples)
+            try hold(watch, samples: &report.samples)
         } catch let error as ProbeError {
             if error == .cancelled { report.interrupted = true }
             // 已经加入后才中断时，保留“加入成功”这一事实。
@@ -118,42 +157,52 @@ public struct SwitchSession {
         } catch {
             report.join = .failed(.system(domain: "unexpected", code: 0))
         }
-        if report.touched { report.restoredBy = restore(original) }
-        let now = control.snapshot()
-        report.verdict = restoreVerdict(original: original, now: now)
-        report.left = leftCard(original: original, now: now, target: target)
+        report.touched = watch.touched
+        if watch.touched {
+            say("正在核对并恢复网络，请不要关闭窗口。")
+            let done = restore(watch)
+            report.restoredBy = done?.step
+            // 没有恢复成功时也要稳定后才下结论；一直在变就是无法判断。
+            let last = done?.reading ?? stable(watch, within: Self.stableReads) { _ in true }
+            report.verdict = last?.verdict ?? .unknown
+            report.left = last?.left ?? .unknown
+        }
         // 收尾期间再次按下中断也要如实记录。
         if isCancelled() { report.interrupted = true }
         return report
     }
 
-    private func connect(_ original: Snapshot, target: Secret, secret: Secret, touched: inout Bool) throws -> JoinOutcome {
+    private func connect(_ watch: Watch, target: Secret, secret: Secret) throws -> JoinOutcome {
         try checkCancelled()
-        if !original.powerOn {
-            touched = true
+        if !watch.original.powerOn {
+            watch.touched = true
             try control.setPower(true)
-            guard try poll(seconds: 10, cancellable: true, until: { control.snapshot().powerOn }) else {
+            watch.powerOnAccepted = true
+            guard try poll(seconds: 10, cancellable: true, until: { watch.look().powerOn }) else {
                 throw ProbeError.powerTimeout
             }
         }
-        say("正在扫描……")
+        say("正在扫描……（按 Ctrl-C 后须等当前步骤结束，其间可能没有输出）")
         try control.locate(target)
         try checkCancelled()
         // 先标记再调用：接口报错时也可能已经断开原网络。
-        touched = true
-        say("正在加入……")
+        watch.touched = true
+        say("正在加入……（按 Ctrl-C 后须等当前步骤结束，随后会自动恢复，请不要强制结束）")
         try control.join(secret)
+        watch.joinAccepted = true
+        var evidence = CardEvidence.absent
         guard try poll(seconds: 20, cancellable: true, until: {
-            cardEvidence(original: original, now: control.snapshot()) != .absent
+            evidence = cardEvidence(original: watch.original, now: watch.look())
+            return evidence != .absent
         }) else { throw ProbeError.cardAddressTimeout }
-        return cardEvidence(original: original, now: control.snapshot()) == .ambiguous ? .ambiguous : .connected
+        return evidence == .ambiguous ? .ambiguous : .connected
     }
 
-    private func hold(_ original: Snapshot, samples: inout [Sample]) throws {
+    private func hold(_ watch: Watch, samples: inout [Sample]) throws {
         for second in 0..<options.hold {
             try checkCancelled()
             if second.isMultiple(of: 5) {
-                let on = cardEvidence(original: original, now: control.snapshot()) != .absent
+                let on = cardEvidence(original: watch.original, now: watch.look()) != .absent
                 let sample = Sample(second: second, onCard: on, port: options.checkPort ? control.cardPort() : .notChecked)
                 samples.append(sample)
                 say("  第 \(second) 秒：卡热点网段 \(on ? "是" : "否")；文件端口 \(sample.port.rawValue)")
@@ -162,41 +211,77 @@ public struct SwitchSession {
         }
     }
 
-    /// 每种方式最多一次，不反复切换。收尾不理会中断。
-    private func restore(_ original: Snapshot) -> RestoreStep? {
-        func settled() -> Bool { restoreVerdict(original: original, now: control.snapshot()).acceptable }
-        func wait(_ seconds: Int) -> Bool { (try? poll(seconds: seconds, cancellable: false, until: settled)) ?? false }
+    /// 关闭最多一次，不反复切换。收尾不理会中断。只有稳定读到原状态才返回结果。
+    private func restore(_ watch: Watch) -> (step: RestoreStep, reading: Reading)? {
+        let original = watch.original
+        func settle(_ step: RestoreStep, _ seconds: Int) -> (step: RestoreStep, reading: Reading)? {
+            stable(watch, within: seconds) { $0.verdict.acceptable }.map { (step: step, reading: $0) }
+        }
 
-        if settled() { return .unchanged }
-        say("正在恢复，请不要关闭窗口。")
+        // 请求已被接受时，读到原状态可能只是还没生效，不能当作“不需要操作”。
+        let mayBeLate = original.associated ? false : watch.joinAccepted || watch.powerOnAccepted
+        if !mayBeLate, let done = settle(.unchanged, 1) { return done }
         if !original.powerOn {
             attempt("关闭 Wi-Fi") { try control.setPower(false) }
-            return wait(10) ? .turnOff : nil
+            return settle(.turnOff, 10)
         }
         if !original.associated {
             control.disassociate()
-            return wait(10) ? .leave : nil
+            return settle(.leave, 10)
         }
         switch options.restore {
         case .wait:
-            say("请现在关闭卡热点。等待系统自己连回，最多 45 秒。")
-            if wait(45) { return .wait }
+            say("请现在关闭卡热点。等待系统自己连回，最多约 1 分钟。")
+            if let done = settle(.wait, 45) { return done }
         case .reassociate:
-            if let name = original.name, attempt("直接加入原网络", { try control.rejoin(name) }), wait(20) {
-                return .reassociate
-            }
+            if let name = original.name, attempt("直接加入原网络", { try control.rejoin(name) }),
+               let done = settle(.reassociate, 20) { return done }
         case .powerCycle: break
         }
         say("开关一次 Wi-Fi。")
-        attempt("关闭 Wi-Fi") { try control.setPower(false) }
-        _ = try? poll(seconds: 10, cancellable: false, until: { !control.snapshot().powerOn })
-        if control.snapshot().powerOn { return nil }
-        // 原来是打开的，不能因一次失败就让 Wi-Fi 停在关闭状态。
+        let accepted = attempt("关闭 Wi-Fi") { try control.setPower(false) }
+        if waitForPowerOff(watch) {
+            turnOn()
+        } else if accepted {
+            // 关闭已被接受但迟迟没有生效：先要求保持打开；之后若仍被关闭，再打开。
+            turnOn()
+            if waitForPowerOff(watch) { turnOn() }
+        } else {
+            return nil
+        }
+        return settle(.powerCycle, 45)
+    }
+
+    private func waitForPowerOff(_ watch: Watch) -> Bool {
+        (try? poll(seconds: 10, cancellable: false, until: { !watch.look().powerOn })) ?? false
+    }
+
+    /// 原来是打开的，不能因一次失败就让 Wi-Fi 停在关闭状态。
+    private func turnOn() {
         for _ in 0..<3 {
-            if attempt("打开 Wi-Fi", { try control.setPower(true) }) { break }
+            if attempt("打开 Wi-Fi", { try control.setPower(true) }) { return }
             control.pause(2)
         }
-        return wait(45) ? .powerCycle : nil
+    }
+
+    /// 每秒读一次，同一结果连续读到 `stableReads` 次才返回。期限到时若正在连续，允许数完，所以总能结束。
+    private func stable(_ watch: Watch, within seconds: Int, accept: (Reading) -> Bool) -> Reading? {
+        var last: Reading?
+        var count = 0
+        for second in 1...(seconds + Self.stableReads) {
+            let now = watch.reading()
+            if accept(now) {
+                count = now == last ? count + 1 : 1
+                last = now
+            } else {
+                count = 0
+                last = nil
+            }
+            if count >= Self.stableReads { return now }
+            if second >= seconds && count == 0 { return nil }
+            control.pause(1)
+        }
+        return nil
     }
 
     @discardableResult

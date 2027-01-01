@@ -105,5 +105,6 @@ public func planLines(_ state: Snapshot, options: Options) -> [String] {
         case .reassociate: lines.append("  - 结束后不提供密码，尝试直接加入原网络；不行就开关一次 Wi-Fi")
         }
     }
+    lines.append("  - 恢复后每秒核对一次，连续 \(SwitchSession.stableReads) 次一致才算恢复")
     return lines
 }

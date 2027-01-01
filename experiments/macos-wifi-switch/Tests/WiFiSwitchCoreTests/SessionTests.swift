@@ -19,31 +19,58 @@ final class FakeWiFi: WiFiControl {
     var returnsAfterPauses: Int?
     var waitsInRestore = 0
     var onPause: (() -> Void)?
+    var pauses = 0
+    /// 加入后的这么多次等待之内，读到的仍是原网络的旧状态。
+    var staleAfterJoin = 0
+    private var staleLeft = 0
+    /// 系统稍后才发生的变化：等待几次之后变成什么状态。
+    var lateAfterJoinError: (pauses: Int, state: Snapshot)?
+    var lateAfterLeave: (pauses: Int, state: Snapshot)?
+    /// 开关请求被接受，但过这么多次等待才生效。
+    var powerOnDelay = 0
+    var powerOffDelay = 0
+    private var pending: (pauses: Int, state: Snapshot)?
 
     init(_ start: Snapshot) { now = start; original = start; autoJoin = start.associated ? start : nil }
 
-    func snapshot() -> Snapshot { now }
+    func snapshot() -> Snapshot { staleLeft > 0 ? original : now }
     func setPower(_ on: Bool) throws {
         calls.append(on ? "on" : "off")
         if !on && failPowerOff { throw ProbeError.system(domain: "fake", code: 1) }
         if on && powerOnFailures > 0 { powerOnFailures -= 1; throw ProbeError.system(domain: "fake", code: 2) }
+        // 已经打开时再次打开没有作用，也不会取消尚未生效的关闭。
+        if on && now.powerOn { return }
+        let delay = on ? powerOnDelay : powerOffDelay
+        if delay > 0 { pending = (delay, on ? idle : wifiOff); return }
+        pending = nil; staleLeft = 0
         now = on ? (autoJoin ?? idle) : wifiOff
     }
     func locate(_ name: Secret) throws { calls.append("locate"); if let locateError { throw locateError } }
     func join(_ secret: Secret) throws {
         calls.append("join")
-        if let joinError { if let afterJoinFailure { now = afterJoinFailure }; throw joinError }
+        if let joinError {
+            if let afterJoinFailure { now = afterJoinFailure }
+            pending = lateAfterJoinError
+            throw joinError
+        }
         now = joinResult
+        staleLeft = staleAfterJoin
     }
     func rejoin(_ name: Secret) throws {
         calls.append("rejoin")
         if let rejoinError { throw rejoinError }
         now = original
     }
-    func disassociate() { calls.append("leave"); now = idle }
+    func disassociate() { calls.append("leave"); now = idle; staleLeft = 0; pending = lateAfterLeave }
     func cardPort() -> PortResult { .reachable }
     func pause(_ seconds: Double) {
+        pauses += 1
         onPause?()
+        if staleLeft > 0 { staleLeft -= 1 }
+        if let due = pending {
+            pending = due.pauses > 1 ? (due.pauses - 1, due.state) : nil
+            if due.pauses <= 1 { now = due.state }
+        }
         if let limit = returnsAfterPauses {
             waitsInRestore += 1
             if waitsInRestore >= limit { now = original }
@@ -100,10 +127,93 @@ func options(_ restore: RestoreStrategy, hold: Int = 10) -> Options {
         #expect(report.verdict == .likely && report.exitCode == 1)
     }
 
-    @Test func failedJoinThatKeptTheNetworkNeedsNoRestore() {
+    /// 加入报错且网络没变时不必恢复，但须连续核对若干秒后才能这样说。
+    @Test func failedJoinThatKeptTheNetworkNeedsNoRestoreOnlyAfterStableReadings() {
         let wifi = FakeWiFi(home); wifi.joinError = .system(domain: "fake", code: 7)
         let report = session(wifi, options(.powerCycle))
         #expect(wifi.calls == ["locate", "join"] && report.verdict == .likely)
+        #expect(report.restoredBy == .unchanged && report.exitCode == 1)
+        #expect(wifi.pauses >= 5)
+    }
+
+    @Test func staleAddressAfterCancelledJoinStillRunsTheRestore() {
+        let wifi = FakeWiFi(home); wifi.staleAfterJoin = 5
+        let report = session(wifi, options(.wait), cancelled: { wifi.calls.contains("join") })
+        #expect(wifi.calls == ["locate", "join", "off", "on"])
+        #expect(report.restoredBy == .powerCycle && report.verdict == .likely && report.exitCode == 130)
+        let stuck = FakeWiFi(home); stuck.staleAfterJoin = 5; stuck.autoJoin = onCard
+        let second = session(stuck, options(.wait), cancelled: { stuck.calls.contains("join") })
+        #expect(second.verdict == .stillOnCard && second.left == .no && second.exitCode == 3)
+    }
+
+    /// 旧地址停留得比稳定期还长，又没有读到名称：只能说无法判断。
+    @Test func oldAddressThatNeverMovedIsUnknownAfterSuccessfulJoin() {
+        let wifi = FakeWiFi(home); wifi.staleAfterJoin = 9999; wifi.failPowerOff = true
+        let report = session(wifi, options(.wait), cancelled: { wifi.calls.contains("join") })
+        #expect(report.verdict == .unknown && report.left == .unknown && report.restoredBy == nil)
+        #expect(report.exitCode == 3 && report.lines.contains { $0.contains("请手动恢复") })
+    }
+
+    @Test func staleNameAfterCancelledJoinIsNotTrustedAtOnce() {
+        let wifi = FakeWiFi(network("192.0.2.20", gateway: "192.0.2.1", name: "fake-home")); wifi.staleAfterJoin = 3
+        let report = session(wifi, options(.powerCycle), cancelled: { wifi.calls.contains("join") })
+        #expect(wifi.calls == ["locate", "join", "off", "on"] && report.restoredBy == .powerCycle)
+    }
+
+    @Test func staleIdleAfterCancelledJoinStillLeavesTheCard() {
+        let wifi = FakeWiFi(idle); wifi.staleAfterJoin = 9999
+        let report = session(wifi, options(.wait), cancelled: { wifi.calls.contains("join") })
+        #expect(wifi.calls == ["locate", "join", "leave"] && report.verdict == .confirmed && report.exitCode == 130)
+    }
+
+    @Test func failedJoinThatConnectsSecondsLaterIsNoticed() {
+        let wifi = FakeWiFi(home); wifi.joinError = .system(domain: "fake", code: 7)
+        wifi.lateAfterJoinError = (5, onCard)
+        let report = session(wifi, options(.powerCycle))
+        #expect(wifi.calls == ["locate", "join", "off", "on"])
+        #expect(report.restoredBy == .powerCycle && report.verdict == .likely && report.exitCode == 1)
+        let stuck = FakeWiFi(home); stuck.joinError = .system(domain: "fake", code: 7)
+        stuck.lateAfterJoinError = (5, onCard); stuck.failPowerOff = true
+        let second = session(stuck, options(.powerCycle))
+        #expect(second.verdict == .stillOnCard && second.exitCode == 3)
+    }
+
+    @Test func rejoiningTheCardAfterLeavingIsNotCalledRestored() {
+        let wifi = FakeWiFi(idle); wifi.lateAfterLeave = (5, onCard)
+        let report = session(wifi, options(.wait))
+        #expect(wifi.calls == ["locate", "join", "leave"] && report.restoredBy == nil)
+        #expect(report.verdict == .stillOnCard && report.left == .no && report.exitCode == 3)
+        #expect(report.lines.contains { $0.contains("请手动恢复") })
+    }
+
+    @Test func stateThatKeepsChangingIsUnknown() {
+        let wifi = FakeWiFi(idle)
+        wifi.onPause = { [unowned wifi] in
+            if wifi.calls.last == "leave" && wifi.pauses.isMultiple(of: 3) {
+                wifi.now = wifi.now.associated ? idle : onCard
+            }
+        }
+        let report = session(wifi, options(.wait))
+        #expect(report.verdict == .unknown && report.left == .unknown && report.exitCode == 3)
+    }
+
+    /// 打开请求已被接受但还没生效时，读到“仍是关闭”不代表之后不会打开。
+    @Test func originallyOffIsTurnedOffEvenIfPowerOnWasSlow() {
+        let wifi = FakeWiFi(wifiOff); wifi.powerOnDelay = 30
+        let report = session(wifi, options(.wait))
+        #expect(wifi.calls == ["on", "off"] && report.join == .failed(.powerTimeout))
+        #expect(report.verdict == .confirmed && report.exitCode == 1)
+    }
+
+    @Test func slowPowerOffDoesNotLeaveWiFiOff() {
+        let late = FakeWiFi(home); late.powerOffDelay = 12
+        let report = session(late, options(.powerCycle))
+        #expect(late.calls == ["locate", "join", "off", "on", "on"])
+        #expect(report.verdict == .likely && report.exitCode == 0)
+        let never = FakeWiFi(home); never.powerOffDelay = 9999
+        let second = session(never, options(.powerCycle))
+        #expect(never.calls == ["locate", "join", "off", "on"])
+        #expect(second.verdict == .stillOnCard && second.exitCode == 3)
     }
 
     @Test func wrongAddressAfterJoinTimesOutAndRestores() {
