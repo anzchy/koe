@@ -30,12 +30,15 @@ extension KoeLibrary {
     /// Registered recordings, newest first. Read-only: it changes no file or row,
     /// reads no audio and contacts no card. Unregistered downloads are not included.
     public func recordings() async throws -> [LibraryRecordingSummary] {
-        try withValidatedDatabase { try $0.recordingSummaries() }
-            .map { (order: $0.recordedTime.filter(\.isNumber), value: $0) }
-            .sorted {
-                $0.order != $1.order ? $0.order > $1.order
-                    : $0.value.id.rawValue.uuidString < $1.value.id.rawValue.uuidString
-            }
-            .map { $0.value }
+        let listed = try withValidatedDatabase { try $0.recordingSummaries() }
+        // Spelled-out types: older compilers give up on this as one expression.
+        let keyed: [(order: String, value: LibraryRecordingSummary)] = listed.map { recording in
+            (order: recording.recordedTime.filter(\.isNumber), value: recording)
+        }
+        let sorted = keyed.sorted { left, right in
+            if left.order != right.order { return left.order > right.order }
+            return left.value.id.rawValue.uuidString < right.value.id.rawValue.uuidString
+        }
+        return sorted.map(\.value)
     }
 }
