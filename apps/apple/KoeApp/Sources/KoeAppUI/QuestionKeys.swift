@@ -19,7 +19,7 @@ struct QuestionKeys: NSViewRepresentable {
 
     final class MonitorView: NSView {
         var decline: (() -> Void)?
-        private var monitor: Any?
+        private(set) var monitor: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

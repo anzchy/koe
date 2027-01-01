@@ -280,6 +280,8 @@ extension DownloadModel {
     public var shownTitle: String? {
         switch phase {
         case .idle, .finished, .stopping, .running(.closing), .running(.confirmingAll), .paused(.hotspotNotClosed): nil
+        // Before a transfer over Wi-Fi, also if the current one has failed in an earlier transfer.
+        case .running(.approving), .running(.switching), .paused(.wifiNotUsed), .paused(.approvalExpired): nil
         // Every check looks at all originals, so it may be another one than was downloaded last.
         case .paused(.originalAbsent): title(.absent)
         case .paused(.originalAnomalous): title(.anomalous)

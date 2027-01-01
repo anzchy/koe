@@ -277,7 +277,8 @@ private final class TestClock: @unchecked Sendable {
 
     @Test func bluetoothQuestionCanBeLookedAt() throws {
         let model = try downloads("use-bluetooth")
-        #expect(model.isConfirmingBluetooth && !model.remainingItems.isEmpty)
+        #expect(model.isConfirmingBluetooth && model.remainingItems.count == 4)
+        #expect(model.shownCount == "还剩 \(model.remainingItems.count) 条") // the page behind the question
         model.confirmBluetooth()
         #expect(model.phase == .running(.receiving) && !model.isConfirmingBluetooth)
     }
@@ -301,15 +302,27 @@ private final class TestClock: @unchecked Sendable {
     }
 
     @Test func stepsForOneRecordingNameIt() throws {
-        for name in ["receiving", "checking", "wifi-requesting", "failed"] {
+        // The one that has just failed is still to be downloaded. A complete file is not.
+        for (name, left) in [("receiving", 4), ("checking", 4), ("wifi-requesting", 4), ("failed", 4), ("use-bluetooth", 4),
+                             ("wifi-unpublished", 3), ("not-registered", 3), ("original-unknown", 3)] {
             let model = try downloads(name)
             #expect(model.shownTitle == model.currentItem?.title && model.shownTitle != nil)
-            #expect(model.shownCount == DownloadText().remaining(model.remainingCount))
+            #expect(model.shownCount == "还剩 \(left) 条", "\(name)")
         }
         for name in ["preparing", "completed", "not-started"] {
             let model = try downloads(name)
             #expect(model.shownTitle == nil && model.shownCount == nil)
         }
+    }
+
+    // After a failure there is a current recording, but these are about all that are left.
+    @Test(arguments: [DownloadPhase.running(.approving), .running(.switching), .paused(.wifiNotUsed), .paused(.approvalExpired)])
+    func anotherSwitchNamesNoSingleRecording(phase: DownloadPhase) throws {
+        let model = try downloads("hotspot-lost")
+        #expect(model.shownTitle != nil)
+        model.show(phase, items: model.items, current: model.current, isOverWiFi: true)
+        #expect(model.currentItem?.result == .failed && model.shownTitle == nil)
+        #expect(model.shownCount == "还剩 4 条")
     }
 
     @Test func buttonsOnlyChangeTheDemo() throws {

@@ -4,11 +4,11 @@
 
 | 项目 | 结果 |
 |---|---|
-| 执行源码 | `8b77bf5`（#114 与 #115 合在一起）；之后只改了验证文档 |
-| App 测试 | 556 项通过 |
+| 执行源码 | 待填（#114 与 #115 合在一起） |
+| App 测试 | 待填 |
 | 设计值检查、Swift 测试等待检查 | 通过 |
-| 失败对照 | 两张票共 79 项，全部按预期失败 |
-| Koe Release、KoeProbe、共享包、命令行、Python | Release 编译通过；204、773、15、782 项测试通过 |
+| 失败对照 | 待填（两张票合计） |
+| Koe Release、KoeProbe、共享包、命令行、Python | 待填 |
 | 目标 macOS 26 CI | 以 PR #117 的检查为准 |
 | 前台验收 | 演示版，两轮，见下文 |
 | 改动前后的图由人工确认 | 还没有 |
@@ -22,6 +22,8 @@
 | 清单不完整或超时，不提示可以选择 | 保留事实，只在能选择时才说可以选择 | `incompleteListOffersNothingToSelect`（`CardListModelTests`） |
 | “可以下载 N 条”正确，单位相同 | 只数能选的，包括本机文件缺失的；上限写 134.2 MB，实际上限没有改 | `summaryCountsWhatCanBeDownloaded`、`sizeLimitComesFromKoeKitAndIsExplained` |
 | 关闭热点、核对整批原件时不显示单条 | 改为“已入库 N 条，共 N 条”；停止时和热点没确认关闭时也一样 | `stepsForTheWholeBatchNameNoSingleRecording`、`stepsForOneRecordingNameIt`（`DownloadTextTests`） |
+| “还剩 N 条”包括刚失败的那条，与“改用蓝牙下载？”里的条数相同 | 以前最后一条失败时显示“还剩 0 条”。已跳过、待登记、已收完待核对的仍不算 | `stepsForOneRecordingNameIt`、`bluetoothQuestionCanBeLookedAt`（`DownloadDemoTests`）、`failedRecordingIsLeftUntilItIsSkipped`（`DownloadTests`） |
+| 再用一次 Wi-Fi 快传时，传输前的步骤不显示上次失败的那条 | 核对清单、等待切换、没有切换、核对过期说的都是整批，只显示条数 | `anotherSwitchNamesNoSingleRecording`（`DownloadDemoTests`）、`anotherSwitchIsAboutAllThatAreLeft`（`WiFiTransferTests`） |
 | 加入热点的几种状态不互相矛盾 | 标题、说明和“Mac 网络”都按具体状态写；确定没打开过热点时，标题写“卡热点没有打开” | `joiningStatesDoNotContradictThemselves`、`hotspotThatWasNeverOpenedIsNotDoubted`（`NetworkSwitchTextTests`） |
 | 主按钮与说明一致 | 没有开始的页面，按钮写“返回录音卡”；录音库占用先请用户重试，不行再退出；热点没确认关闭时，按钮写“核对卡上原件” | `mainButtonDoesWhatTheNoteAsksFor`（`DownloadTextTests`） |
 | 进度左对齐；暂停或失败有图标 | 提示条和切换网络的窗口里都左对齐 | `everyLineOfTheStripStartsAtTheLeft`、`stripMarksOnlyWhatNeedsAttention`、`onlyProblemsAreMarked` |
@@ -30,7 +32,7 @@
 | 占位字左对齐；看得出哪里可以输入 | 密钥表单左对齐；热点的两个输入框加边框 | `placeholderOfASecretStartsAtTheLeft`、`loginIsEnteredInVisibleFields` |
 | 只有一个“在访达中显示” | 去掉播放条里的那个 | `damagedFileIsNotOfferedInTheFinderTwice`（`PlaybackAppTests`） |
 | 另外发现：原件异常时显示了另一条录音 | 每次核对都查看所有原件，出问题的不一定是刚下载的那条。现在显示出问题的那条 | `originalThatGoesMissingLaterIsAnomalous`（`DownloadTests`） |
-| 前台验收发现：“改用蓝牙下载？”按 Esc 关不掉 | 系统弹窗的一个按钮只能有一个快捷键，给了回车就没有 Esc；不给回车，系统会把“用蓝牙下载”当成默认按钮。现在“取消”仍是默认按钮，Esc 和 ⌘. 由 `QuestionKeys` 转给它 | `escapeDeclinesBluetooth`、`returnDeclinesBluetooth`、`otherKeysLeaveTheQuestionOpen`（`SheetTests`） |
+| 前台验收发现：“改用蓝牙下载？”按 Esc 关不掉 | 系统弹窗的一个按钮只能有一个快捷键，给了回车就没有 Esc；不给回车，系统会把“用蓝牙下载”当成默认按钮。现在“取消”仍是默认按钮，Esc 和 ⌘. 由 `QuestionKeys` 转给它 | `escapeDeclinesBluetooth`、`returnDeclinesBluetooth`、`otherKeysLeaveTheQuestionOpen`；别的窗口、长按、视图移除后：`keysBelongToTheWindowTheyArePressedIn`、`heldKeyDeclinesOnlyOnce`、`removedQuestionNoLongerListens`（`SheetTests`） |
 | 前台验收发现：切换窗口开着时 ⌘Q 没有反应 | 只允许这个窗口开着时退出，走到 `AppQuitter` 原有的询问；修改标题等窗口不变 | `quittingAsksOverTheWindowOfTheSwitch`、`titleEditorStillKeepsTheAppOpen`（`SheetTests`） |
 | 只有 1 条超过上限时，说明也通顺 | “它们仍在卡上”改为“原件仍在卡上” | `sizeLimitReadsWellForOneAndForMore`（`CardListModelTests`） |
 | 演示下载中，设置里不能更换密钥和配置 | 演示的录音卡在下载进行中也标为正在下载 | `runningDownloadLocksWhatIsStored`（`CardDemoTests`） |

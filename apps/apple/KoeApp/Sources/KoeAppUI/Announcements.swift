@@ -32,7 +32,7 @@ struct CardAnnouncements: ViewModifier {
 
     func body(content: Content) -> some View {
         content.onChange(of: card.moment) { old, new in
-            if isMainWindow == card.isReadByMainWindow { announce(new.announcement(after: old), isImportant: new.isImportant) }
+            if isMainWindow == card.isReadByMainWindow { announce(new.announcement(after: old), isImportant: new.isImportant(after: old)) }
         }
     }
 }

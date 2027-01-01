@@ -53,11 +53,11 @@ private final class SheetWindow: NSWindow {
     }
 
     /// Goes the way of a real key, but only inside this process.
-    func press(_ key: String, code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) throws {
+    func press(_ key: String, code: UInt16, _ modifiers: NSEvent.ModifierFlags = [], isRepeat: Bool = false) throws {
         let window = try #require(attachedSheet)
         NSApplication.shared.sendEvent(try #require(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)))
+            characters: key, charactersIgnoringModifiers: key, isARepeat: isRepeat, keyCode: code)))
     }
 }
 
@@ -103,6 +103,53 @@ private final class SheetWindow: NSWindow {
         try window.press("\u{1B}", code: 53, .option)
         await window.rest()
         #expect(downloads.isConfirmingBluetooth && window.attachedSheet != nil)
+    }
+
+    @Test func keysBelongToTheWindowTheyArePressedIn() async throws {
+        let (first, asked) = try await question(), (second, alsoAsked) = try await question()
+        defer { first.close(); second.close() }
+        try first.press("\u{1B}", code: 53)
+        #expect(!asked.isConfirmingBluetooth && alsoAsked.isConfirmingBluetooth)
+        asked.perform(.useBluetooth)
+        #expect(await first.wait { first.attachedSheet != nil })
+        await first.rest()
+        try second.press(".", code: 47, .command)
+        #expect(asked.isConfirmingBluetooth && !alsoAsked.isConfirmingBluetooth)
+    }
+
+    /// A window with `QuestionKeys` and a stand-in for the alert over it.
+    private func keys(declined: @escaping () -> Void) async throws -> (window: SheetWindow, view: QuestionKeys.MonitorView) {
+        let window = SheetWindow(Text("synthetic").background(QuestionKeys(isAsking: true, decline: declined)))
+        await window.rest()
+        func find(in view: NSView) -> QuestionKeys.MonitorView? {
+            view as? QuestionKeys.MonitorView ?? view.subviews.lazy.compactMap(find).first
+        }
+        let view = try #require(window.contentView.flatMap(find))
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        window.beginSheet(panel, completionHandler: nil)
+        return (window, view)
+    }
+
+    @Test func heldKeyDeclinesOnlyOnce() async throws {
+        var count = 0
+        let (window, _) = try await keys { count += 1 }
+        defer { window.close() }
+        try window.press("\u{1B}", code: 53)
+        for _ in 0..<3 { try window.press("\u{1B}", code: 53, isRepeat: true) }
+        #expect(count == 1)
+    }
+
+    @Test func removedQuestionNoLongerListens() async throws {
+        var count = 0
+        let (window, view) = try await keys { count += 1 }
+        defer { window.close() }
+        try window.press("\u{1B}", code: 53)
+        #expect(count == 1 && view.monitor != nil)
+        view.removeFromSuperview()
+        #expect(view.monitor == nil)
+        try window.press("\u{1B}", code: 53)
+        #expect(count == 1)
     }
 
     // MARK: Quitting

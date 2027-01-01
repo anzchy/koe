@@ -104,11 +104,18 @@ public enum CardNotice: Equatable, Sendable {
     case downloadEnded
 }
 
+/// What the keychain has said about a key or the configuration. `number` is that of the notice.
+struct KeychainAnswer: Equatable, Sendable {
+    let notice: CardNotice
+    let number: Int
+}
+
 /// What VoiceOver is told about the card, at one moment. Comparing two shows what is new.
 public struct CardMoment: Equatable, Sendable {
     let phase: CardPhase
     let notice: CardNotice?
     let notices: Int
+    let answer: KeychainAnswer?
     let isSavingKey: Bool
     let isDownloading: Bool
 }

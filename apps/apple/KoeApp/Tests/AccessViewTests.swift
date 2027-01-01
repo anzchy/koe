@@ -98,6 +98,37 @@ import Testing
         #expect(window.heard.filter { $0 == CardNotice.keyNotSaved.text || $0 == CardNotice.disconnected.text }.count == 2)
     }
 
+    // The window is not updated between the keychain's answer and the end of the download.
+    @Test func refusalJustBeforeTheDownloadEndsIsReadOnce() async throws {
+        let app = app(), card = await CardFixture(), network = SwitchFixture(), model = card.model
+        await card.store.set(failsWrites: true)
+        await card.scan()
+        await card.connect()
+        await card.store.hold(.write)
+        model.submitKey(Synthetic.key)
+        #expect(await card.wait { await card.store.waiting == 1 })
+        let lent = try #require(model.beginDownload())
+        app.downloads.show(.running(.receiving))
+        let window = listener(app, model, network.model)
+        defer { window.close() }
+        await window.rest()
+        #expect(window.heard.isEmpty)
+        // Each turn of the run loop comes here first, and only then to SwiftUI.
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.allActivities.rawValue, true, .min) { _, _ in
+            MainActor.assumeIsolated { if model.notice == .keyNotSaved { model.endDownload(over: lent) } }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        defer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
+        await card.store.release()
+        #expect(await window.wait { model.notice == .downloadEnded })
+        let failure = CardNotice.keyNotSaved.textWhenOver, end = DownloadText().announcement(.finished(.partial))
+        #expect(await window.wait { window.heard == [failure] })
+        app.downloads.show(.finished(.partial))
+        #expect(await window.wait { window.heard == [failure, end] })
+        await window.rest()
+        #expect(window.heard.count == 2 && window.important == [failure])
+    }
+
     @Test func cardPageDoesNotReadItTwice() async {
         let app = app(), card = await CardFixture(), network = SwitchFixture()
         app.connectCard()

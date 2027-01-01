@@ -179,6 +179,70 @@ import Testing
         #expect(read(model, after: saved) == nil)
     }
 
+    // MARK: What the keychain has answered just before something else
+
+    /// A view that was not updated in between sees only the last of several states.
+    private func expectUnread(_ failure: CardNotice, then end: String?, in model: CardModel, after seen: CardMoment) {
+        let text = failure.textWhenOver
+        #expect(model.notice != failure) // the page shows something else by now
+        #expect(read(model, after: seen) == [text, end].compactMap { $0 }.joined())
+        #expect(model.moment.isImportant(after: seen))
+        #expect(read(model, after: model.moment) == nil && !text.contains("已连接"))
+    }
+
+    @Test func refusalJustBeforeTheDownloadEndsIsRead() async throws {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.store.set(failsWrites: true)
+        await startSavingKey(fixture)
+        let lent = try #require(model.beginDownload())
+        let downloading = model.moment
+        await fixture.store.release()
+        await model.settle()
+        let refused = model.moment
+        model.endDownload(over: lent)
+        expectUnread(.keyNotSaved, then: nil, in: model, after: downloading)
+        #expect(read(model, after: refused) == nil && !model.moment.isImportant(after: refused)) // read already
+    }
+
+    @Test func anotherRefusalJustBeforeTheDownloadEndsIsRead() async throws {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.store.set(failsWrites: true)
+        await fixture.pair()
+        let lent = try #require(model.beginDownload())
+        let first = model.moment
+        model.retrySave()
+        await model.settle()
+        model.endDownload(over: lent)
+        expectUnread(.keyNotSaved, then: nil, in: model, after: first)
+    }
+
+    @Test func refusalJustBeforeDisconnectingIsRead() async {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.store.set(failsWrites: true)
+        await startSavingKey(fixture)
+        let waiting = model.moment
+        await fixture.store.release()
+        await model.settle()
+        model.disconnect()
+        expectUnread(.keyNotSaved, then: CardNotice.disconnected.text, in: model, after: waiting)
+    }
+
+    @Test func refusalJustBeforeTheConnectionIsLostIsRead() async {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.pair()
+        model.disconnect()
+        await model.settle()
+        await fixture.scan()
+        await fixture.store.set(failsWrites: true)
+        #expect(model.replaceKey(of: model.savedCards[0], with: Synthetic.key))
+        let replacing = model.moment
+        await model.settle()
+        #expect(model.notice == .newKeyNotSaved)
+        await fixture.radio.dropLinks()
+        #expect(await fixture.wait { model.connectedCard == nil })
+        expectUnread(.newKeyNotSaved, then: CardProblem.interrupted.title, in: model, after: replacing)
+    }
+
     @Test func whatHasFailedIsImportant() async {
         let fixture = await CardFixture(cards: []), model = fixture.model
         await fixture.scan()

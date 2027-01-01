@@ -6,12 +6,12 @@
 
 | 项目 | 结果 |
 |---|---|
-| 执行源码 | `8b77bf5`（#114 与 #115 合在一起）；之后只改了验证文档 |
-| App 测试 | 556 项通过 |
-| 共享包、命令行、Python | 773、15、782 项通过；KoeProbe 204 项通过 |
+| 执行源码 | 待填（#114 与 #115 合在一起） |
+| App 测试 | 待填 |
+| 共享包、命令行、Python | 待填；KoeProbe 待填 |
 | Koe Release、Koe Debug 编译 | 通过；Release 中没有演示代码 |
 | 凭据检查 | 通过 |
-| 失败对照 | 两张票共 79 项，全部按预期失败 |
+| 失败对照 | 待填（两张票合计） |
 | 目标 macOS 26 CI | 以 PR #117 的检查为准 |
 
 规则见 `apps/apple/KoeApp/README.md` 的“快捷键”和“朗读（VoiceOver）”。
@@ -25,7 +25,7 @@
 
 | 验收 | 测试 |
 |---|---|
-| 密钥没能存好、配置导入失败会读，不和“已连接”互相打断 | `connectionAndRefusedKeychainAreOneSentence`、`connectionIsNotReadBeforeTheKeychainAnswers`、`importedConfigurationIsReadWithItsResult`；下载期间：`keychainThatRefusesDuringADownloadIsRead`、`anotherRefusalDuringADownloadIsRead`；只开着设置：`settingsReadTheKeychainsAnswerWhileTheyAreAlone`、`onlyOneOfTwoWindowsReadsTheCard` |
+| 密钥没能存好、配置导入失败会读，不和“已连接”互相打断 | `connectionAndRefusedKeychainAreOneSentence`、`connectionIsNotReadBeforeTheKeychainAnswers`、`importedConfigurationIsReadWithItsResult`；下载期间：`keychainThatRefusesDuringADownloadIsRead`、`anotherRefusalDuringADownloadIsRead`；失败后紧接着下载结束、断开或连接丢失，也读且只读一次：`refusalJustBeforeTheDownloadEndsIsRead`、`anotherRefusalJustBeforeTheDownloadEndsIsRead`、`refusalJustBeforeDisconnectingIsRead`、`refusalJustBeforeTheConnectionIsLostIsRead`、`refusalJustBeforeTheDownloadEndsIsReadOnce`；只开着设置：`settingsReadTheKeychainsAnswerWhileTheyAreAlone`、`onlyOneOfTwoWindowsReadsTheCard` |
 | 标题保存失败会读，焦点回到标题框 | `refusedTitleIsReadAndTheFieldGetsTheFocusBack`；录音库同时打不开时先后读：`libraryThatCannotBeOpenedIsNamedOnce` |
 | 不能播放或中途停止会读原因，再次失败也读 | `playbackFailureIsExplained`、`libraryAndPlaybackProblemsAreReadOnce`、`sameFailureOnceMoreIsNews` |
 | 点“完成”后记录没能清除会读 | `markerThatRemainsIsReadEachTime`、`failedClearingIsReadInTheWindowOfTheSwitch`；一直清不掉时也能收起窗口、结束这一批：`batchCanBeEndedWhileTheMarkerCannotBeCleared` |

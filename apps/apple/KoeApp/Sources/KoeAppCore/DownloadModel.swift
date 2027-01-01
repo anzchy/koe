@@ -126,8 +126,8 @@ import Observation
         return network?.canCloseAgain == true
     }
     public var currentItem: DownloadItem? { items.first { $0.id == current } }
-    /// Includes the current one.
-    public var remainingCount: Int { items.filter { $0.result == .waiting || $0.result == .active }.count }
+    /// Includes the current one, also if it has just failed.
+    public var remainingCount: Int { remainingItems.count + items.filter { $0.result == .active }.count }
     public var savedCount: Int { items.filter(\.isInLibrary).count }
     public var unregisteredCount: Int { items.filter { $0.result == .savedNotRegistered }.count }
 

@@ -105,6 +105,15 @@ extension CardNotice {
         }
     }
 
+    /// The same when it is read only after the connection has ended.
+    var textWhenOver: String {
+        switch self {
+        case .keyNotSaved: "密钥没能存入钥匙串，下次连接需要重新输入。"
+        case .newKeyNotSaved: "新密钥没能存入钥匙串。钥匙串里仍是原来的密钥。"
+        default: text
+        }
+    }
+
     public var isWarning: Bool { [.transportNotSaved, .keyNotSaved, .newKeyNotSaved].contains(self) }
 }
 
@@ -116,8 +125,23 @@ extension CardMoment {
     public var isImportant: Bool { isConnected || hasFailed || notice?.isWarning == true }
     private var hasFailed: Bool { if case .problem = phase { true } else { false } }
 
+    /// The same for what is read when `earlier` has become this.
+    public func isImportant(after earlier: CardMoment) -> Bool { isImportant || missedAnswer(after: earlier)?.isWarning == true }
+
     /// What VoiceOver reads when `earlier` has become this, or `nil`.
     public func announcement(after earlier: CardMoment) -> String? {
+        let parts = [missedAnswer(after: earlier)?.textWhenOver, news(after: earlier)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined()
+    }
+
+    /// The keychain has answered since `earlier`, and something else has taken the place of that
+    /// already: between two updates of a view only the last state is seen.
+    private func missedAnswer(after earlier: CardMoment) -> CardNotice? {
+        guard let answer, answer != earlier.answer, notice == nil || answer.number != notices else { return nil }
+        return answer.notice
+    }
+
+    private func news(after earlier: CardMoment) -> String? {
         let notice = notices == earlier.notices ? nil : notice
         // A download uses up the connection, and tells how that ended. It does not tell what
         // the keychain has answered meanwhile.
@@ -130,6 +154,9 @@ extension CardMoment {
 }
 
 extension CardNotice {
+    var isFromKeychain: Bool {
+        [.transportSaved, .transportNotSaved, .keySaved, .keyReplaced, .keyNotSaved, .newKeyNotSaved].contains(self)
+    }
     /// Its text already says whether there is a connection.
     fileprivate var namesTheConnection: Bool { [.keyNotSaved, .newKeyNotSaved, .disconnected, .downloadEnded].contains(self) }
 }

@@ -281,6 +281,23 @@ import Testing
         await fixture.app.close()
     }
 
+    @Test func failedRecordingIsLeftUntilItIsSkipped() async throws {
+        let single = try await DownloadFixture(transfer: .breaks(after: 10))
+        await single.download()
+        #expect(single.downloads.phase == .paused(.interrupted) && single.results == [.failed])
+        #expect(single.downloads.shownCount == "还剩 1 条")
+        await single.app.close()
+
+        let fixture = try await DownloadFixture(["one", "two"], transfer: .breaks(after: 10))
+        await fixture.download()
+        #expect(fixture.downloads.phase == .paused(.interrupted) && fixture.results == [.failed, .waiting])
+        #expect(fixture.downloads.shownCount == "还剩 2 条")
+        await fixture.perform(.skip)
+        #expect(fixture.downloads.phase == .paused(.interrupted) && fixture.results == [.skipped, .failed])
+        #expect(fixture.downloads.shownCount == "还剩 1 条")
+        await fixture.app.close()
+    }
+
     // MARK: Cancelling
 
     @Test func currentRecordingCanBeCancelledAlone() async throws {

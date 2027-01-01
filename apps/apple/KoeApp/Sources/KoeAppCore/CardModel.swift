@@ -15,9 +15,16 @@ import Observation
     public private(set) var selected: NearbyCard?
     public private(set) var savedCards: [SavedCard] = []
     public private(set) var transport: TransportState = .unknown
-    public private(set) var notice: CardNotice? { didSet { if notice != nil { notices += 1 } } }
+    public private(set) var notice: CardNotice? {
+        didSet {
+            if notice != nil { notices += 1 }
+            if let notice, notice.isFromKeychain { answer = KeychainAnswer(notice: notice, number: notices) }
+        }
+    }
     /// Counts the notices, because the same one can come again.
     private var notices = 0
+    /// The latest one, also when another notice has taken its place.
+    private var answer: KeychainAnswer?
     /// The card has accepted a typed key, and the keychain has not answered yet.
     private var isSavingKey = false
     public let isDemo: Bool
@@ -91,7 +98,8 @@ import Observation
     /// Whether a verified key is still in memory and can be written again.
     public var canRetrySave: Bool { unsaved != nil }
     public var moment: CardMoment {
-        CardMoment(phase: phase, notice: notice, notices: notices, isSavingKey: isSavingKey, isDownloading: isDownloading)
+        CardMoment(phase: phase, notice: notice, notices: notices, answer: answer, isSavingKey: isSavingKey,
+                   isDownloading: isDownloading)
     }
     private var restingPhase: CardPhase { cards.isEmpty ? .idle : .choosing }
 
