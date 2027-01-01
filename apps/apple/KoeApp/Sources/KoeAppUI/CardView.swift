@@ -108,6 +108,7 @@ struct CardProblemButtons: View {
         Button(problem.button, action: act)
             .buttonStyle(KoePrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
+            .disabled(!card.canPerform(problem.action))
         if settings != nil { Button("重新扫描") { card.perform(.scanAgain) } }
     }
 

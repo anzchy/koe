@@ -406,6 +406,28 @@ import Testing
         #expect(fixture.downloads.phase == .finished(.failed(.connectionLost)))
         #expect(fixture.card.model.phase == .problem(.interrupted) && !fixture.card.model.isDownloading)
         #expect(await fixture.radio.files.isEmpty)
+        // The card is still there. The download closed the old connection, so a new one is made.
+        fixture.card.model.perform(.reconnect)
+        await fixture.card.model.settle()
+        #expect(fixture.card.model.connectedCard != nil)
+        await fixture.app.close()
+    }
+
+    // Until the download has closed the lost connection, nothing may connect through it.
+    @Test func lostConnectionIsNotUsedAgainWhileTheDownloadEnds() async throws {
+        let fixture = try await DownloadFixture(), card = fixture.card.model
+        let lent = try #require(card.beginDownload())
+        await fixture.radio.dropLinks()
+        #expect(await fixture.card.wait { card.phase == .problem(.interrupted) })
+        #expect(!card.canPerform(.reconnect) && card.canPerform(.scanAgain))
+        card.perform(.reconnect)
+        #expect(card.phase == .problem(.interrupted))
+        await lent.disconnect()
+        card.endDownload(over: lent)
+        #expect(card.canPerform(.reconnect) && card.phase == .problem(.interrupted))
+        card.perform(.reconnect)
+        await card.settle()
+        #expect(card.connectedCard != nil)
         await fixture.app.close()
     }
 
