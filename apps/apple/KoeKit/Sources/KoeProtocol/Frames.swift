@@ -38,6 +38,7 @@ public struct FrameDecoder: Sendable {
     private var buffer: [UInt8] = []
     private var failure: ProtocolFailure?
     public init() {}
+    public var hasPartialFrame: Bool { !buffer.isEmpty }
 
     public mutating func append(_ bytes: Data) throws -> [Frame] {
         if let failure { throw failure }

@@ -3,10 +3,13 @@ import Foundation
 /// Result of a metadata-only check, never proof of the audio content.
 public enum RecordingFileState: String, Equatable, Sendable {
     /// The registered file exists with the registered size. Its content was not read.
+    /// It may still have the temporary name from its own download as a second hard
+    /// link; `LocalRepair` lists and removes that name.
     case present
     /// The library folder is available and the registered file is not in it.
     case missing
-    /// Something is at the registered path, but it is not the plain file that was registered.
+    /// Something is at the registered path, but its kind, size or an unexplained extra
+    /// hard link means that it cannot be taken for the registered file.
     case pendingReview
 }
 

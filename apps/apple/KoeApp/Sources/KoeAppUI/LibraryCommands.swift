@@ -24,15 +24,17 @@ struct RecordingActions: View {
         Group {
             Button("修改标题…") { library.renaming = recording }
                 .keyboardShortcut(hasShortcuts ? KeyboardShortcut("t", modifiers: [.command, .shift]) : nil)
-            Button("在访达中显示") { if let recording { showInFinder(recording) } }
+            Button("在访达中显示") { if let recording { library.showInFinder(recording) } }
                 .keyboardShortcut(hasShortcuts ? KeyboardShortcut("r", modifiers: [.command, .option]) : nil)
         }
         .disabled(recording == nil)
     }
+}
 
-    private func showInFinder(_ recording: Recording) {
+extension LibraryModel {
+    func showInFinder(_ recording: Recording) {
         Task {
-            switch await library.revealTarget(for: recording.id) {
+            switch await revealTarget(for: recording.id) {
             case .file(let file): NSWorkspace.shared.activateFileViewerSelecting([file])
             case .folder(let folder): NSWorkspace.shared.open(folder)
             case nil: break // the model says why

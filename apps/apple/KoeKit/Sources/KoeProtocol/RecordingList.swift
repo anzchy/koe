@@ -30,6 +30,20 @@ public enum ListResponse {
         return records
     }
 
+    /// The entry as it would be listed. Like a listed row, it may be larger than
+    /// `ReceiveLimits.maximumFileBytes`; choosing it for download is refused elsewhere.
+    public static func listed(_ entry: RecordingEntry) throws -> RecordingEntry {
+        let row = Data("1,\(entry.originalName),\(entry.recordedTime),\(entry.byteCount);".utf8)
+        let wire = try Frame(command: 0x0043, body: row).encoded()
+        guard let value = try decodeRecords(notifications: [wire], maximumRecords: 1, allowsOversized: true).first else {
+            throw ProtocolFailure.invalidList
+        }
+        return value
+    }
+
+    // A recording above the file limit is a fact about the card: refusing its row
+    // would make every other recording unreadable. It can be listed, not selected.
+    //
     // P0 p0_pages.py / test_p0_pages.py: response/page-local indices are
     // observations, never global IDs. Prove each window by NEW unique metadata
     // count and the independently bound total, not by numeric index coverage.
@@ -43,7 +57,7 @@ public enum ListResponse {
             _ = try normalizedRecordingTime(old.recordedTime)
             oldByName[old.originalName] = old
         }
-        let records = try decodeRecords(notifications: notifications, maximumRecords: ReceiveLimits.maximumListCount)
+        let records = try decodeRecords(notifications: notifications, maximumRecords: ReceiveLimits.maximumListCount, allowsOversized: true)
         var newRecords: [RecordingEntry] = []
         for entry in records {
             if let old = oldByName[entry.originalName] {
@@ -62,7 +76,7 @@ public enum ListResponse {
             normalizedRecordingTime(a.recordedTime) == normalizedRecordingTime(b.recordedTime)
     }
 
-    private static func decodeRecords(notifications: [Data], maximumRecords: Int) throws -> [RecordingEntry] {
+    private static func decodeRecords(notifications: [Data], maximumRecords: Int, allowsOversized: Bool = false) throws -> [RecordingEntry] {
         var decoder = FrameDecoder()
         var records: [RecordingEntry] = []
         var names: [String: RecordingEntry] = [:]
@@ -87,7 +101,7 @@ public enum ListResponse {
                         let fields = trimmed.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
                         guard fields.count == 4, isDecimal(fields[0]), isSafeName(fields[1]),
                               isDecimal(fields[3]), let size = UInt64(fields[3]),
-                              size > 0, size <= ReceiveLimits.maximumFileBytes else { throw ProtocolFailure.invalidList }
+                              size > 0, allowsOversized || size <= ReceiveLimits.maximumFileBytes else { throw ProtocolFailure.invalidList }
                         let entry = RecordingEntry(index: fields[0], originalName: fields[1],
                                                    recordedTime: try normalizedRecordingTime(fields[2]), byteCount: size)
                         if let old = names[entry.originalName], try !sameMetadata(old, entry) { throw ProtocolFailure.invalidList }
