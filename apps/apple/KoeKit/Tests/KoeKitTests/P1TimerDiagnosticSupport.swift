@@ -78,7 +78,7 @@ enum TimerDiagnosticControlStep: String, Codable { case firstReportSeen, verifie
 /// Fixed names only; an unlisted error is `otherError`, never its description.
 enum TimerDiagnosticControlError: String, Codable {
     case none, invalidSize, invalidTransfer, invalidOgg, missingCompletion, stalled, completionTimeout
-    case storageFailure, cancelled, staleAttempt, sendUnconfirmed, reselectRequired, stateUnknown, busy, invalidOrder
+    case storageFailure, cancelled, staleAttempt, sendUnconfirmed, reselectRequired, stateUnknown, busy, invalidOrder, unexpectedReply
     case watchdog, cancellation, otherError
     init(_ error: (any Error)?) {
         switch error {
@@ -101,6 +101,7 @@ enum TimerDiagnosticControlError: String, Codable {
             case .stateUnknown: self = .stateUnknown
             case .busy: self = .busy
             case .invalidOrder: self = .invalidOrder
+            case .unexpectedReply: self = .unexpectedReply
             }
         default: self = .otherError
         }

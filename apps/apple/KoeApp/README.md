@@ -37,7 +37,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 
 `LibraryAccess` 是整个 App 唯一打开录音库的对象，下载和播放也从它取用。
 打开后出错时，它先关闭录音库再查明原因；这期间的其他调用会等待，然后重新打开。
-退出时先结束下载队列，再关闭录音库。
+退出或出错关库前，先结束下载队列，再关闭录音库；队列收不了尾时显示“上次下载还没有收尾”，不说成被别的程序占用。
 
 ## 播放
 
@@ -48,7 +48,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 用户指定的位置，在引擎真正移到那里之前，不会被引擎返回的旧位置覆盖。
 - 是否放完由 `PlaybackTracker` 判断。系统声称在播放、位置却 2 秒不动（刚开始播放、定位或改倍速后放宽到 10 秒），
   靠近结尾算放完，否则算中途停止。
-- 文件位置由 `LibraryAccess` 提供，文件只读打开。“文件缺失”和“待核对”的录音不打开。
+- 文件位置由 `LibraryAccess` 提供，文件只读打开。“文件缺失”和“待重验”的录音不打开。
 - 空格播放或暂停。焦点在输入框或按钮上时，空格仍归它们使用。
 - 首次播放后才接管媒体键。控制中心只显示“koe 录音”、时长、位置和倍速，不显示标题、文件名和录制时间。
 
@@ -60,15 +60,22 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 
 - `--demo=many`：1000 条录音，用来检查滚动。
 - `--demo=loading`：一直停在读取中。
-- `--demo=missing`、`incomplete`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
+- `--demo=missing`、`incomplete`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`、`download-open`：各种修复页。
 - `--demo=playing`、`paused`、`file-missing`、`undecodable`：播放中、暂停、文件缺失、不能解码。没有声音。
 
-文件缺失和待核对的录音在 `--demo=library` 中。
+文件缺失和待重验的录音在 `--demo=library` 中。
 
 录音卡页的各种状态用 `--demo=connect --card=名称` 查看。名称有 `import`、`idle`、`scanning`、`found`、`key`、
 `connecting`、`connected`、`notsaved`，以及 `CardProblem` 的每个取值，如 `bluetoothOff`、`wrongKey`。
 已连接后的清单用 `--demo=connect --card=connected --list=名称` 查看：`mixed`（默认，各种下载状态）、`many`（1000 条）、
 `empty`、`incomplete`、`timeout`、`changed`、`large`（超过上限）、`clock`（时间异常）、`unavailable`（录音库不可用）、`loading`。
+下载的各种状态用 `--demo=connect --download=名称` 查看；换成 `--demo=library` 看录音库页底部的同一状态：
+- 进行中：`recovering`（等待本机检查）、`preparing`、`checking`、`receiving`、`no-time`（剩余时间未知）、`saving`、`confirming`、`cancelling`、`stopping`。
+- 已暂停：`check-failed`、`not-answered`、`failed`、`bad-content`、`list-changed`、`other-card`、`no-space`、`not-writable`、`storage`、
+  `not-published`、`not-registered`（已保存待登记）、`cleanup-unfinished`（已入库，本机收尾没完成）、`cannot-retry`、`original-absent`、`original-anomalous`、`original-unknown`。
+- 已结束：`completed`、`partial`、`cancelled`、`not-started`、`start-check-failed`、`library-changed`、`library-unavailable`。
+- 上次运行留下的：`interrupted`（中断）、`recovered`（已补登记）。
+
 演示用模拟卡和内存存储，不碰蓝牙和钥匙串。示例密钥和传输层配置都是 32 个 0。
 
 切换网络的各种状态用 `--demo=connect --network=名称` 查看，速度约为实际的 10 倍，不读取也不改变本机网络：
@@ -103,6 +110,23 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 - 下载状态来自 `LibraryAccess`：逐条查索引，文件只统一看一次名称和大小，不读音频内容。录音库读不出时显示“下载状态未知”。
 - 录制时间比本机时间晚 5 分钟以上，或早于 2020 年时提示。koe 不设置录音卡的时钟，也不改录制时间。
 - 卡在读取清单时不再回应，KoeKit 会断开连接，页面显示“读取清单超时”。
+
+## 下载
+
+`DownloadModel` 是整个 App 唯一的下载，两页读同一份状态。校验、登记和候选判断都由 KoeKit 完成。
+
+- 每条录音用一个独立的 `DownloadQueue`。上一条入库、并在完整清单中确认原件仍在卡上之后，才为下一条建立队列。
+- 下载结果和卡上原件分开记录、分开显示。这一批里任何一条原件不见、异常或未知，都会停止后续；最后一条也一样，不显示“下载完成”。已入库的保留。
+- 已登记但本机收尾没做完时，保留原来的队列，只在本机重做收尾，不再请求文件；完成后才核对原件。
+- 下载前后各读一遍完整清单，这段时间显示“正在核对”，不显示传输进度。
+- 剩余时间只在收到至少 64 KB、持续至少 3 秒、且最近 3 秒内仍有进展时显示。
+- 重试总是新建队列并从头下载。清单变化后不能直接重试：要结束下载，重新连接并选择。
+- 整批结束或取消时断开录音卡。开始传输后 KoeKit 会自行重建连接，所以原会话结束不算意外断开。
+- 打开录音库后只做本机检查：补登记已保存的文件，并列出上次中断的录音。不连接录音卡，也不自动下载。
+- 下载期间不做整文件校验。本机检查没做完时，下载先等它完成，可以取消；下载中（含暂停）要求检查，会推迟到整批结束后。
+  以后新增整文件校验的入口（例如手动重新核对），也要遵守这条规则。
+- 下载时只阻止空闲休眠。等待用户处理、结束或取消时立即放开；合盖仍会休眠，下载显示为中断。
+- 下载期间关闭窗口不退出 App。点 Dock 图标或用“前往”菜单可以重新打开窗口。
 
 ## 切换到卡热点
 

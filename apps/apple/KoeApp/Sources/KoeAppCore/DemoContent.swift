@@ -9,7 +9,7 @@ enum DemoContent {
 
     static let problems: [String: LibraryProblem] = [
         "missing": .missing, "incomplete": .incomplete, "replaced": .replaced, "damaged": .damaged, "in-use": .inUse, "no-access": .noAccess,
-        "newer-app": .needsNewerApp, "unknown-place": .placeUnknown, "unfinished": .unfinishedCreation
+        "newer-app": .needsNewerApp, "unknown-place": .placeUnknown, "unfinished": .unfinishedCreation, "download-open": .downloadNotFinished
     ]
 
     static func start(arguments: [String]) -> AppStart? {
@@ -57,7 +57,7 @@ enum DemoContent {
             recording(2, "客户访谈", hoursAgo: 24, bytes: 11_800_000),
             recording(3, nil, hoursAgo: 48, bytes: 2_400_000),
             recording(4, "文件缺失的录音", hoursAgo: 72, bytes: 5_200_000, file: .missing),
-            recording(5, "待核对的录音", hoursAgo: 24 * 40, bytes: 3_300_000, file: .needsReview),
+            recording(5, "待重验的录音", hoursAgo: 24 * 40, bytes: 3_300_000, file: .needsReview),
             recording(6, "一个特别长的标题，用来检查列表和详情在窄窗口里怎样换行或截断", hoursAgo: 24 * 400, bytes: 128_000),
             recording(7, "无法播放的录音", hoursAgo: 24 * 401, bytes: 640_000)
         ]

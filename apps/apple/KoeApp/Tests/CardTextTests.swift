@@ -32,6 +32,18 @@ import Testing
         #expect(CardProblem(CredentialFailure(status: -1)) == .keychainUnreadable)
     }
 
+    @Test func failedReadNamesWhatWentWrong() {
+        func problem(_ code: CardReadFailure.Code) -> CardProblem {
+            CardProblem(lost: .interrupted, reading: CardReadFailure(phase: .readListWindow, errorCode: code, elapsedMilliseconds: 1))
+        }
+        #expect(problem(.timeout) == .listTimeout && problem(.poweredOff) == .bluetoothOff && problem(.denied) == .permissionDenied)
+        #expect(problem(.identityChanged) == .differentCard)
+        for code in [CardReadFailure.Code.malformedFrame, .badCRC, .truncated, .invalidList, .unexpectedResponse, .incompleteWindow] {
+            #expect(problem(code) == .listUnreadable)
+        }
+        #expect(problem(.disconnected) == .interrupted && CardProblem(lost: .interrupted, reading: nil) == .interrupted)
+    }
+
     // Nothing was connected yet, so nothing can have been disconnected.
     @Test func interruptedScanIsNotCalledALostConnection() {
         #expect(CardProblem(ConnectionIssue.interrupted, whileScanning: true) == .scanNotStarted)

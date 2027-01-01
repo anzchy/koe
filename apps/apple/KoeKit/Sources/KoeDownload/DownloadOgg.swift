@@ -3,6 +3,10 @@ import Foundation
 public enum DownloadIssue: Error, Equatable, Sendable {
     case invalidSize, invalidTransfer, invalidOgg, missingCompletion, stalled, completionTimeout
     case storageFailure, cancelled, staleAttempt, sendUnconfirmed, reselectRequired, stateUnknown, busy, invalidOrder
+    // The peer's reply does not follow the card's Wi-Fi protocol. This run only:
+    // existing libraries accept a closed set of codes, so history keeps invalidTransfer.
+    case unexpectedReply
+    var recorded: DownloadIssue { self == .unexpectedReply ? .invalidTransfer : self }
 }
 
 public enum DownloadOgg {

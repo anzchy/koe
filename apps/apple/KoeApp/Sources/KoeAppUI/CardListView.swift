@@ -4,9 +4,12 @@ import SwiftUI
 /// The middle column of the card page: the nearby cards, then the connected card's recordings.
 struct CardColumn: View {
     let card: CardModel
+    let downloads: DownloadModel
 
     var body: some View {
-        if card.connectedCard != nil {
+        if downloads.phase != .idle {
+            DownloadList(downloads: downloads)
+        } else if card.connectedCard != nil {
             CardRecordingList(list: card.list)
         } else {
             NearbyCardList(card: card)
@@ -63,13 +66,13 @@ private struct CardRecordingRow: View {
     // The same facts are in the second line, so nothing depends on the color.
     private var symbol: (name: String, color: KoeColorValue)? {
         if recording.copy == .inLibrary { return ("checkmark.circle.fill", KoeTokens.Palette.successGraphic) }
-        let isOrdinary = recording.copy == .notDownloaded || recording.copy == nil
+        let isOrdinary = [nil, .notDownloaded, .interrupted].contains(recording.copy)
         if isOrdinary, !recording.isTooLarge, recording.clockDoubt == nil { return nil }
         return ("exclamationmark.triangle.fill", KoeTokens.Palette.warningGraphic)
     }
 }
 
-/// How much is selected. Downloading it is added with the download queue.
+/// How much is selected. The button that downloads it is in the detail column.
 private struct SelectionBar: View {
     let list: CardListModel
 
@@ -89,6 +92,7 @@ private struct SelectionBar: View {
 struct CardListPanel: View {
     let card: CardModel
     let connected: ConnectedCard
+    let downloads: DownloadModel
 
     var body: some View {
         let list = card.list
@@ -102,6 +106,12 @@ struct CardListPanel: View {
                 status(list)
                 if !list.explanations.isEmpty { explanations(list.explanations) }
                 VStack(spacing: KoeTokens.Spacing.sm) {
+                    // A list with a message has nothing selected, so there is never a second main button.
+                    if let choice = list.choice, downloads.canStart(from: card) {
+                        Button("下载 \(choice.count) 条到本机") { downloads.start(from: card) }
+                            .buttonStyle(KoePrimaryButtonStyle())
+                            .keyboardShortcut(.defaultAction)
+                    }
                     if let message = list.message, let action = message.action, let title = message.button {
                         Button(title) { list.perform(action) }
                             .buttonStyle(KoePrimaryButtonStyle())
