@@ -104,7 +104,9 @@ To download and register several recordings over Bluetooth after one confirmatio
    call `disconnect()` at the same time: `cancelRemaining()` alone waits for the running check.
 
 Before every file the policy reads the whole list once, directly before the download
-request, over new, authenticated connections to the same card. One list of `n` recordings
+request, over new, authenticated connections to the same card. Only the last count waits for
+late replies; what a contradiction after the other, complete replies can cause is listed in
+`docs/validation/ticket90-list-speed.md`. One list of `n` recordings
 takes `1 + 2 * ceil(n / 5)` connections, and the file takes one more: 42 for each file with
 100 recordings on the card. Another card, firmware or list ends the authorization, also
 when a check sees only a different count or contradictory values in one reply; restoring
