@@ -12,7 +12,7 @@ private func savedCopy(_ report: DownloadReport?) -> LocalCopy? {
     return nil
 }
 
-@Suite struct WiFiDownloadTests {
+@Suite(.ownThreads) struct WiFiDownloadTests {
     @Test func wifiAndBluetoothSaveTheSameBytesAndDigest() async throws {
         let bytes = try DownloadSyntheticOgg.exactSize(200_000)
         let wifi = try await WiFiBench.make([("synthetic", bytes.count)]) { _ in [.send(wifiWire(bytes)), .hold] }

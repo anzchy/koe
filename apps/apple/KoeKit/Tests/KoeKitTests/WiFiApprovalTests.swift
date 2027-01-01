@@ -52,7 +52,7 @@ private struct WiFiApprovalCard {
 
 private func isApproved(_ source: WiFiDownloadSource) async -> Bool { await source.approvedBatch != nil }
 
-@Suite struct WiFiApprovalTests {
+@Suite(.ownThreads) struct WiFiApprovalTests {
     @Test func approvalIsIssuedOnlyByASuccessfulCheckAndCoversOnlyItsOwnList() async throws {
         let card = WiFiApprovalCard(), source = card.source(WiFiHeldNetwork(stream: WiFiHeldStream()))
         #expect(await !isApproved(source))
