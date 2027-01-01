@@ -30,6 +30,11 @@ final class FakeWiFi: WiFiControl {
     var powerOnDelay = 0
     var powerOffDelay = 0
     private var pending: (pauses: Int, state: Snapshot)?
+    /// 模拟时钟：只有等待和检查端口会让它前进。
+    var clock = 1000.0
+    var portSeconds = 0.0
+    /// 每次等待实际多用的时间。
+    var oversleep = 0.0
 
     init(_ start: Snapshot) { now = start; original = start; autoJoin = start.associated ? start : nil }
 
@@ -62,8 +67,10 @@ final class FakeWiFi: WiFiControl {
         now = original
     }
     func disassociate() { calls.append("leave"); now = idle; staleLeft = 0; pending = lateAfterLeave }
-    func cardPort() -> PortResult { .reachable }
+    func cardPort() -> PortResult { clock += portSeconds; return .reachable }
+    func uptime() -> Double { clock }
     func pause(_ seconds: Double) {
+        clock += seconds + oversleep
         pauses += 1
         onPause?()
         if staleLeft > 0 { staleLeft -= 1 }
@@ -234,6 +241,45 @@ func options(_ restore: RestoreStrategy, hold: Int = 10) -> Options {
         let wifi = FakeWiFi(home)
         let report = session(wifi, options(.powerCycle), cancelled: { true })
         #expect(!wifi.calls.contains("join") && report.interrupted && !report.touched)
+    }
+
+    /// 每次端口检查用 3 秒时，标出的仍是真实秒数，总时长也不变长。
+    @Test func sampleSecondsIncludeThePortCheck() {
+        let wifi = FakeWiFi(home); wifi.portSeconds = 3
+        var choice = options(.powerCycle, hold: 20); choice.checkPort = true
+        var heldFor = 0.0
+        var lines: [String] = []
+        let report = session(wifi, choice, say: { line in
+            lines.append(line)
+            if line.hasPrefix("已加入卡热点") { heldFor = -wifi.clock }
+            if line.hasPrefix("正在核对并恢复") { heldFor += wifi.clock }
+        })
+        #expect(report.samples.map(\.second) == [0, 5, 10, 15])
+        #expect(heldFor == 20)
+        #expect(lines.contains { $0.hasPrefix("  第 15 秒：") })
+    }
+
+    /// 等待比要求的久时，标出实际秒数，而不是循环次数。
+    @Test func sampleSecondsFollowTheClockWhenPausesRunLong() {
+        let wifi = FakeWiFi(home); wifi.oversleep = 0.5
+        let report = session(wifi, options(.powerCycle, hold: 20))
+        #expect(report.samples.map(\.second) == [0, 6, 10, 15])
+    }
+
+    @Test func aRestoredEarlyEndAsksToLookAgainLater() {
+        func asks(_ report: Report) -> Bool { report.lines.contains { $0.contains("等约 1 分钟") && $0.contains("Wi-Fi 菜单") } }
+        let stopped = FakeWiFi(home)
+        let interrupted = session(stopped, options(.powerCycle), cancelled: { stopped.calls.contains("join") })
+        #expect(interrupted.exitCode == 130 && asks(interrupted))
+        let refused = FakeWiFi(home); refused.joinError = .system(domain: "fake", code: 7)
+        let failed = session(refused, options(.powerCycle))
+        #expect(failed.exitCode == 1 && asks(failed))
+        // 完成、没有动过网络，或已要求手动恢复时，不显示这一句。
+        #expect(!asks(session(FakeWiFi(home), options(.powerCycle))))
+        #expect(!asks(session(FakeWiFi(home), options(.powerCycle), cancelled: { true })))
+        let stuck = FakeWiFi(home); stuck.failPowerOff = true
+        let notRestored = session(stuck, options(.powerCycle), cancelled: { stuck.calls.contains("join") })
+        #expect(notRestored.exitCode == 3 && !asks(notRestored))
     }
 
     @Test func originallyOffIsTurnedOffAgain() {

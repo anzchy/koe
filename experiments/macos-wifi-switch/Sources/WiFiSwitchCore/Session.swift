@@ -31,6 +31,8 @@ public protocol WiFiControl {
     func disassociate()
     func cardPort() -> PortResult
     func pause(_ seconds: Double)
+    /// 只增不减的秒数，只用来算间隔。
+    func uptime() -> Double
 }
 
 public enum JoinOutcome: Equatable, Sendable { case connected, ambiguous, failed(ProbeError) }
@@ -44,6 +46,7 @@ public enum RestoreStep: String, Sendable {
     case reassociate = "不提供密码直接加入原网络"
 }
 
+/// `second`：从确认加入到开始这次读取，实际过去的整秒数。
 public struct Sample: Equatable, Sendable { public let second: Int; public let onCard: Bool; public let port: PortResult }
 
 public struct Report: Sendable {
@@ -76,7 +79,11 @@ public struct Report: Sendable {
         guard touched else { return lines + ["  没有执行会改变网络的步骤。"] }
         lines += ["  已离开卡热点：\(left.rawValue)", "  原网络：\(verdict.rawValue)",
                   "  起作用的恢复方式：\(restoredBy?.rawValue ?? "无")", "  互联网是否可用：没有检查"]
-        if !verdict.acceptable { lines += Self.manualSteps }
+        if !verdict.acceptable {
+            lines += Self.manualSteps
+        } else if exitCode != 0 {
+            lines.append("请等约 1 分钟，再到 Wi-Fi 菜单核对：系统可能稍后才完成切换。")
+        }
         return lines
     }
 
@@ -199,9 +206,15 @@ public struct SwitchSession {
     }
 
     private func hold(_ watch: Watch, samples: inout [Sample]) throws {
-        for second in 0..<options.hold {
+        // 按时钟计时，不数循环次数：一次端口检查最多要 3 秒，等待也可能比要求的久。
+        let start = control.uptime()
+        var next = 0
+        while true {
             try checkCancelled()
-            if second.isMultiple(of: 5) {
+            let second = Int(control.uptime() - start)
+            if second >= options.hold { return }
+            if second >= next {
+                next = (second / 5 + 1) * 5
                 let on = cardEvidence(original: watch.original, now: watch.look()) != .absent
                 let sample = Sample(second: second, onCard: on, port: options.checkPort ? control.cardPort() : .notChecked)
                 samples.append(sample)

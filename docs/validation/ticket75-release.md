@@ -1,0 +1,68 @@
+# Ticket 75 · 0.0.1 安装包：验证摘要（离线部分）
+
+## 结论
+
+打包脚本、内容检查和安装说明已写好，**还没有用它们做出过真实的包**。#75 的真卡验收没有开始，本票不能关闭。
+
+| 检查 | 结果 |
+|---|---|
+| 安装包规则与脚本测试（合成 App，替身工具） | 24 个通过（macOS，Python 3.14） |
+| 全部 Python 测试 | 待填 |
+| `tools/package_release.sh` 实跑 | 待填 |
+| 包的 SHA-256、大小、来源提交 | 待填 |
+| Wi-Fi 切换实验（#79）的 Swift 测试 | 待填；目前只通过语法检查 |
+| 目标 macOS 26 CI | 待填 |
+
+## 在真实产物上的发现
+
+用一份较早的 Release 产物试跑了检查规则，没有重新签名，也没有启动：
+
+- **编译产物含本机路径。** 调试符号里有 1134 处主目录路径。`strip -S` 之后为 0，所以脚本先去符号再签名。
+- **Intel 部分原本没有签名。** 链接器只给 Apple 芯片的部分做了临时签名，而 `codesign` 默认只显示一个架构。检查因此直接读取每个架构的签名。
+
+## 验收对应
+
+| 要求 | 依据 |
+|---|---|
+| 版本号来自工程，App、包名一致 | `test_version_identity_system_and_descriptions_follow_the_project`、`test_the_package_carries_the_version_and_its_digest` |
+| 只用临时签名，发现证书或团队编号就拒绝 | `test_any_certificate_team_or_missing_signature_is_refused`、`test_every_architecture_is_checked_for_a_signature` |
+| 没有密钥、传输层配置、热点信息、`.env`、签名文件 | `test_sensitive_files_are_refused`、`test_keys_configuration_and_hotspot_values_are_refused` |
+| 没有演示内容和钥匙串实测入口 | `test_demo_and_keychain_check_are_refused`，标记取自已有的 `check.py` |
+| 没有构建机路径和用户名 | `test_paths_and_names_of_the_build_machine_are_refused`、`test_every_file_is_searched_not_only_the_program` |
+| 只含预期文件，系统版本和架构正确 | `test_only_the_expected_files_are_accepted`、`test_architectures_and_minimum_system_of_the_program` |
+| 失败时不留下包 | `test_any_failure_leaves_no_package` |
+| 输出不含命中的内容 | `test_output_names_the_rule_and_never_the_content` |
+
+## 取舍
+
+- **用 zip，不用 dmg。** 不用挂载就能核对包里的每个文件，用户连按即可解压。代价是没有“拖到应用程序”的引导画面。
+- **解压后再查一遍。** 用户拿到的是解压后的 App，所以对它重新核对签名和内容。
+- **不覆盖同版本的包。** 脚本不删除任何文件，旧包由人移走。
+
+## 检查的边界
+
+- 密钥按格式查找：32 位十六进制文字和 PEM 私钥。以原始字节、拆开或编码后的形式写入的值查不出来，由打包前的两项源码凭据检查补充。
+- 前面带下划线的 32 位十六进制文字会放过，因为编译器给内部名称用的就是这种形式。
+- 热点信息只能核对仓库里已知的那一个值。本机 `.env` 和钥匙串里的值不读取，所以没有比对。
+- 构建机信息核对主目录、仓库位置、用户名和账户全名，不核对电脑名称。
+
+## #79 实验程序
+
+- 退出码 1 和 130 在动过网络并已恢复时，都会提醒等约 1 分钟再到 Wi-Fi 菜单核对。
+- “第 N 秒”原来是循环次数。每次端口检查最多 3 秒没有计入，端口一直连不上时，标“第 60 秒”实际约在第 96 秒。现在按系统的单调时钟计算，保持时长也随之准确。
+
+## 待验
+
+需要用户在场并单独授权：
+
+- 从全新状态配对、列清单、蓝牙下载、回听、退出重开。
+- Wi-Fi 下载，以及同一条录音用两种方式取回后比对。当前代码没有 Wi-Fi 快传的入口。
+- 一条 30 分钟以上的录音经 Wi-Fi 下载的总耗时，含切网和恢复。
+- 断开、切网失败和取消后的恢复；下载前后卡上原件仍在。
+
+需要实机，不涉及录音卡：
+
+- 从浏览器下载后，按安装说明首次打开；核对提示文字和按钮。
+- 更新后钥匙串、蓝牙和本地网络是否再次询问。
+- Intel Mac 和 macOS 26 上能否打开。
+- 发布 GitHub Release，并从发布页重新下载核对 SHA-256。
