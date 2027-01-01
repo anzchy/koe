@@ -15,7 +15,7 @@ struct LibraryDetailView: View {
             FirstUseGuide(connect: model.connectCard)
         case .ready:
             if let recording = library.selectedRecording {
-                RecordingHeader(library: library, recording: recording)
+                RecordingHeader(library: library, player: model.player, recording: recording)
             } else {
                 ColumnNote("选择一条录音")
             }
@@ -25,6 +25,7 @@ struct LibraryDetailView: View {
 
 private struct RecordingHeader: View {
     let library: LibraryModel
+    let player: PlayerModel
     let recording: Recording
     private let text = RecordingText()
 
@@ -46,7 +47,11 @@ private struct RecordingHeader: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            HStack(spacing: KoeTokens.Spacing.sm) { RecordingActions(library: library, recording: recording) }
+            if recording.file == .present { PlaybackBar(player: player, library: library) }
+            HStack(spacing: KoeTokens.Spacing.sm) {
+                if recording.file == .missing { Button("重新读取录音库") { Task { await library.load() } } }
+                RecordingActions(library: library, recording: recording)
+            }
         }
         .padding(KoeTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

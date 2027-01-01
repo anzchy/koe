@@ -266,7 +266,9 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
             nativeLastBatchSnapshot = value
             switch value.state {
             case .completed, .partial, .cancelled:
-                nativeAuthorization = nil; nativeBatch = nil; await access.finishDownloads()
+                let finished = nativeAuthorization?.id
+                nativeAuthorization = nil; nativeBatch = nil
+                if let finished { await access.finishDownloads(for: finished) }
             default: break
             }
             return value

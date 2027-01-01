@@ -49,6 +49,14 @@ enum Synthetic {
         return try await vault.key(for: saved)?.text
     }
 
+    /// The card goes away while the main actor is busy, so the model is told only after
+    /// what the test does next.
+    func dropLinksBeforeTheModelHearsOfIt() {
+        let radio = radio
+        Task.detached { await radio.dropLinks() }
+        Thread.sleep(forTimeInterval: 0.3)
+    }
+
     /// Waits for something that the model or radio does on its own time.
     func wait(tries: Int = 500, until condition: () async -> Bool) async -> Bool {
         for _ in 0..<tries {

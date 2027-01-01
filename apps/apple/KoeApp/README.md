@@ -39,6 +39,19 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 打开后出错时，它先关闭录音库再查明原因；这期间的其他调用会等待，然后重新打开。
 退出时先结束下载队列，再关闭录音库。
 
+## 播放
+
+`PlayerModel` 是整个 App 唯一的播放器，始终对应列表中选中的录音。规则都在这里，
+实际播放由 `AudioFileEngine` 调用系统的 `AVAudioPlayer` 完成，并在单独的队列上运行。
+
+- 选中另一条时暂停原录音并记住位置，不自动播放。位置只保留到退出为止。
+- 用户指定的位置，在引擎真正移到那里之前，不会被引擎返回的旧位置覆盖。
+- 是否放完由 `PlaybackTracker` 判断。系统声称在播放、位置却 2 秒不动（刚开始播放、定位或改倍速后放宽到 10 秒），
+  靠近结尾算放完，否则算中途停止。
+- 文件位置由 `LibraryAccess` 提供，文件只读打开。“文件缺失”和“待核对”的录音不打开。
+- 空格播放或暂停。焦点在输入框或按钮上时，空格仍归它们使用。
+- 首次播放后才接管媒体键。控制中心只显示“koe 录音”、时长、位置和倍速，不显示标题、文件名和录制时间。
+
 ## 演示模式
 
 只在 Debug 构建中存在，全部是模拟数据，窗口副标题会注明。启动参数：
@@ -48,6 +61,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - `--demo=many`：1000 条录音，用来检查滚动。
 - `--demo=loading`：一直停在读取中。
 - `--demo=missing`、`incomplete`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
+- `--demo=playing`、`paused`、`file-missing`、`undecodable`：播放中、暂停、文件缺失、不能解码。没有声音。
 
 文件缺失和待核对的录音在 `--demo=library` 中。
 
