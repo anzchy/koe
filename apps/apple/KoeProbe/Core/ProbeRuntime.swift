@@ -22,6 +22,11 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
     // before `access` is asked to end it.
     private var nativeAuthorization: ProbeNativeDownloadAuthorization?
     private var comparing = false // a list comparison and a download exclude each other
+    // `access` may already hold a grant that is not in `nativeAuthorization` yet.
+    private var authorizing = false
+    // Test seam: nil keeps the production path unchanged.
+    private var nativeSourceMade: (@Sendable () async -> Void)?
+    func setNativeSourceMadeForTesting(_ action: @escaping @Sendable () async -> Void) { nativeSourceMade = action }
     private var nativeBatch: ProbeBatchCoordinator?
     private var nativeBatchCancellation: Task<Void, Never>?
     private var nativeRecoveryOperation: UUID?
@@ -106,7 +111,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
         }
     }
     public func compareListing(progress: @escaping @Sendable (ProbeListProgress) async -> Void) async throws -> ProbeListComparison {
-        guard !comparing, !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ConnectionIssue.busy }
+        guard !comparing, !authorizing, !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ConnectionIssue.busy }
         comparing = true; defer { comparing = false }
         let value = await comparedLists(progress: progress)
         // No list of a comparison, whatever its conclusion, and no list read before it may
@@ -159,10 +164,12 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
         await access.disconnect()
     }
     public func makeNativeDownloadSource(_ authorization: ProbeNativeDownloadAuthorization) async throws -> ProbeNativeDownloadSource {
-        guard !comparing, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        guard !comparing, !authorizing, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        authorizing = true; defer { authorizing = false }
         let revision = nativeControlRevision
         let timing = nativeTimings.map { ProbeAccessTiming(recorder: $0, scope: .batch) }
         let source = try await access.makeDownloadSource(authorization, observer: timing)
+        await nativeSourceMade?()
         // A disconnect that arrived meanwhile has ended, or is about to end, this grant.
         guard nativeControlRevision == revision else { throw ProbeNativeDownloadFailure.revoked }
         nativeAuthorization = authorization

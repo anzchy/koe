@@ -139,7 +139,7 @@ public struct ProbeListComparison: Equatable, Sendable {
         if let full { lines.append(Self.text("旧规则", full)) }
         if let early { lines.append(Self.text("新规则", early)) }
         if let full {
-            lines.append("旧规则那一遍，回复收齐之后又到 \(full.lateFrames) 帧。不含最后一次总数核对，也不含录音卡主动发送的状态通知。")
+            lines.append("旧规则那一遍，回复收齐之后又到 \(full.lateFrames) 帧。不含最后一次总数核对、录音卡主动发送的状态通知和读取失败的请求。")
         }
         return lines
     }

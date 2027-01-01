@@ -25,6 +25,7 @@ private actor ComparisonGate {
             }
         } onCancel: { Task { await self.cancel() } }
     }
+    func open() { let pending = waiting; waiting = nil; pending?.resume() }
     private func cancel() {
         cancelled = true
         let pending = waiting; waiting = nil; pending?.resume(throwing: CancellationError())
@@ -371,6 +372,36 @@ private actor ProgressLog {
         _ = try await runtime.makeNativeDownloadSource(grant)
         await #expect(throws: ConnectionIssue.busy) { _ = try await runtime.compareListing { _ in } }
         #expect(await card.commands.count == 5)
+        await runtime.disconnect()
+    }
+
+    // KoeKit has made the grant, but the runtime has not taken note of it yet.
+    @Test func comparisonDoesNotStartWhileADownloadIsBeingAuthorized() async throws {
+        let card = ComparisonCard(steady(rows(8))), runtime = try await connected(ComparisonRadio(card)), gate = ComparisonGate()
+        let list = try await runtime.refresh().snapshot
+        let grant = try ProbeNativeDownloadAuthorization(snapshot: list, targets: [list.entries[0]],
+            outputDirectory: FileManager.default.temporaryDirectory, confirmedTargets: true, confirmedOutput: true)
+        await runtime.setNativeSourceMadeForTesting { try? await gate.wait() }
+        let work = Task { _ = try await runtime.makeNativeDownloadSource(grant) }
+        try await gate.untilReached()
+        await #expect(throws: ConnectionIssue.busy) { _ = try await runtime.compareListing { _ in } }
+        await #expect(throws: ProbeNativeDownloadFailure.busy) { _ = try await runtime.makeNativeDownloadSource(grant) }
+        #expect(await card.commands.count == 5)
+        await gate.open()
+        try await work.value
+        await #expect(throws: ConnectionIssue.busy) { _ = try await runtime.compareListing { _ in } }
+        #expect(await card.commands.count == 5)
+        await runtime.disconnect()
+    }
+
+    @Test func refusedAuthorizationDoesNotBlockAComparison() async throws {
+        let card = ComparisonCard(steady(rows(8))), runtime = try await connected(ComparisonRadio(card))
+        let list = try await runtime.refresh().snapshot
+        let grant = try ProbeNativeDownloadAuthorization(snapshot: list, targets: [list.entries[0]],
+            outputDirectory: FileManager.default.temporaryDirectory, confirmedTargets: true, confirmedOutput: true)
+        await runtime.listing.invalidate()
+        await #expect(throws: ProbeNativeDownloadFailure.incompleteList) { _ = try await runtime.makeNativeDownloadSource(grant) }
+        #expect(try await runtime.compareListing { _ in }.outcome == .identical)
         await runtime.disconnect()
     }
 }
