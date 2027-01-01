@@ -184,6 +184,34 @@ final class LibraryDatabase: @unchecked Sendable {
             return try load(db, predicate: "o.recording_id=?", arguments: [Self.key(id)])
         }
     }
+    // One query for the whole library, then metadata-only file checks outside the
+    // read transaction. Uses the same latest registration as recording(_:).
+    func recordingSummaries() throws -> [LibraryRecordingSummary] {
+        struct Listed: Sendable {
+            let id: RecordingID, title: String?, name: String, time: String, bytes: UInt64, path: String
+        }
+        let listed = try validatedRead { db in
+            try Row.fetchAll(db, sql: """
+                SELECT r.recording_id, r.title, s.original_name, s.recorded_time, s.byte_count AS source_bytes,
+                    c.relative_path, c.byte_count AS copy_bytes
+                FROM (SELECT max(rowid) AS latest FROM registration_operations GROUP BY recording_id) l
+                JOIN registration_operations o ON o.rowid=l.latest
+                JOIN logical_recordings r ON r.recording_id=o.recording_id
+                JOIN recording_sources s ON s.source_id=o.source_id
+                JOIN local_copies c ON c.copy_id=o.copy_id
+                """).map { row in
+                let sourceBytes: Int64 = row["source_bytes"], copyBytes: Int64 = row["copy_bytes"]
+                guard sourceBytes > 0, sourceBytes == copyBytes else { throw StoreIssue.storageUnavailable }
+                return Listed(id: RecordingID(try Self.uuid(row["recording_id"])), title: row["title"], name: row["original_name"],
+                              time: row["recorded_time"], bytes: UInt64(sourceBytes), path: row["relative_path"])
+            }
+        }
+        let states = try root.audioFileStates(listed.map { ($0.path, $0.bytes) })
+        return zip(listed, states).map { value, state in
+            LibraryRecordingSummary(id: value.id, title: value.title, originalName: value.name,
+                                    recordedTime: value.time, byteCount: value.bytes, fileState: state)
+        }
+    }
     func registration(_ id: OperationID) throws -> RegisteredRecording? {
         try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
