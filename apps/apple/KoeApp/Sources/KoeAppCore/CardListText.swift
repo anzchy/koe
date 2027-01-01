@@ -49,7 +49,7 @@ extension CardListModel {
     public var message: CardListMessage? {
         switch state {
         case .unread: return nil
-        case .reading: return CardListMessage(title: "正在读取清单", note: "录音越多，时间越长；1000 条至少需要 20 分钟。请让录音卡留在附近，读取时不要断开。", isBusy: true)
+        case .reading: return CardListMessage(title: "正在读取清单", note: "录音越多，时间越长。请让录音卡留在附近，读取时不要断开。", isBusy: true)
         case .failed(let problem):
             let part = recordings.isEmpty ? "" : "现在列出的 \(recordings.count) 条只是一部分。"
             return CardListMessage(title: problem.title, note: problem.note + part, action: .readAgain, isProblem: true)
@@ -94,8 +94,9 @@ extension CardListModel {
         case .notDownloaded: return "未下载"
         case .inLibrary: return "已在录音库中"
         case .fileMissing: return "本机文件缺失"
-        case .needsCheck: return "需要重新核对"
+        case .needsCheck: return "待重验"
         case .unsettled: return "待核对"
+        case .interrupted: return "上次没有下载完"
         case nil: break
         }
         switch library {
@@ -125,7 +126,8 @@ extension CardListModel {
         }
         explain("超过 \(Self.limit)。koe 还不能下载这么大的录音，它们仍在卡上。") { $0.isTooLarge }
         explain("待核对：上次下载的结果还没有确认，本机可能已有完整文件。请先不要重复下载。") { $0.copy == .unsettled }
-        explain("需要重新核对：本机文件和保存时不一样。请先在录音库中查看，不用重新下载。") { $0.copy == .needsCheck }
+        explain("待重验：本机文件和保存时不一样。请先在录音库中查看，不用重新下载。") { $0.copy == .needsCheck }
+        explain("上次没有下载完。可以重新选择，会从头下载。") { $0.copy == .interrupted }
         explain("的本机文件缺失。可以把文件放回录音文件夹，也可以选择重新下载。") { $0.copy == .fileMissing }
         explain("的录制时间晚于这台 Mac 的当前时间。录音卡的时钟或时区可能不对，koe 不会改动时间。") { $0.clockDoubt == .ahead }
         explain("的录制时间早于 \(ClockDoubt.earliestYear) 年。录音卡的时钟可能没有设置过，koe 不会改动时间。") { $0.clockDoubt == .tooEarly }

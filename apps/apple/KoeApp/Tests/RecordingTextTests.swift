@@ -37,7 +37,7 @@ import Testing
 
     @Test func fileStatesAreNamedInTheRowAndExplainedInTheDetail() {
         #expect(text.subtitle(recording(file: .missing)) == "12月23日 17:30 · 文件缺失")
-        #expect(text.subtitle(recording(file: .needsReview)) == "12月23日 17:30 · 待核对")
+        #expect(text.subtitle(recording(file: .needsReview)) == "12月23日 17:30 · 待重验")
         #expect(text.fileAdvice(.present) == nil)
         #expect(text.fileAdvice(.missing) != nil && text.fileAdvice(.needsReview) != nil)
     }

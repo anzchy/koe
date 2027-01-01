@@ -32,7 +32,7 @@ public struct RecordingText: Sendable {
         switch file {
         case .present: nil
         case .missing: "文件缺失"
-        case .needsReview: "待核对"
+        case .needsReview: "待重验"
         }
     }
 

@@ -40,6 +40,8 @@ public enum CardProblem: String, CaseIterable, Sendable {
     case unverifiedFirmware, differentCard, keychainUnreadable, unknown
     /// The card stopped answering while its list was read, which ended the connection.
     case listTimeout
+    /// An answer could not be understood while the list was read, which ended the connection.
+    case listUnreadable
 
     /// Names a cause only where KoeKit or the keychain reported that cause.
     init(_ error: any Error, whileScanning: Bool = false) {
@@ -75,6 +77,9 @@ public enum CardProblem: String, CaseIterable, Sendable {
         case .timeout: self = .listTimeout
         case .poweredOff: self = .bluetoothOff
         case .denied: self = .permissionDenied
+        case .identityChanged: self = .differentCard
+        case .malformedFrame, .oversizedBody, .badCRC, .truncated, .invalidList, .unknownCount, .incompleteList,
+             .unexpectedResponse, .incompleteWindow, .responseLimit: self = .listUnreadable
         default: self.init(issue)
         }
     }
@@ -93,4 +98,6 @@ public enum CardNotice: Equatable, Sendable {
     case keyNotSaved, newKeyNotSaved
     case oldKeyKept
     case disconnected
+    /// A download has ended, and the connection with it.
+    case downloadEnded
 }

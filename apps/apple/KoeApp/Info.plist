@@ -24,6 +24,8 @@
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>koe 只在你点按扫描或连接后使用蓝牙，用来查找并连接你的录音卡。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>koe 只在你确认使用 Wi-Fi 快传后访问本地网络，用来核对录音卡并从它的热点下载录音。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

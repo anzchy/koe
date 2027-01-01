@@ -85,13 +85,13 @@ import Testing
         let fixture = CardListFixture(names.map { .synthetic($0) }, copies: known)
         await fixture.open()
         fixture.list.selection = Set(fixture.list.recordings.map(\.id))
-        #expect(fixture.picked == ["fileMissing", "notDownloaded"])
+        #expect(fixture.picked == ["fileMissing", "interrupted", "notDownloaded"])
         fixture.list.selection = []
         fixture.list.selectAllNew()
-        #expect(fixture.picked == ["notDownloaded"])
+        #expect(fixture.picked == ["interrupted", "notDownloaded"])
         let texts = fixture.list.recordings.compactMap { fixture.list.status(of: $0) }
         #expect(Set(texts).count == CardCopy.allCases.count)
-        #expect(fixture.list.explanations.count == 3) // missing, changed and unsettled copies
+        #expect(fixture.list.explanations.count == 4) // missing, changed, unsettled and unfinished copies
     }
 
     @Test(arguments: LibraryProblem.allCases)

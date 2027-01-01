@@ -246,8 +246,8 @@ public actor BluetoothCardAccess {
                             forReview: Bool = true) async throws -> ListSnapshot {
         try validate(authorization)
         guard operation == nil else { throw CardDownloadFailure.busy }
-        let adapter = BluetoothListingAdapter { _, command, body in
-            try await self.read(authorization, command: command, body: body, observer: observer)
+        let adapter = BluetoothListingAdapter { _, command, body, isComplete in
+            try await self.read(authorization, command: command, body: body, until: isComplete, observer: observer)
         }
         let reader = RecordingListing(sessions: GrantSession(access: self, authorization: authorization),
                                       adapter: forReview ? ReviewListing(access: self, authorization: authorization, reader: adapter) : adapter,
@@ -334,14 +334,14 @@ public actor BluetoothCardAccess {
         guard grant?.authorization.id == authorization.id, physical?.generation == generation else { return }
         physical = nil; operation = nil
     }
-    private func read(_ authorization: CardDownloadAuthorization, command: UInt16, body: Data,
+    private func read(_ authorization: CardDownloadAuthorization, command: UInt16, body: Data, until isComplete: BluetoothWindowCheck?,
                       observer: (any CardAccessObserver)?) async throws -> [Data] {
         try ReadOnlyCommandPolicy.validate(command: command, body: body)
         let lease = try await acquire(authorization, attempt: nil, observer: observer)
         do {
-            let result = try await lease.connection.readOnlyWindow(command: command, body: body)
+            let result = try await lease.connection.readOnlyWindow(command: command, body: body, until: isComplete)
             await lease.connection.close(); release(authorization, generation: lease.connection.generation)
-            return result
+            return result.replies
         } catch {
             await lease.connection.close(); release(authorization, generation: lease.connection.generation)
             throw error
