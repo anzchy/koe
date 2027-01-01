@@ -386,6 +386,19 @@ import Observation
     /// Whether the card is still connected, and through this connection.
     func holds(_ lent: BluetoothCardAccess) -> Bool { lent === access && connectedCard != nil }
 
+    /// Like `holds`, but asks KoeKit: a failed read can arrive here before the news that it
+    /// ended the connection. A loss that was not heard of yet is shown at once.
+    func stillHolds(_ lent: BluetoothCardAccess) async -> Bool {
+        let state = await lent.sessions.status(), reading = await lent.readFailure()
+        guard holds(lent) else { return false }
+        if case .failed(let issue) = state {
+            connectionLost(CardProblem(lost: issue, reading: reading), of: lent)
+        } else if let reading { // KoeKit closes the connection whenever a read fails
+            connectionLost(CardProblem(lost: .interrupted, reading: reading), of: lent)
+        }
+        return holds(lent)
+    }
+
     /// From the first transfer on, KoeKit replaces this connection with its own ones, and
     /// the session reports that it has ended. That is not a lost connection, so nobody
     /// listens any more; the download reports its own problems. `false` if the connection

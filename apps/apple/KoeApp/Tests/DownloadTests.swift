@@ -409,6 +409,19 @@ import Testing
         await fixture.app.close()
     }
 
+    // The failed read can come first. Its reason must not depend on who is faster.
+    @Test func lossThatTheCardPageHasNotHeardOfIsFound() async throws {
+        let fixture = try await DownloadFixture(), card = fixture.card.model
+        let lent = try #require(card.beginDownload())
+        #expect(await card.stillHolds(lent))
+        fixture.card.dropLinksBeforeTheModelHearsOfIt()
+        #expect(card.holds(lent)) // not heard of yet
+        #expect(await !card.stillHolds(lent))
+        #expect(card.phase == .problem(.interrupted))
+        card.endDownload(over: lent)
+        await fixture.app.close()
+    }
+
     // A new scan makes a new connection. The download still has the lost one.
     @Test func newerConnectionIsNeitherTakenOverNorEnded() async throws {
         let fixture = try await DownloadFixture(), card = fixture.card.model
