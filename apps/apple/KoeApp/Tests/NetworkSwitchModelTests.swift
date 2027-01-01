@@ -483,6 +483,21 @@ import Testing
         #expect(fixture.report?.ending == .done)
     }
 
+    // The user is gone already, so there is nobody to read why it was not begun.
+    @Test func cancellingWhileTheRecordFailsNeedsNoAnswer() async {
+        let saving = Gate(closed: true), hotspot = UnusedHotspot()
+        let fixture = SwitchFixture(marker: MemorySwitchMarker(failsSaving: true, beforeSaving: { await saving.pass() }))
+        fixture.model.offer(hotspot, account: SyntheticHotspot.account)
+        await fixture.settle()
+        fixture.model.start()
+        await saving.arrival()
+        fixture.model.cancel()
+        await saving.open()
+        await fixture.settle()
+        #expect(fixture.model.phase == .idle && hotspot.count == 1)
+        #expect(fixture.model.canQuit && fixture.model.canOffer)
+    }
+
     @Test func lookingAtTheNetworkCanBeCancelled() async {
         let fixture = SwitchFixture(), hotspot = fixture.hotspot()
         await fixture.ticks.close()
@@ -804,6 +819,27 @@ import Testing
         #expect(fixture.model.quitNotice == .alreadyClosed)
         await fixture.endForQuit()
         #expect(await hotspot.count(.close) == 1)
+    }
+
+    // The connection that could close it is gone.
+    @Test(arguments: [HotspotClosure.stillOpen, .unknown(.connectionLost)])
+    func quittingWithoutAConnectionPromisesNoClosing(closure: HotspotClosure) async {
+        let fixture = SwitchFixture()
+        await fixture.run(fixture.hotspot(closures: [closure], canClose: false))
+        #expect(!fixture.model.canQuit && fixture.model.quitNotice == .cannotClose)
+        let closed = SwitchFixture()
+        await closed.run(closed.hotspot(canClose: false)) // given up after the card confirmed
+        #expect(closed.model.quitNotice == .alreadyClosed)
+    }
+
+    @Test func quittingDuringATransferWithoutAConnectionPromisesNoClosing() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(canClose: false)
+        await hotspot.gate(.use).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.gate(.use).arrival()
+        #expect(fixture.model.quitNotice == .cannotClose)
+        await fixture.endForQuit()
     }
 
     // After a restart there is no connection to the card.

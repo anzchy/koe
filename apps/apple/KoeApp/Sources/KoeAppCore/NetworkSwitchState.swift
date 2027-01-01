@@ -67,7 +67,8 @@ public enum QuitNotice: CaseIterable, Sendable {
     /// The closing was not confirmed, and is asked for once more.
     case closesAgain
     case alreadyClosed
-    /// Left over from an earlier run: there is no connection to the card.
+    /// There is no connection that could close it: it was given up or lost, or the switch is
+    /// left over from an earlier run.
     case cannotClose
 }
 
@@ -122,11 +123,15 @@ protocol CardHotspot: Sendable {
     func use(onCard: @escaping @MainActor @Sendable () -> Void) async
     /// Must return within a limited time, with `unknown` if nothing was confirmed.
     func close() async -> HotspotClosure
+    /// Whether `close` can still reach the card. Answered at once, for the question before
+    /// quitting.
+    @MainActor var canClose: Bool { get }
     /// The switch ended before `open`. None of the steps above was or will be called.
     @MainActor func unused()
 }
 
 extension CardHotspot {
     func lost() async -> SwitchEnding? { nil }
+    @MainActor var canClose: Bool { true }
     @MainActor func unused() {}
 }

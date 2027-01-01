@@ -92,9 +92,10 @@ import Observation
     }
     /// What to tell the user who quits although `canQuit` is false.
     public var quitNotice: QuitNotice {
-        guard hotspot != nil else { return .cannotClose }
-        if hotspotEnd == nil { return .stopsAndCloses }
-        return isClosingUnconfirmed ? .closesAgain : .alreadyClosed
+        guard let hotspot else { return .cannotClose }
+        if hotspotEnd != nil, !isClosingUnconfirmed { return .alreadyClosed }
+        guard hotspot.canClose else { return .cannotClose }
+        return hotspotEnd == nil ? .stopsAndCloses : .closesAgain
     }
     /// The card was asked to close its hotspot, but did not confirm it.
     private var isClosingUnconfirmed: Bool { hotspotEnd == .stillOpen || hotspotEnd == .unknown }
@@ -251,6 +252,7 @@ import Observation
         before = OriginalWiFi(reading)
         do { try await marker.save(before.kind) } catch {
             try? await marker.clear()
+            guard !Task.isCancelled else { reset(); return nil } // nobody waits for the reason
             phase = .refused(.notRecorded)
             return nil
         }

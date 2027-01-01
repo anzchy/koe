@@ -22,7 +22,7 @@ final class LoopbackCard: @unchecked Sendable {
     private let queue = DispatchQueue(label: "koe.test.app-card")
     private let listener: NWListener
     private let files: [String: Data]
-    private let replies: [String: Reply]
+    private var replies: [String: Reply]
     private var connections: [NWConnection] = []
     private var requests: [String] = []
     private var heldName: String?
@@ -62,6 +62,9 @@ final class LoopbackCard: @unchecked Sendable {
     var served: [String] { queue.sync { requests } }
     /// Also counts connections that asked for nothing.
     var connectionCount: Int { queue.sync { connections.count } }
+
+    /// For the requests from now on.
+    func answer(_ name: String, with reply: Reply) { queue.sync { replies[name] = reply } }
 
     /// The request for this file gets no answer until `release`.
     func hold(_ name: String) { queue.sync { heldName = name } }
@@ -257,6 +260,13 @@ actor JoiningNetwork: NetworkReader {
     func systemReportsNetwork() -> Bool { true }
 }
 
+/// How long each check of the list is good for, in the order of the checks. Then as in the app.
+final class ApprovalLifetimes: Sendable {
+    private let coming: OSAllocatedUnfairLock<[Duration]>
+    init(_ coming: [Duration]) { self.coming = OSAllocatedUnfairLock(initialState: coming) }
+    func next() -> Duration { coming.withLock { $0.isEmpty ? WiFiDownloadTiming().approvalLifetime : $0.removeFirst() } }
+}
+
 /// Whether the switch still waits between its readings.
 private final class Patience: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: false)
@@ -278,16 +288,19 @@ private final class Patience: Sendable {
     var downloads: DownloadModel { base.downloads }
     var radio: DemoRadio { base.radio }
 
+    /// `close` is how long the card has to confirm the closing. Short only for a card that
+    /// never does, because that is known only when the time is over.
     init(_ names: [String] = ["one"], replies: [String: LoopbackCard.Reply] = [:], in folder: TestFolder? = nil,
          storage: DownloadStorage = DownloadStorage(), marker: MemorySwitchMarker = MemorySwitchMarker(),
-         approvalLifetime: Duration = .seconds(120), write: Duration = .seconds(5), hasLogin: Bool = true) async throws {
+         approvals: [Duration] = [], close: Duration = .seconds(10), hasLogin: Bool = true) async throws {
         let files = names.map { ($0, DownloadFixture.audio($0)) }
         server = try LoopbackCard(files: Dictionary(uniqueKeysWithValues: files), replies: replies)
         sockets = LoopbackNetwork(port: try await server.start())
+        let lifetimes = ApprovalLifetimes(approvals)
         let route = WiFiRoute(network: sockets, endpoint: { try WiFiEndpoint(address: "127.0.0.1", port: 1) },
-                              hotspot: HotspotTiming(open: .seconds(10), close: .milliseconds(500), write: write),
-                              transfer: WiFiDownloadTiming(connect: .seconds(10), trailingQuiet: .milliseconds(50),
-                                                           approvalLifetime: approvalLifetime))
+                              hotspot: HotspotTiming(open: .seconds(10), close: close),
+                              transfer: { WiFiDownloadTiming(connect: .seconds(10), trailingQuiet: .milliseconds(50),
+                                                             approvalLifetime: lifetimes.next()) })
         base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route)
         reader = JoiningNetwork(base.radio)
         self.marker = marker

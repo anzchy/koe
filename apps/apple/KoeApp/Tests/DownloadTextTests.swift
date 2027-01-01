@@ -90,6 +90,17 @@ import Testing
         }
     }
 
+    // Nothing may have been saved, and the hotspot may still be open.
+    @Test func checkOfAllOriginalsSaysOnlyWhatIsSo() {
+        func note(saved: Int, mayBeOpen: Bool) -> String {
+            text.note(.running(.confirmingAll), saved: saved, unregistered: 0, total: 2, mayHotspotBeOpen: mayBeOpen)
+        }
+        for mayBeOpen in [false, true] {
+            #expect(!note(saved: 0, mayBeOpen: mayBeOpen).contains("已入库") && note(saved: 1, mayBeOpen: mayBeOpen).contains("已入库"))
+            for saved in [0, 1] { #expect(note(saved: saved, mayBeOpen: mayBeOpen).contains("可能还开着") == mayBeOpen) }
+        }
+    }
+
     @Test func expiredCheckIsNotAnInterruption() {
         #expect(!DownloadProblem.approvalExpired.title.contains("中断"))
         #expect(DownloadProblem.approvalExpired.note.contains("重新核对"))

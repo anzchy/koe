@@ -45,7 +45,8 @@ the stubs are synthetic descriptors; no recording files are opened.
   as possibly sent (`sendUnconfirmed`), and its late result is dropped.
 - `BluetoothCardAccess.makeHotspot(_:)` gives the App that controller under a download
   authorization (#74). It connects only when the controller opens, and holds the card's
-  only connection until `end()`. `approve` refuses it unless the selection comes from the
+  only connection until `end()`. `isGone` says at once whether that connection was given up
+  or lost, after which nothing can switch the hotspot off. `approve` refuses it unless the selection comes from the
   same session; connecting to the same card again is another session.
 - `WiFiDownloadSource` is a `DownloadSource`, so selection, size, Ogg, digest,
   publication, registration and cancellation stay in the existing queue. Call

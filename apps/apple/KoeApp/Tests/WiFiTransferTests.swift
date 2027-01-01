@@ -111,9 +111,8 @@ import Testing
 
     // The same run of the app, from the lapsed check to the saved recording.
     @Test func expiredCheckIsNotAnInterruptionAndCanBeRepeated() async throws {
-        let fixture = try await WiFiFixture(approvalLifetime: .seconds(4))
+        let fixture = try await WiFiFixture(approvals: [.zero]) // only the first check has lapsed at once
         #expect(await fixture.offer())
-        try await Task.sleep(for: .seconds(4.5))
         fixture.network.start()
         #expect(await fixture.isOver())
         #expect(fixture.downloads.phase == .paused(.approvalExpired) && fixture.report?.ending == .expired)
@@ -129,14 +128,14 @@ import Testing
         await fixture.close()
     }
 
-    // Typing takes its time, and the check of the list is good for a short one only.
+    // Typing takes its time, and the check of the list is good for a short one only. That
+    // time begins with the check, so nothing may be asked of the card before.
     @Test func loginIsEnteredBeforeTheListIsChecked() async throws {
-        let fixture = try await WiFiFixture(approvalLifetime: .seconds(4), hasLogin: false)
+        let fixture = try await WiFiFixture(hasLogin: false)
         let requests = await fixture.radio.requests, attempts = await fixture.radio.attempts
         fixture.choose()
         #expect(await fixture.wait { fixture.network.phase == .enteringLogin })
         #expect(fixture.downloads.phase == .idle)
-        try await Task.sleep(for: .seconds(4.5))
         #expect(fixture.network.login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) == nil)
         await fixture.network.login.settle()
         #expect(fixture.downloads.phase == .idle)
@@ -240,7 +239,27 @@ import Testing
         #expect(await fixture.isOver())
         #expect(fixture.downloads.phase == .paused(.hotspotLost) && fixture.server.served == ["one"])
         #expect(fixture.report?.hotspot == .unknown) // nobody confirmed that it is off
+        #expect(fixture.downloads.mayHotspotBeOpen && fixture.network.quitNotice == .cannotClose)
         #expect(fixture.base.results == [.saved, .failed] && fixture.base.originals == [.present, .notChecked])
+        await fixture.close()
+    }
+
+    @Test func interruptedRecordingIsRepeatedOverWiFi() async throws {
+        let names = ["one", "two", "three"], fixture = try await WiFiFixture(names, replies: ["two": .breaks(after: 10)])
+        #expect(await fixture.run())
+        #expect(fixture.downloads.phase == .paused(.interrupted) && fixture.base.results == [.saved, .failed, .waiting])
+        fixture.server.answer("two", with: .whole)
+        await fixture.finishSwitch()
+        fixture.downloads.perform(.useWiFi)
+        #expect(await fixture.isAsked())
+        #expect(fixture.server.served == ["one", "two"]) // not before the user agrees again
+        fixture.network.start()
+        #expect(await fixture.isOver())
+        #expect(fixture.downloads.phase == .finished(.completed))
+        #expect(fixture.server.served == ["one", "two", "two", "three"]) // what is saved is not sent again
+        #expect(await fixture.radio.files.isEmpty)
+        #expect(fixture.base.results == [.saved, .saved, .saved] && fixture.base.originals == [.present, .present, .present])
+        #expect(try await fixture.base.copies(names) == [.inLibrary, .inLibrary, .inLibrary])
         await fixture.close()
     }
 
@@ -348,7 +367,7 @@ import Testing
             // `hold` keeps what is held now; only this lets the closing go on.
             await fixture.radio.release()
             try #require(await fixture.wait { await fixture.radio.isHolding })
-            #expect(fixture.downloads.phase == .running(.confirmingAll))
+            #expect(fixture.downloads.phase == .running(.confirmingAll) && !fixture.downloads.mayHotspotBeOpen)
         }
     }
 
@@ -368,7 +387,7 @@ import Testing
     // MARK: Closing that is not confirmed
 
     @Test func unconfirmedClosingKeepsTheOriginalsToBeChecked() async throws {
-        let fixture = try await WiFiFixture()
+        let fixture = try await WiFiFixture(close: .seconds(1))
         await fixture.radio.update { $0.hotspot = .staysOn }
         #expect(await fixture.run())
         #expect(fixture.downloads.phase == .paused(.hotspotNotClosed) && fixture.base.originals == [.pending])
@@ -377,14 +396,14 @@ import Testing
         await fixture.radio.update { $0.hotspot = .works }
         fixture.network.recheck()
         #expect(await fixture.isOver())
-        #expect(fixture.report?.hotspot == .closed)
+        #expect(fixture.report?.hotspot == .closed && !fixture.downloads.mayHotspotBeOpen)
         #expect(fixture.downloads.phase == .finished(.completed) && fixture.base.originals == [.present])
         await fixture.close()
     }
 
     // The link takes the command and never says so. The switch has to go on all the same.
     @Test func closingGoesOnWhenAWriteNeverReturns() async throws {
-        let fixture = try await WiFiFixture(write: .seconds(1))
+        let fixture = try await WiFiFixture()
         await fixture.radio.hold { $0 == .hotspot(false) }
         #expect(await fixture.run())
         #expect(await fixture.radio.requests.filter { $0 == .hotspot(false) }.count == 2) // asked once more
@@ -393,12 +412,55 @@ import Testing
     }
 
     @Test func originalsCanBeCheckedWithoutAConfirmedClosing() async throws {
-        let fixture = try await WiFiFixture()
+        let fixture = try await WiFiFixture(close: .seconds(1))
         await fixture.radio.update { $0.hotspot = .staysOn }
         #expect(await fixture.run())
         await fixture.perform(.checkCard)
         #expect(fixture.downloads.phase == .finished(.completed) && fixture.base.originals == [.present])
         #expect(fixture.report?.hotspot == .stillOpen) // the other result stays as it is
+        await fixture.close()
+    }
+
+    enum Loss: CaseIterable, Sendable { case checkingTheCard, endingTheBatch, bluetooth }
+
+    // Each of them ends the only connection that could close the hotspot.
+    @Test(arguments: Loss.allCases) func quittingPromisesAClosingOnlyWithAConnection(loss: Loss) async throws {
+        let fixture = try await WiFiFixture(close: .seconds(1))
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(!fixture.network.canQuit && fixture.network.quitNotice == .closesAgain)
+        switch loss {
+        case .checkingTheCard: await fixture.perform(.checkCard)
+        case .endingTheBatch: await fixture.perform(.end)
+        case .bluetooth: await fixture.radio.dropLinks()
+        }
+        #expect(await fixture.wait { fixture.network.quitNotice == .cannotClose })
+        #expect(!fixture.network.canQuit && fixture.report?.hotspot == .stillOpen)
+        await fixture.close()
+    }
+
+    @Test func checkWithoutASavedRecordingSaysSo() async throws {
+        let fixture = try await WiFiFixture(replies: ["one": .breaks(after: 10)], close: .seconds(1))
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(fixture.downloads.phase == .paused(.hotspotNotClosed))
+        await fixture.radio.hold { $0 == .list }
+        fixture.downloads.perform(.checkCard)
+        #expect(await fixture.wait { await fixture.radio.isHolding })
+        #expect(fixture.downloads.phase == .running(.confirmingAll))
+        #expect(fixture.downloads.savedCount == 0 && fixture.downloads.mayHotspotBeOpen) // see `DownloadTextTests`
+        await fixture.radio.release()
+        #expect(await fixture.isOver())
+        #expect(fixture.downloads.phase == .paused(.interrupted))
+        // Another try that opens nothing says nothing about the first hotspot.
+        await fixture.reader.stayAway() // the hotspot is on, but the Mac has left it
+        await fixture.finishSwitch()
+        fixture.downloads.perform(.useWiFi)
+        #expect(await fixture.isAsked())
+        await fixture.radio.update { $0.connectFailure = .bluetoothOff }
+        fixture.network.start()
+        #expect(await fixture.isOver())
+        #expect(fixture.report?.hotspot == .notOpened && fixture.downloads.mayHotspotBeOpen)
         await fixture.close()
     }
 

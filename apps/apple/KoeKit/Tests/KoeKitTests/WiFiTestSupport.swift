@@ -70,7 +70,7 @@ actor HotspotLinkStub: HotspotLink {
     /// Without the limit under test the run would hang. This ends the writes long after it.
     nonisolated func releasingWritesLater() -> Task<Void, Never> {
         Task {
-            do { try await ContinuousClock().sleep(for: .seconds(10)) } catch { return }
+            do { try await ContinuousClock().sleep(for: .seconds(30)) } catch { return }
             await self.releaseWrites()
         }
     }
@@ -84,8 +84,8 @@ actor HotspotLinkStub: HotspotLink {
 // Only for scripts that deliberately leave a command unanswered.
 let quickHotspot = HotspotTiming(open: .milliseconds(500), close: .milliseconds(500))
 let steadyHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5))
-// Only for writes that never return.
-let stuckHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(1))
+// Only for writes that never return. The others must return within the same limit.
+let stuckHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(3))
 
 // The production connector with one change: it requires loopback instead of Wi-Fi.
 let loopbackNetwork = LocalNetworkConnector(interface: .loopback)

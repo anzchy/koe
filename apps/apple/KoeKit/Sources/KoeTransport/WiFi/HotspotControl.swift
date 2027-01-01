@@ -1,5 +1,6 @@
 import Foundation
 import KoeProtocol
+import os
 
 // Allow-list for the Bluetooth link that owns the hotspot. Command AND body must
 // match exactly; delete, clear, clock, upgrade and everything else are refused
@@ -96,13 +97,20 @@ public actor HotspotController {
     private var mayBeOn = false
     private var on = false // confirmed by the card and not withdrawn since
     private var openingConfirmed = false
-    private var lost = false
+    private nonisolated let linkState = OSAllocatedUnfairLock(initialState: false)
+    private var lost: Bool {
+        get { isLinkLost }
+        set { linkState.withLock { $0 = newValue } }
+    }
     private var contradicted = false
 
     public init(link: any HotspotLink, timing: HotspotTiming = HotspotTiming()) { sender = HotspotSender(link: link); self.timing = timing }
     deinit { pump?.cancel() }
 
     public var isOpen: Bool { on && !lost && closing == nil }
+    // The connection has ended, so no command can reach the card any more. Readable
+    // without waiting, also while a command is under way.
+    package nonisolated var isLinkLost: Bool { linkState.withLock { $0 } }
     // For binding a list check to this one opening: it must have finished while the
     // controller was still unused. A controller never opens twice.
     package private(set) var openingStarted: ContinuousClock.Instant?

@@ -158,7 +158,7 @@ struct DownloadBatch: Sendable {
         let reply = CardReply(), requests = plans.map(\.request)
         let verifier = DownloadSelectionVerifier(sessions: review, lists: review, baseline: authorization.snapshot)
         let source = WiFiDownloadSource(verifier: verifier, hotspot: connection.controller, hotspotSession: connection.session,
-                                        network: route.network, endpoint: route.endpoint, timing: route.transfer,
+                                        network: route.network, endpoint: route.endpoint, timing: route.transfer(),
                                         onCardConfirmed: { _ in reply.confirm() })
         switch await source.approve(requests) {
         case .unchanged:
