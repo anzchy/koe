@@ -21,8 +21,17 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
     }
     private let library: KoeLibrary
     private let selections: [ListingSelection]
-    private let sessions: any SessionProviding
-    private let lists: any ListProviding
+    // How a selection is checked before its file request. There is no "skip" case:
+    // Wi-Fi needs the evidence of a list check that really succeeded.
+    private enum Review: Sendable {
+        case live(any SessionProviding, any ListProviding)
+        case approvedBatch(WiFiBatchApproval)
+    }
+    private let review: Review
+    // How far one check goes. The whole list is read exactly once for each file, as late
+    // as possible: directly before its request. `begin` only refuses what is already
+    // known to have ended, so a list change is found after the intent has been written.
+    private enum Depth: Sendable { case local, beforeIntent, beforeRequest }
     private let batchID: BatchID
     private let mode: DownloadRegistrationMode
     private let observer: ManagedPublicationObserver?
@@ -30,13 +39,23 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
     public init(library: KoeLibrary, selection: ListingSelection, sessions: any SessionProviding,
                 lists: any ListProviding, batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
                 observer: ManagedPublicationObserver? = nil) {
-        self.library = library; selections = [selection]; self.sessions = sessions; self.lists = lists
+        self.library = library; selections = [selection]; review = .live(sessions, lists)
         self.batchID = batchID; self.mode = mode; self.observer = observer
     }
     public init(library: KoeLibrary, selections: [ListingSelection], sessions: any SessionProviding,
                 lists: any ListProviding, batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
                 observer: ManagedPublicationObserver? = nil) {
-        self.library = library; self.selections = selections; self.sessions = sessions; self.lists = lists
+        self.library = library; self.selections = selections; review = .live(sessions, lists)
+        self.batchID = batchID; self.mode = mode; self.observer = observer
+    }
+    // Wi-Fi only. While the hotspot is open the card's list cannot be read, so the
+    // whole batch was checked once before; each file is then held to that approval,
+    // the same card and an open hotspot. Library, capacity, ownership, receipt and
+    // registration rules are the same code as above.
+    public init(library: KoeLibrary, selections: [ListingSelection], approvedBatch: WiFiBatchApproval,
+                batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
+                observer: ManagedPublicationObserver? = nil) {
+        self.library = library; self.selections = selections; review = .approvedBatch(approvedBatch)
         self.batchID = batchID; self.mode = mode; self.observer = observer
     }
     public nonisolated func accepts(_ request: DownloadRequest) -> Bool {
@@ -61,15 +80,23 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
         guard matching.count == 1, let selected = matching.first, selected.downloadRequired else { throw StoreIssue.invalidRequest }
         return selected
     }
-    private func check(_ context: ManagedDownloadContext, id: UUID, permit: ManagedDownloadPermit?, live: Bool = false) async throws {
+    private func check(_ context: ManagedDownloadContext, id: UUID, permit: ManagedDownloadPermit?, depth: Depth = .local) async throws {
         let layout = try await library.validateManagedRoot(); _ = try owned(context, id: id, permit: permit)
         guard ManagedPublicationDirectoryPath.same(layout.audioDirectory, context.directory) else { throw StoreIssue.rootIdentityMismatch }
         try permit?.directory.validateNow()
         _ = try selection(context) // immutable pre-request binding remains required
-        guard live else { return } // after begin, never touch the card/session/list
+        guard depth != .local else { return } // after the request, never touch the card/session/list
         let selected = try selection(context)
-        let verifier = DownloadSelectionVerifier(sessions: sessions, lists: lists, baseline: selected.userSnapshot)
-        let result = await verifier.check(context.request); _ = try owned(context, id: id, permit: permit)
+        let result: DownloadVerification
+        switch review {
+        case .live(let sessions, let lists):
+            let verifier = DownloadSelectionVerifier(sessions: sessions, lists: lists, baseline: selected.userSnapshot)
+            if depth == .beforeRequest { result = await verifier.check(context.request) }
+            else { result = await verifier.refusalWithoutListRead(context.request) ?? .unchanged }
+        case .approvedBatch(let approval):
+            result = await approval.confirm(context.request, listedIn: selected.userSnapshot)
+        }
+        _ = try owned(context, id: id, permit: permit)
         guard case .unchanged = result else { throw StoreIssue.invalidRequest }
         _ = try await library.validateManagedRoot(); _ = try owned(context, id: id, permit: permit)
         try permit?.directory.validateNow()
@@ -78,7 +105,7 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
         guard operations[context.attemptID] == nil else { throw StoreIssue.operationConflict }
         let id = UUID(); operations[context.attemptID] = Operation(id: id, context: context)
         do {
-            try await check(context, id: id, permit: nil, live: true)
+            try await check(context, id: id, permit: nil, depth: .beforeIntent)
             let directory = try await library.withValidatedDatabase { try $0.managedDownloadDirectory() }
             _ = try owned(context, id: id)
             try directory.validateCapacity(for: context.request.entry.byteCount)
@@ -107,8 +134,14 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
     public func validateRequest(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit) async throws {
         guard let existing = operations[context.attemptID] else { throw StoreIssue.operationConflict }
         let current = try owned(context, id: existing.id, permit: permit)
-        try await check(context, id: current.id, permit: permit, live: true)
-        try permit.directory.validateCapacity(for: context.request.entry.byteCount)
+        do {
+            try await check(context, id: current.id, permit: permit, depth: .beforeRequest)
+            try permit.directory.validateCapacity(for: context.request.entry.byteCount)
+        } catch {
+            // The intent stays without a receipt: no file was requested for it.
+            if operations[context.attemptID]?.id == current.id { operations[context.attemptID]?.issue = error as? StoreIssue ?? .storageUnavailable }
+            throw error
+        }
     }
     public func prepare(_ context: ManagedDownloadContext, permit: ManagedDownloadPermit, material: DownloadPreparedPublication) async throws -> ManagedPublicationPlan {
         guard let current = operations[context.attemptID] else { throw StoreIssue.operationConflict }

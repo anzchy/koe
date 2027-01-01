@@ -578,6 +578,17 @@ struct DownloadDispositionSelection: Sendable {
     let validateOriginal: (@Sendable () throws -> Void)?
 }
 extension LibraryDatabase {
+    // For the metadata-only list. No receipt, or an unreadable one, explains nothing:
+    // the file then stays in review instead of failing the whole list.
+    func publicationReceipt(for copy: LibraryCopy) -> DownloadPublicationReceipt? {
+        try? validatedRead { db -> DownloadPublicationReceipt? in
+            guard try handoffInstalled(db),
+                  let operation = try String.fetchOne(db, sql: "SELECT operation_id FROM download_registration_handoffs WHERE target_path=?",
+                                                      arguments: [copy.relativePath.value]),
+                  let id = UUID(uuidString: operation) else { return nil }
+            return try storedDownload(OperationID(id), db: db)?.receipt
+        }
+    }
     func inspectReusableDownloadCopy(_ copy: LibraryCopy, cooperateWithCancellation: Bool = false) throws -> LibraryCopyInspection {
         do { return try inspectExistingDownloadCopy(copy, cooperateWithCancellation: cooperateWithCancellation) }
         catch StoreIssue.linkedObject {

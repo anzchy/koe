@@ -135,6 +135,14 @@ public struct TaskJournalStore: Sendable {
         }
     }
 
+    /// Stored batches, newest first. Read-only: it installs no schema, claims no
+    /// runtime occupancy and settles nothing. A library without task history has none.
+    public func batches(unfinishedOnly: Bool = false) async throws -> [TaskJournalBatchSummary] {
+        let libraryID = library.root.libraryID
+        let all = try await library.withValidatedDatabase { try $0.taskJournalBatches(library: libraryID) }
+        return unfinishedOnly ? all.filter { $0.unfinishedCount > 0 } : all
+    }
+
     /// No activation or reconciliation on read. C2 facts are separate, current
     /// read-only observations, never persisted substitutes for C2 authority.
     public func history(for batch: BatchID) async throws -> TaskJournalBatchHistory? {

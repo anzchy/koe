@@ -3,7 +3,7 @@ import Testing
 import KoeProtocol
 import KoeSession
 import KoeTransport
-import KoeDownload
+@_spi(CardAccess) import KoeDownload
 @testable import KoeProbeCore
 
 enum NativeConsumerFault: Sendable { case none, stale, busy, unavailable, availability }
