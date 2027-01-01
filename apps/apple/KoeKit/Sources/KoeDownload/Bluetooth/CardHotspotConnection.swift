@@ -56,7 +56,8 @@ private actor GrantedHotspotLink: HotspotLink {
         isUsed = true
         let acquired = try await access.acquireHotspot(authorization).connection
         do {
-            let native = try await acquired.hotspotLink(), stream = try await native.replies()
+            let native = try await cardDeadline(.seconds(10)) { try await acquired.hotspotLink() }
+            let stream = try await native.replies()
             guard !isEnded else { throw CancellationError() }
             connection = acquired
             self.native = native

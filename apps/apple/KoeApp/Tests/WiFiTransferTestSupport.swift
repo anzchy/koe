@@ -292,7 +292,8 @@ private final class Patience: Sendable {
     /// never does, because that is known only when the time is over.
     init(_ names: [String] = ["one"], replies: [String: LoopbackCard.Reply] = [:], in folder: TestFolder? = nil,
          storage: DownloadStorage = DownloadStorage(), marker: MemorySwitchMarker = MemorySwitchMarker(),
-         approvals: [Duration] = [], close: Duration = .seconds(10), hasLogin: Bool = true) async throws {
+         approvals: [Duration] = [], close: Duration = .seconds(10), hasLogin: Bool = true,
+         closing: StuckClosing? = nil) async throws {
         let files = names.map { ($0, DownloadFixture.audio($0)) }
         server = try LoopbackCard(files: Dictionary(uniqueKeysWithValues: files), replies: replies)
         sockets = LoopbackNetwork(port: try await server.start())
@@ -301,7 +302,7 @@ private final class Patience: Sendable {
                               hotspot: HotspotTiming(open: .seconds(10), close: close),
                               transfer: { WiFiDownloadTiming(connect: .seconds(10), trailingQuiet: .milliseconds(50),
                                                              approvalLifetime: lifetimes.next()) })
-        base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route)
+        base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route, closing: closing)
         reader = JoiningNetwork(base.radio)
         self.marker = marker
         let login = try HotspotLogin.make(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase).get()

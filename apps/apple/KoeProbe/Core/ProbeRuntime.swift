@@ -5,7 +5,7 @@ import KoeTransport
 
 // Batches, audits and timing reports around KoeKit's card access. Connections, keys,
 // lists and download grants belong to `access`; this actor only follows its results.
-public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
+public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
     public let sessions: SessionCoordinator
     public let listing: RecordingListing
     private let access: BluetoothCardAccess
@@ -21,6 +21,12 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     // The grant this runtime made. Set only after `access` accepted it and cleared
     // before `access` is asked to end it.
     private var nativeAuthorization: ProbeNativeDownloadAuthorization?
+    private var comparing = false // a list comparison and a download exclude each other
+    // `access` may already hold a grant that is not in `nativeAuthorization` yet.
+    private var authorizing = false
+    // Test seam: nil keeps the production path unchanged.
+    private var nativeSourceMade: (@Sendable () async -> Void)?
+    func setNativeSourceMadeForTesting(_ action: @escaping @Sendable () async -> Void) { nativeSourceMade = action }
     private var nativeBatch: ProbeBatchCoordinator?
     private var nativeBatchCancellation: Task<Void, Never>?
     private var nativeRecoveryOperation: UUID?
@@ -40,12 +46,12 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         try self.init(radio: radio, credentials: ProbeCredentials(), clock: clock)
     }
     init(radio: any BluetoothRadio, credentials: ProbeCredentials, clock: any DownloadClock = ProbeMonotonicTimingClock()) throws {
-        let access = try BluetoothCardAccess(radio: radio, credentials: credentials)
+        let access = try BluetoothCardAccess(radio: ProbeComparisonRadio(radio: radio), credentials: credentials)
         self.access = access; sessions = access.sessions; listing = access.listing
         timingClock = clock; preparationTimings = ProbeTimingRecorder(clock: clock)
     }
     public func discover() async throws -> [AdvertisedCard] {
-        guard nativeAuthorization == nil, !nativeBatchWorking else { throw ConnectionIssue.busy }
+        guard nativeAuthorization == nil, !nativeBatchWorking, !comparing else { throw ConnectionIssue.busy }
         let operation = UUID()
         let timing = ProbeAccessTiming(recorder: preparationTimings, scope: .attempt(operation)) { [weak self] in
             await self?.discoveryAccepted(operation)
@@ -61,6 +67,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         knownCardIDs.removeAll(); nativeTimings = nil; nativeLastBatchSnapshot = nil; nativeBatch = nil
     }
     public func connect(_ id: UUID, device: String, transport: String) async throws {
+        guard !comparing else { throw ConnectionIssue.busy }
         let operation = UUID(), revision = nativeControlRevision
         let timing = ProbeAccessTiming(recorder: preparationTimings, scope: .attempt(operation)) { [weak self] in
             await self?.connectionAccepted(operation, card: id)
@@ -91,6 +98,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
     }
     public func readFailureDiagnostic() async -> ProbeReadFailureDiagnostic? { await access.readFailure() }
     public func refresh() async throws -> ListingReadResult {
+        guard !comparing else { throw ConnectionIssue.busy }
         let scope = connectionTimingOperation.map(ProbeTimingScope.attempt) ?? .batch
         let began = await preparationTimings.now()
         do {
@@ -102,16 +110,66 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
             throw error
         }
     }
+    public func compareListing(progress: @escaping @Sendable (ProbeListProgress) async -> Void) async throws -> ProbeListComparison {
+        guard !comparing, !authorizing, !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ConnectionIssue.busy }
+        comparing = true; defer { comparing = false }
+        let value = await comparedLists(progress: progress)
+        // No list of a comparison, whatever its conclusion, and no list read before it may
+        // authorize a download. That needs a new read.
+        await listing.invalidate()
+        return value
+    }
+    private func comparedLists(progress: @escaping @Sendable (ProbeListProgress) async -> Void) async -> ProbeListComparison {
+        guard let session = try? await sessions.currentSession() else {
+            return ProbeListComparison(outcome: .incomplete(.sessionEnded), full: nil, early: nil)
+        }
+        let first = await comparedRead(.fullWindows, session: session, progress: progress)
+        let full: ListSnapshot
+        switch first.list {
+        case .success(let value): full = value
+        case .failure(let reason): return ProbeListComparison(outcome: .incomplete(reason), full: first.numbers, early: nil)
+        }
+        let second = await comparedRead(.earlyEnd, session: session, progress: progress)
+        switch second.list {
+        case .success(let early):
+            return ProbeListComparison(outcome: ProbeListComparison.outcome(full: full, early: early), full: first.numbers, early: second.numbers)
+        case .failure(let reason):
+            return ProbeListComparison(outcome: .incomplete(reason), full: first.numbers, early: second.numbers)
+        }
+    }
+    private func comparedRead(_ rule: ProbeListRule, session: SessionContext, progress: @escaping @Sendable (ProbeListProgress) async -> Void)
+        async -> (list: Result<ListSnapshot, ProbeListComparison.Reason>, numbers: ProbeListPassNumbers) {
+        let pass = ProbeListPass(rule: rule, clock: timingClock, began: await timingClock.elapsed(), progress: progress)
+        let access = self.access
+        let result = try? await ProbeListPass.$current.withValue(pass) { try await access.refresh() }
+        let numbers = await pass.result()
+        let current = (try? await sessions.verify(session)) != nil
+        // Every doubt ends here as "not complete"; only two whole, current lists are compared.
+        if Task.isCancelled { return (.failure(.cancelled), numbers) }
+        guard let result else { return (.failure(current ? .readFailed : .sessionEnded), numbers) }
+        switch result.failure {
+        case nil: break
+        case .countChanged: return (.failure(.listChanged), numbers)
+        case .transportFailure, .sessionChanged, .invalidated: return (.failure(.sessionEnded), numbers)
+        default: return (.failure(.readFailed), numbers)
+        }
+        guard current, result.snapshot.session == session else { return (.failure(.sessionEnded), numbers) }
+        guard result.isDownloadReady, let count = result.snapshot.independentCount else { return (.failure(.readFailed), numbers) }
+        guard numbers.followedRule(count: count) else { return (.failure(.ruleNotFollowed), numbers) }
+        return (.success(result.snapshot), numbers)
+    }
     public func disconnect() async {
         nativeControlRevision &+= 1; nativeRecoveryOperation = nil
         nativeAuthorization = nil; preparationSelection = nil
         await access.disconnect()
     }
     public func makeNativeDownloadSource(_ authorization: ProbeNativeDownloadAuthorization) async throws -> ProbeNativeDownloadSource {
-        guard nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        guard !comparing, !authorizing, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        authorizing = true; defer { authorizing = false }
         let revision = nativeControlRevision
         let timing = nativeTimings.map { ProbeAccessTiming(recorder: $0, scope: .batch) }
         let source = try await access.makeDownloadSource(authorization, observer: timing)
+        await nativeSourceMade?()
         // A disconnect that arrived meanwhile has ended, or is about to end, this grant.
         guard nativeControlRevision == revision else { throw ProbeNativeDownloadFailure.revoked }
         nativeAuthorization = authorization
@@ -128,6 +186,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
         nativeTimings.map { ProbeAccessTiming(recorder: $0, scope: nativeTimingScope) }
     }
     public func snapshot() async throws -> ListSnapshot {
+        guard !comparing else { throw ConnectionIssue.busy }
         do { return try await access.snapshot(observer: nativeAuditTiming()) }
         catch ProbeNativeDownloadFailure.identityChanged { throw ProbeBatchIssue.identityChanged }
     }
@@ -139,7 +198,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing {
 
     public func runNativeBatch(_ authorization: ProbeNativeDownloadAuthorization,
                               update: @escaping @Sendable (ProbeBatchEvent) async -> Void) async throws -> ProbeBatchSnapshot {
-        guard !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
+        guard !comparing, !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ProbeNativeDownloadFailure.busy }
         nativeBatchWorking = true; defer { finishNativeWork() }
         nativeLastBatchSnapshot = nil
         do {

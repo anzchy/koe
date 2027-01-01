@@ -120,7 +120,7 @@ private func syntheticPayload() throws -> [Data] {
     let vector = try #require(contract.downloads.first { $0.id == "normal" })
     return try vector.notifications.map { try SyntheticHex.decode($0) }
 }
-private func connected(_ radio: AccessRadio) async throws -> (BluetoothCardAccess, ListSnapshot) {
+private func connected(_ radio: any BluetoothRadio) async throws -> (BluetoothCardAccess, ListSnapshot) {
     let access = try BluetoothCardAccess(radio: radio)
     let card = try #require(try await access.discover().first)
     _ = try await access.connect(card.id, device: deviceText, transport: transportText)
@@ -252,7 +252,9 @@ private func whenIdle<T: Sendable>(_ body: @Sendable () async throws -> T) async
     }
 
     @Test func givingUpTheHotspotConnectionEndsWithinItsLimit() async throws {
-        let gate = CloseGate(), radio = AccessRadio(closing: gate), (access, snapshot) = try await connected(radio)
+        let gate = CloseGate(), radio = AccessRadio(closing: gate)
+        // Much longer, so that only the limit of `end()` can count here.
+        let (access, snapshot) = try await connected(LimitedClosingRadio(radio, limit: .seconds(60)))
         let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
         _ = try await access.makeDownloadSource(grant)
         let timing = HotspotTiming(open: .seconds(5), close: .seconds(5), end: .milliseconds(200))
