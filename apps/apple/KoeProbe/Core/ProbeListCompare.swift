@@ -18,6 +18,9 @@ public struct ProbeListPassNumbers: Equatable, Sendable {
     public var requests = 0
     // Set once one request waited or ended early against the rule of its read.
     var againstRule = false
+    // Requests that the listing allowed to end early, and whether the last one was.
+    var mayEndEarly = 0
+    var lastMayEndEarly = false
     // Reply frames that arrived after the reply was already complete. The last count of a
     // read is not included: nothing may end it early, so "complete" is not decided there.
     public var lateFrames = 0
@@ -178,6 +181,8 @@ actor ProbeListPass {
     fileprivate func finished(_ command: UInt16, _ reply: BluetoothWindowReply, mayEnd: Bool, completeAt: Int?) async {
         numbers.requests += 1
         if reply.endedEarly != (mayEnd && rule == .earlyEnd) { numbers.againstRule = true }
+        if mayEnd { numbers.mayEndEarly += 1 }
+        numbers.lastMayEndEarly = mayEnd
         if let completeAt { numbers.lateFrames += reply.replies.count - completeAt }
         if numbers.count == nil, command == 0x42 { numbers.count = Self.count(reply.replies) }
         let finished = numbers.requests, total = numbers.count.map { ProbeListComparison.requests(for: $0) }
@@ -199,8 +204,12 @@ actor ProbeListPass {
 }
 extension ProbeListPassNumbers {
     // A read with one request that did not wait, or did not end early, as its rule says
-    // proves nothing.
-    func followedRule(count: Int) -> Bool { !againstRule && requests == ProbeListComparison.requests(for: count) }
+    // proves nothing. Every request but the last must have been allowed to end early: if none
+    // was, both reads would wait and agree without ever comparing the two rules.
+    func followedRule(count: Int) -> Bool {
+        let expected = ProbeListComparison.requests(for: count)
+        return !againstRule && requests == expected && mayEndEarly == expected - 1 && !lastMayEndEarly
+    }
 }
 
 // Passes everything through. Only a connection opened inside a comparison is observed;

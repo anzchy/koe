@@ -416,6 +416,17 @@ private func list(_ rows: [CardRow]) -> ListSnapshot {
         for field in ["文件名：", "录制时间：1 条不同", "大小：1 条不同"] { #expect(report.contains(field)) }
     }
 
+    // Two reads that both waited would agree without having compared the two rules.
+    @Test func everyRequestButTheLastMustBeAllowedToEndEarly() {
+        var numbers = ProbeListPassNumbers()
+        numbers.requests = 5; numbers.mayEndEarly = 4
+        #expect(numbers.followedRule(count: 8))
+        numbers.mayEndEarly = 0
+        #expect(!numbers.followedRule(count: 8))
+        numbers.mayEndEarly = 4; numbers.lastMayEndEarly = true
+        #expect(!numbers.followedRule(count: 8))
+    }
+
     @Test func expectedTimeIsStatedForALargeCard() {
         #expect(ProbeListComparison.requests(for: 1000) == 401)
         #expect(ProbeListComparison.planText.contains("1000 条约 20 分钟"))
@@ -473,6 +484,8 @@ private func list(_ rows: [CardRow]) -> ListSnapshot {
             let model = try await readyModel(ComparisonRadio(ComparisonCard(script)))
             model.compare()
             await model.waitForOperation()
+            // The end of the session arrives on its own way, maybe after the result.
+            if index == cards.count - 1 { while model.ready { try Task.checkCancellation(); await Task.yield() } }
             #expect(model.comparison?.mayGoOn == (index == 0))
             #expect(model.status.contains(text))
             #expect(model.status.contains("如需下载") == (index == 0))
