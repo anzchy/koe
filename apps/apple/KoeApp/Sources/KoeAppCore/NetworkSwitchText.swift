@@ -287,7 +287,10 @@ extension HotspotLoginModel {
     public nonisolated static let unreadableText = "读不到本机钥匙串。请确认登录钥匙串已解锁，并允许 koe 读取。"
 
     /// Read by VoiceOver when it changes.
-    public var announcement: String? { state == .unreadable ? Self.unreadableText : notice?.text }
+    public var announcement: Announcement? {
+        guard let text = state == .unreadable ? Self.unreadableText : notice?.text else { return nil }
+        return Announcement(text: text, isImportant: state == .unreadable || notice?.isWarning == true, number: results)
+    }
 }
 
 extension HotspotLoginNotice {

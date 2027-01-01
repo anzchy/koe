@@ -20,8 +20,10 @@ public enum HotspotLoginLock: CaseIterable, Sendable { case switching, transferr
     /// Long enough to paste it into the system's question.
     static let clipboardTime = Duration.seconds(60)
 
-    public private(set) var state: HotspotLoginState = .unknown
-    public private(set) var notice: HotspotLoginNotice?
+    public private(set) var state: HotspotLoginState = .unknown { didSet { if state == .unreadable { results += 1 } } }
+    public private(set) var notice: HotspotLoginNotice? { didSet { if notice != nil { results += 1 } } }
+    /// Counts what is read, because the same can come again.
+    private(set) var results = 0
     public private(set) var isRevealed = false
     /// The user is entering the login, or entering it again.
     public private(set) var isEditing = false

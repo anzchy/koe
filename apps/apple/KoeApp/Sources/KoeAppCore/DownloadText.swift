@@ -75,9 +75,9 @@ public struct DownloadText: Sendable {
     /// every recording.
     public func announcement(_ phase: DownloadPhase) -> String? {
         switch phase {
-        case .running(.recovering), .running(.preparing), .paused, .finished(.failed(.connectionLost)): title(phase)
-        // The card's own page does not read this as well.
-        case .finished: title(phase) + "。录音卡已断开。"
+        case .running(.recovering), .running(.preparing), .paused, .finished(.completed), .finished(.failed(.connectionLost)): title(phase)
+        // Not that the card is disconnected: koe may have given up waiting for that.
+        case .finished: title(phase) + "。要继续下载，请重新连接录音卡。"
         case .idle, .running, .stopping: nil
         }
     }
@@ -173,9 +173,11 @@ extension DownloadModel {
     public var earlierText: String? { DownloadText().interrupted(interrupted, recovered: recovered, failed: recoveryFailed) }
 
     /// The same for VoiceOver, once it can be reached: not behind the window of `network`, nor
-    /// during a batch. Not while it is looked at again either, so that another failure is read.
-    public func earlierAnnouncement(behind network: NetworkSwitchModel) -> String? {
-        phase == .idle && !isRecovering && !network.isPresented ? earlierText : nil
+    /// during a batch. Only what was not read before; another failure to look counts as new.
+    public func earlierAnnouncement(behind network: NetworkSwitchModel) -> Announcement? {
+        guard phase == .idle, !isRecovering, !network.isPresented, let text = earlierText else { return nil }
+        let new = Announcement(text: text, isImportant: recoveryFailed, number: recoveryFailed ? failedRecoveries : 0)
+        return new == heardEarlier ? nil : new
     }
 }
 
@@ -269,16 +271,6 @@ extension DownloadAction {
         case .showFolder: "在访达中显示"
         case .useWiFi: "重新核对并用 Wi-Fi 快传"
         case .useBluetooth: "改用蓝牙下载…"
-        }
-    }
-}
-
-extension DownloadPhase {
-    /// Stopped by a problem. Every page marks it with a symbol.
-    public var isProblem: Bool {
-        switch self {
-        case .paused, .finished(.failed): true
-        case .idle, .running, .stopping, .finished: false
         }
     }
 }

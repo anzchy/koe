@@ -314,6 +314,13 @@ import Observation
         }
     }
 
+    /// Whether the result can be put aside: something is left to do, or "done" cannot end it.
+    /// Otherwise nobody could get to a paused batch behind the window.
+    public var canPutAside: Bool {
+        guard case .finished(let report) = phase else { return false }
+        return report.needsAttention || markerRemains
+    }
+
     /// Puts the result aside. The marker stays, and `show` brings the result back.
     public func later() { if case .finished = phase { isHidden = true } }
     public func show() { isHidden = false }

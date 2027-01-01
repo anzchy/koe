@@ -29,6 +29,7 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: KoeTokens.Size.settingsWidth, height: KoeTokens.Size.settingsHeight)
         .tint(KoeTokens.Palette.accent.color)
+        .modifier(CardAnnouncements(card: card, isMainWindow: false))
     }
 
     private func info(_ key: String) -> String {

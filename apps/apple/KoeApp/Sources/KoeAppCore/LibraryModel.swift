@@ -6,7 +6,9 @@ import Observation
 @MainActor @Observable public final class LibraryModel {
     public enum State: Equatable, Sendable { case loading, ready, failed(LibraryProblem) }
 
-    public private(set) var state = State.loading
+    public private(set) var state = State.loading { didSet { if case .failed = state { failures += 1 } } }
+    /// Counts the failures, because the same one can come again.
+    private var failures = 0
     public private(set) var groups: [RecordingGroup] = []
     /// Where to look while `state` is `failed`.
     public private(set) var folder: URL?
@@ -28,8 +30,9 @@ import Observation
 
     /// Read by VoiceOver when it appears. While a title is edited it waits: that the title was
     /// not saved is read first, and the two would cut each other off.
-    public var announcement: String? {
-        if renaming == nil, case .failed(let problem) = state { problem.title } else { nil }
+    public var announcement: Announcement? {
+        guard renaming == nil, case .failed(let problem) = state else { return nil }
+        return Announcement(text: problem.title, isImportant: true, number: failures)
     }
 
     public func recording(_ id: Recording.ID?) -> Recording? {

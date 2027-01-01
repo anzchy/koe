@@ -76,6 +76,14 @@ public enum DownloadPhase: Equatable, Sendable {
     case paused(DownloadProblem)
     case stopping
     case finished(DownloadEnding)
+
+    /// Stopped by a problem. Every page marks it with a symbol, and VoiceOver must not be cut off.
+    public var isProblem: Bool {
+        switch self {
+        case .paused, .finished(.failed): true
+        case .idle, .running, .stopping, .finished: false
+        }
+    }
 }
 
 public enum DownloadEnding: Equatable, Sendable {

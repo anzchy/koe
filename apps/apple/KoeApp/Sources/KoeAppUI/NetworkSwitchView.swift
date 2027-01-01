@@ -135,8 +135,8 @@ struct NetworkSwitchView: View {
         // The form has its own buttons, and the Return key belongs to it.
         case .finished where network.login.isEditing && network.mayLoginBeWrong: EmptyView()
         case .finished(let report):
+            if network.canPutAside { Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction) }
             if report.needsAttention {
-                Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction)
                 Button(report.finishTitle, action: network.finish)
                 primary("重新检查", action: network.recheck)
             } else {

@@ -122,11 +122,69 @@ import Testing
         model.endDownload(over: lent)
         #expect(model.notice == .downloadEnded && read(model, after: downloading) == nil)
         let text = DownloadText()
-        for ending in [DownloadEnding.completed, .partial, .cancelled, .failed(.checkFailed)] {
-            #expect(text.announcement(.finished(ending)) == text.title(.finished(ending)) + "。录音卡已断开。")
+        for ending in [DownloadEnding.partial, .cancelled, .failed(.checkFailed)] {
+            #expect(text.announcement(.finished(ending)) == text.title(.finished(ending)) + "。要继续下载，请重新连接录音卡。")
         }
+        #expect(text.announcement(.finished(.completed)) == text.title(.finished(.completed))) // nothing to go on with
         #expect(text.announcement(.finished(.failed(.connectionLost))) == DownloadProblem.connectionLost.title)
         #expect(text.announcement(.running(.receiving)) == nil)
+    }
+
+    /// Up to the moment when the card has accepted a key and the keychain has not answered.
+    private func startSavingKey(_ fixture: CardFixture) async {
+        await fixture.scan()
+        await fixture.connect()
+        await fixture.store.hold(.write)
+        fixture.model.submitKey(Synthetic.key)
+        #expect(await fixture.wait { await fixture.store.waiting == 1 })
+    }
+
+    // The keychain's answer is not about the connection, so the download does not tell it.
+    @Test func keychainThatRefusesDuringADownloadIsRead() async throws {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.store.set(failsWrites: true)
+        await startSavingKey(fixture)
+        let waiting = model.moment
+        let lent = try #require(model.beginDownload())
+        let downloading = model.moment
+        #expect(read(model, after: waiting) == nil)
+        await fixture.store.release()
+        await model.settle()
+        #expect(read(model, after: downloading) == CardNotice.keyNotSaved.text)
+        #expect(read(model, after: waiting) == CardNotice.keyNotSaved.text) // both before the next update
+        #expect(model.moment.isImportant)
+        let refused = model.moment
+        model.endDownload(over: lent)
+        #expect(model.notice == .downloadEnded && read(model, after: refused) == nil)
+    }
+
+    @Test func anotherRefusalDuringADownloadIsRead() async throws {
+        let fixture = await CardFixture(), model = fixture.model
+        await fixture.store.set(failsWrites: true)
+        await fixture.pair()
+        let lent = try #require(model.beginDownload())
+        for _ in 0..<2 {
+            let earlier = model.moment
+            model.retrySave()
+            await model.settle()
+            #expect(read(model, after: earlier) == CardNotice.keyNotSaved.text)
+        }
+        await fixture.store.set(failsWrites: false)
+        let refused = model.moment
+        model.retrySave()
+        await model.settle()
+        #expect(read(model, after: refused) == CardNotice.keySaved.text)
+        let saved = model.moment
+        model.endDownload(over: lent)
+        #expect(read(model, after: saved) == nil)
+    }
+
+    @Test func whatHasFailedIsImportant() async {
+        let fixture = await CardFixture(cards: []), model = fixture.model
+        await fixture.scan()
+        #expect(model.phase == .problem(.notFound) && model.moment.isImportant)
+        for phase in [DownloadPhase.paused(.interrupted), .finished(.failed(.checkFailed))] { #expect(phase.isProblem) }
+        for phase in [DownloadPhase.idle, .running(.preparing), .stopping, .finished(.completed), .finished(.cancelled)] { #expect(!phase.isProblem) }
     }
 
     // MARK: Why something cannot be replaced
@@ -167,7 +225,7 @@ import Testing
         #expect(await !library.rename("one", to: "新标题"))
         #expect(library.announcement == nil) // first that the title was not saved
         library.renaming = nil
-        #expect(library.announcement == LibraryProblem.inUse.title)
+        #expect(library.announcement?.text == LibraryProblem.inUse.title)
     }
 
     @Test func playbackFailureIsExplained() async {
@@ -179,12 +237,54 @@ import Testing
         #expect(player.phase == .playing && player.announcement == nil)
         await engine.answer(.interrupted)
         await player.tick()
-        #expect(player.announcement == PlaybackProblem.stopped.message)
+        #expect(player.announcement?.text == PlaybackProblem.stopped.message)
         await engine.refuseOpening(.undecodable)
         player.show(.synthetic("two"))
         #expect(player.announcement == nil)
         await player.settle()
-        #expect(player.announcement == PlaybackProblem.undecodable.message)
+        #expect(player.announcement?.text == PlaybackProblem.undecodable.message)
+    }
+
+    // Between two updates of a view only the last state is seen, so the two have to differ.
+    @Test func sameFailureOnceMoreIsNews() async {
+        let library = LibraryModel(StubLibrary(problem: .missing))
+        await library.load()
+        let noLibrary = library.announcement
+        await library.load()
+        #expect(library.announcement?.text == noLibrary?.text && library.announcement != noLibrary)
+
+        let engine = FakeEngine()
+        await engine.refuseOpening(.undecodable)
+        let player = PlayerModel(files: { .file(URL(filePath: "/synthetic/" + $0)) }, engine: engine, controls: nil, pollInterval: nil)
+        player.show(.synthetic("one"))
+        await player.settle()
+        let noSound = player.announcement
+        #expect(noSound != nil && player.announcement == noSound)
+        player.retry()
+        await player.settle()
+        #expect(player.announcement?.text == noSound?.text && player.announcement != noSound)
+    }
+
+    @Test func sameFailureOfTheLoginOnceMoreIsNews() async {
+        let store = MemoryCredentialStore(failsReads: true, failsWrites: true)
+        let login = HotspotLoginModel(store: store, pasteboard: StubPasteboard()) { _ in }
+        await login.load(for: SyntheticHotspot.account)
+        let unread = login.announcement
+        login.reload()
+        await login.settle()
+        #expect(login.announcement?.text == unread?.text && login.announcement != unread)
+        #expect(login.announcement?.isImportant == true)
+        await store.set(failsReads: false)
+        login.reload()
+        await login.settle()
+        #expect(login.state == .missing && login.announcement == nil)
+        _ = login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase)
+        await login.settle()
+        let refused = login.announcement
+        #expect(refused?.text == HotspotLoginNotice.notSaved.text && refused?.isImportant == true)
+        _ = login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase)
+        await login.settle()
+        #expect(login.announcement?.text == refused?.text && login.announcement != refused)
     }
 
     @Test func selectingAllNewSaysHowMany() async {
@@ -199,7 +299,7 @@ import Testing
         let fixture = SwitchFixture(hasLogin: false), downloads = DownloadModel(library: nil)
         #expect(downloads.earlierAnnouncement(behind: fixture.model) == nil)
         downloads.show(interrupted: [InterruptedDownload(id: UUID(), title: "synthetic", isSaved: false)], recovered: 0)
-        #expect(downloads.earlierAnnouncement(behind: fixture.model)?.contains("上次下载中断") == true)
+        #expect(downloads.earlierAnnouncement(behind: fixture.model)?.text.contains("上次下载中断") == true)
         fixture.model.prepareLogin(for: SyntheticHotspot.account) {}
         await fixture.settle()
         #expect(fixture.model.isPresented && downloads.earlierAnnouncement(behind: fixture.model) == nil)
@@ -251,7 +351,7 @@ import Testing
         await fixture.settle()
         #expect(model.phase == .enteringLogin)
         #expect(model.moment.announcement(after: nil) == SwitchPhase.enteringLogin.title + "。" + HotspotLoginModel.unreadableText)
-        #expect(model.login.announcement == HotspotLoginModel.unreadableText)
+        #expect(model.login.announcement?.text == HotspotLoginModel.unreadableText)
     }
 
     @Test func firstStoredLoginIsRead() async {
@@ -261,7 +361,7 @@ import Testing
         #expect(login.state == .missing && login.announcement == nil)
         #expect(login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) == nil)
         await login.settle()
-        #expect(login.notice == .saved && login.announcement == HotspotLoginNotice.saved.text)
+        #expect(login.notice == .saved && login.announcement?.text == HotspotLoginNotice.saved.text)
         #expect(!HotspotLoginNotice.saved.isWarning)
     }
 
@@ -308,7 +408,7 @@ import Testing
         await hotspot.settle()
         _ = login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase)
         await login.settle()
-        heard += [login.announcement, hotspot.model.moment.announcement(after: nil)].compactMap { $0 }
+        heard += [login.announcement?.text, hotspot.model.moment.announcement(after: nil)].compactMap { $0 }
         #expect(heard.count == 6)
         let all = heard.joined(separator: "\n").lowercased()
         for secret in [Synthetic.key, Synthetic.transport, "synthetic"] { #expect(!all.contains(secret)) }

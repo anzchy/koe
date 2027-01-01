@@ -24,6 +24,7 @@ import Testing
         }
         #expect(await closing.isShut) // Bluetooth was not waited for
         #expect(fixture.downloads.phase == .finished(ending == .batch ? .partial : .cancelled))
+        expectNothingIsSaidOfTheConnection(fixture.downloads)
         #expect(fixture.base.results == [.saved] && fixture.base.originals == [.unknown])
         #expect(!fixture.downloads.holdsLibrary && !fixture.base.sleep.isHeld)
         if ending != .app { #expect(try await fixture.base.copies(["one"]) == [.inLibrary]) }
@@ -46,6 +47,7 @@ import Testing
         #expect(await fixture.app.close())
         #expect(await closing.isShut)
         #expect(fixture.downloads.phase == .finished(.cancelled) && fixture.results == [.cancelled, .cancelled])
+        expectNothingIsSaidOfTheConnection(fixture.downloads)
         #expect(!fixture.downloads.holdsLibrary)
         try await expectBusyUntilClosed(fixture.card, closing)
     }
@@ -58,6 +60,12 @@ import Testing
         #expect(await closing.isShut && fixture.card.model.notice == .disconnected)
         try await expectBusyUntilClosed(fixture.card, closing)
         await fixture.app.close()
+    }
+
+    /// The batch is over, but the connection is not.
+    private func expectNothingIsSaidOfTheConnection(_ downloads: DownloadModel) {
+        let said = [DownloadText().announcement(downloads.phase), CardNotice.downloadEnded.text].compactMap { $0 }
+        #expect(said.count == 2 && said.allSatisfy { $0.contains("请重新连接录音卡") && !$0.contains("断开") })
     }
 
     /// The card is asked for nothing until it is free. Then the next scan simply works.
