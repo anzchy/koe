@@ -12,6 +12,7 @@
 # A zip and not a disk image: the check can read all of it without mounting anything,
 # and Finder opens it with a double click.
 set -euo pipefail
+umask 022 # everybody on the other Mac must be able to run the app, whatever is set here
 [[ $# -eq 0 ]] || { echo "Usage: package_release.sh" >&2; exit 64; }
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 check="$root/tools/ci/release_check.py"

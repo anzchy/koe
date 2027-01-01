@@ -317,8 +317,10 @@ class ScriptTests(unittest.TestCase):
         environment = dict(environment, PATH=f'{tools}:/usr/bin:/bin', HOME=str(temp), FAKE_LOG=str(log), FAKE_CHANGES=changes,
                            FAKE_PYTHON=sys.executable, FAKE_APP=str(make_app(temp, program)), KOE_SIGN_IDENTITY='Synthetic Identity 0000')
         command = ['/bin/bash', str(repo / 'tools' / SCRIPT.name), *arguments]
-        result = subprocess.run(command, capture_output=True, text=True, env=environment)
-        if again: result = subprocess.run(command, capture_output=True, text=True, env=environment)
+        # Some Macs make new files private. The package must not depend on that.
+        run = lambda: subprocess.run(command, capture_output=True, text=True, env=environment, umask=0o077)
+        result = run()
+        if again: result = run()
         self.release = repo / 'apps/apple/KoeApp/.build/release'
         return result.returncode, result.stdout + result.stderr, log.read_text()
 
