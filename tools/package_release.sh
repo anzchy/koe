@@ -14,16 +14,18 @@
 set -euo pipefail
 umask 022 # everybody on the other Mac must be able to run the app, whatever is set here
 [[ $# -eq 0 ]] || { echo "Usage: package_release.sh" >&2; exit 64; }
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 check="$root/tools/ci/release_check.py"
 version=$(python3 -B "$check" version) || { echo "FAIL: version. $version" >&2; exit 1; }
 name="koe-$version"
 release="$root/apps/apple/KoeApp/.build/release"
-if [[ -e "$release/$name" || -L "$release/$name" ]]; then
+taken() { [[ -e "$release/$name" || -L "$release/$name" ]]; }
+blocked() {
   echo "BLOCKED: a package for $version already exists. Move it away first:" >&2
   echo "$release/$name" >&2
   exit 73
-fi
+}
+if taken; then blocked; fi
 
 mkdir -p "$release"
 work=$(mktemp -d "$release/unfinished.XXXXXX")
@@ -39,6 +41,7 @@ changes=$(git -C "$root" status --porcelain 2>> "$log") || fail "source state"
 # The repository's own checks of the source and the pinned dependency.
 python3 -B "$root/tools/ci/credential_guard.py" >> "$log" 2>&1 || fail "credential check"
 python3 -B "$root/tools/ci/swift_credential_guard.py" >> "$log" 2>&1 || fail "Swift credential check"
+python3 -B "$check" source || fail "source check"
 
 # The same project layout as the CI check, with an empty build folder.
 xcodegen generate --spec "$root/apps/apple/project.yml" --project "$project" >> "$log" 2>&1 || fail "project generation"
@@ -51,11 +54,15 @@ xcodebuild -project "$project/KoeProbe.xcodeproj" -scheme Koe -configuration Rel
   build CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO ONLY_ACTIVE_ARCH=NO >> "$log" 2>&1 || fail "build"
 python3 -B "$root/tools/ci/verify_package_locks.py" --repo "$root" \
   --project-lock "$project/KoeProbe.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" >> "$log" 2>&1 || fail "dependency lock"
+python3 -B "$check" licenses "$work/derived/SourcePackages/checkouts" || fail "third-party licenses"
 
 # Debug symbols hold the path of every source and object file. Removing them breaks the
 # signature, so the app is signed afterwards.
 app="$work/derived/Build/Products/Release/koe.app"
 xcrun strip -S "$app/Contents/MacOS/koe" >> "$log" 2>&1 || fail "removing debug symbols"
+# Copied files keep the permissions they had on this Mac, whatever the umask is.
+{ find "$app" -type d -exec chmod 755 {} + && find "$app" -type f -exec chmod 644 {} + &&
+  chmod 755 "$app/Contents/MacOS/koe"; } >> "$log" 2>&1 || fail "permissions"
 codesign --force --sign - --timestamp=none "$app" >> "$log" 2>&1 || fail "ad-hoc signature"
 codesign --verify --deep --strict "$app" >> "$log" 2>&1 || fail "signature verification"
 python3 -B "$check" app "$app" || fail "app check"
@@ -70,9 +77,20 @@ python3 -B "$check" app "$work/unpacked/koe.app" || fail "app check after unpack
 line=$(shasum -a 256 "$work/unchecked") || fail "SHA-256"
 digest=${line%% *}
 [[ $digest =~ ^[0-9a-f]{64}$ ]] || fail "SHA-256"
-printf '%s  %s\n' "$digest" "$name-macos.zip" > "$work/ready/$name-macos.zip.sha256"
-mv "$work/unchecked" "$work/ready/$name-macos.zip"
-mv "$work/ready" "$release/$name" || fail "publishing the folder" # both files at once
+printf '%s  %s\n' "$digest" "$name-macos.zip" > "$work/digest"
+
+# mkdir claims the name: it fails if anything has appeared there during the build. The
+# rename then puts both files there at once. It can replace an empty folder only, and
+# unlike mv it never moves into one. The files have their final names only in between.
+mkdir "$release/$name" 2>> "$log" || { if taken; then blocked; fi; fail "publishing the folder"; }
+withdraw() {
+  mv "$work/ready/$name-macos.zip" "$work/unchecked" || true
+  mv "$work/ready/$name-macos.zip.sha256" "$work/digest" || true
+  rmdir "$release/$name" || true # only while it is empty
+}
+{ mv "$work/unchecked" "$work/ready/$name-macos.zip" && mv "$work/digest" "$work/ready/$name-macos.zip.sha256" &&
+  python3 -B -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$work/ready" "$release/$name"; } >> "$log" 2>&1 ||
+  { withdraw >> "$log" 2>&1; fail "publishing the folder"; }
 
 echo "PASS: package $name-macos.zip"
 echo "SHA-256: $digest"

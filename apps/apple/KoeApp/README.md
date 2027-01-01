@@ -185,6 +185,7 @@ bash tools/package_release.sh
 - 只用临时签名。签名中有证书或团队编号就失败，两个架构都查。
 - 编译产物的调试符号含有本机路径，所以先去掉它，再签名。
 - 检查规则在 `tools/ci/release_check.py`。它只输出固定代码，不显示命中的内容。App 里多出或缺少文件都会失败；确实要增加文件时，改其中的 `EXPECTED`。
+- 第三方许可声明在 `App/ThirdPartyLicenses.txt`，随 App 分发。升级或增加依赖后，声明不全会失败：从依赖的源码中补上原文；新依赖还要加进 `THIRD_PARTY`。
 - `unfinished.*` 文件夹里有日志和调试符号，含本机路径，不要外传。不需要时手动删除。
 
 给用户的说明见 [`docs/install-0.0.1.md`](../../../docs/install-0.0.1.md)。

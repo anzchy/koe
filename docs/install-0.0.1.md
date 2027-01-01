@@ -92,3 +92,7 @@ koe 不需要定位、麦克风或通讯录权限，也不上传录音。
 - 不提供转写、云端同步和自动更新。
 - 录音卡的时钟不准时，录制时间也会不准。koe 只提示，不修改。
 - 安装、首次打开、权限提示和更新后的钥匙串询问都还没有完整实测。
+
+## 开源许可
+
+koe 使用了 [GRDB.swift](https://github.com/groue/GRDB.swift)。许可声明在 App 内：在访达中右键点 `koe`，选“显示包内容”，打开 `Contents/Resources/ThirdPartyLicenses.txt`。

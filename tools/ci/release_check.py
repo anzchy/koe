@@ -22,18 +22,29 @@ sys.path.insert(0, str(ROOT / 'tools/ci'))
 from check import DEMO_MARKER, KEYCHAIN_CHECK_OPTION
 from credential_guard import _owner_parameter_node
 
-Facts = namedtuple('Facts', 'version identifier minimum architectures descriptions')
+Facts = namedtuple('Facts', 'version identifier minimum architectures descriptions notices')
 Machine = namedtuple('Machine', 'home user full_name checkout')
 
+PROGRAM = 'Contents/MacOS/koe'
+NOTICES = 'ThirdPartyLicenses.txt'
 EXPECTED = frozenset('Contents/' + name for name in (
-    'Info.plist', 'PkgInfo', 'MacOS/koe', 'Resources/Assets.car', '_CodeSignature/CodeResources',
+    'Info.plist', 'PkgInfo', 'MacOS/koe', 'Resources/Assets.car', 'Resources/' + NOTICES, '_CodeSignature/CodeResources',
     'Resources/GRDB_GRDB.bundle/Contents/Info.plist', 'Resources/GRDB_GRDB.bundle/Contents/Resources/PrivacyInfo.xcprivacy'))
 FOLDERS = frozenset(str(parent) for name in EXPECTED for parent in Path(name).parents if str(parent) != '.')
+# Everything that is compiled into the app and is not ours: package and its source folder.
+THIRD_PARTY = {'GRDB.swift': 'GRDB'}
+# What is compiled into the app and is ours. Tests are not.
+SOURCES = ('KoeApp/App', 'KoeApp/Sources', 'KoeKit/Sources')
 DESCRIPTIONS = ('NSBluetoothAlwaysUsageDescription', 'NSLocalNetworkUsageDescription')
 SENSITIVE_NAME = re.compile(r'^\.env(\..*)?$|^\.signing|\.(provisionprofile|mobileprovision|p12|pfx|pem|key|cer|crt|keychain(-db)?)$', re.I)
 # A card key and the transport configuration are 32 hexadecimal digits. The compiler
 # writes names of the same form, always after an underscore.
-KEY_LIKE = re.compile(rb'(?<![0-9A-Za-z_])[0-9A-Fa-f]{32}(?![0-9A-Za-z])|-----BEGIN ')
+KEY_LIKE = re.compile(rb'(?<![0-9A-Za-z_])[0-9A-Fa-f]{32}(?![0-9A-Za-z])|-----BEGIN |'
+                      rb'(?<!\0[0-9A-Za-z_]\0)(?:[0-9A-Fa-f]\0){32}(?![0-9A-Za-z]\0)|' + re.escape('-----BEGIN '.encode('utf-16-le')))
+# Where a word ends. In UTF-8 a zero byte ends the text and the next one may follow at once.
+# In UTF-16 it is half of a letter; the zero before that letter tells it from the end of UTF-8 text.
+WORD = {'utf-8': (rb'(?<![0-9A-Za-z])', rb'(?![0-9A-Za-z])'),
+        'utf-16-le': (rb'(?<!\0[0-9A-Za-z]\0)', rb'(?![0-9A-Za-z]\0)')}
 CPU = {0x0100000c: 'arm64', 0x01000007: 'x86_64'}
 
 
@@ -57,7 +68,8 @@ def project_facts(root):
     return Facts(version=version,
                  identifier=one(r'^ +PRODUCT_BUNDLE_IDENTIFIER: ([A-Za-z0-9.-]+)$', target),
                  minimum=one(r"^  deploymentTarget:\n    macOS: '([0-9]+\.[0-9]+)'$", project),
-                 architectures={'arm64', 'x86_64'}, descriptions={key: info[key] for key in DESCRIPTIONS})
+                 architectures={'arm64', 'x86_64'}, descriptions={key: info[key] for key in DESCRIPTIONS},
+                 notices=(apple / 'KoeApp/App' / NOTICES).read_bytes())
 
 
 def this_machine():
@@ -117,10 +129,11 @@ def program_codes(data, facts):
             offset, minimum, signed = 32, None, False
             for _ in range(count):
                 command, size = struct.unpack_from('<2I', part, offset)
-                if size < 8: raise ValueError()
+                if size < 8 or offset + size > len(part): raise ValueError()
                 if command == 0x32: minimum = struct.unpack_from('<2I', part, offset + 8)
                 if command == 0x1d:
                     start, length = struct.unpack_from('<2I', part, offset + 8)
+                    if start + length > len(part): raise ValueError()
                     codes |= signature_codes(part[start:start + length])
                     signed = True
                 offset += size
@@ -143,23 +156,50 @@ def info_codes(data, facts):
     return codes
 
 
+def holds(data, text, word=False):
+    for encoding, (before, after) in WORD.items():
+        pattern = re.escape(text.encode(encoding))
+        if word: pattern = before + pattern + after
+        if re.search(pattern, data, re.I): return True
+    return False
+
+
+def source_codes(root, hotspot):
+    """Swift keeps literals of up to 15 bytes inside the code, where a search of the app can miss them."""
+    codes = set()
+    for name in SOURCES:
+        files = [path for path in (Path(root) / 'apps/apple' / name).rglob('*') if path.is_file()]
+        if not files: codes.add('SOURCE_MISSING')
+        if any(holds(path.read_bytes(), value) for path in files for value in hotspot): codes.add('HOTSPOT_VALUE')
+    return sorted(codes)
+
+
+def license_codes(checkouts, notices):
+    """The notices must hold the license and every copyright line of what was really compiled."""
+    checkouts, notices = Path(checkouts), notices.decode('utf-8')
+    if {path.name for path in checkouts.iterdir() if path.is_dir()} != set(THIRD_PARTY): return ['THIRD_PARTY_CODE_DIFFERS']
+    wanted = []
+    for package, folder in THIRD_PARTY.items():
+        wanted.append((checkouts / package / 'LICENSE').read_text(encoding='utf-8').strip())
+        for path in (checkouts / package / folder).rglob('*.swift'):
+            wanted += re.findall(r'Copyright \(c\) .*\S', path.read_text(encoding='utf-8'), re.I)
+    return [] if all(text and text in notices for text in wanted) else ['LICENSE_NOTICE_INCOMPLETE']
+
+
 def content_codes(data, machine, hotspot):
     codes = set()
-
-    def holds(text, word=False):
-        for encoding in ('utf-8', 'utf-16-le'):
-            pattern = re.escape(text.encode(encoding))
-            if word: pattern = rb'(?<![0-9A-Za-z])' + pattern + rb'(?!\0?[0-9A-Za-z])'
-            if re.search(pattern, data, re.I): return True
-        return False
-
     if DEMO_MARKER in data: codes.add('DEMO_CONTENT')
     if KEYCHAIN_CHECK_OPTION in data: codes.add('KEYCHAIN_CHECK')
     if KEY_LIKE.search(data): codes.add('KEY_LIKE_VALUE')
-    if any(holds(value) for value in hotspot): codes.add('HOTSPOT_VALUE')
-    if any(holds(path) for path in ('/Users/', machine.home, machine.checkout) if len(path) > 1): codes.add('BUILD_PATH')
-    if any(holds(name, word=True) for name in (machine.user, machine.full_name) if name): codes.add('BUILD_USER')
+    if any(holds(data, value) for value in hotspot): codes.add('HOTSPOT_VALUE')
+    if any(holds(data, path) for path in ('/Users/', machine.home, machine.checkout) if len(path) > 1): codes.add('BUILD_PATH')
+    if any(holds(data, name, word=True) for name in (machine.user, machine.full_name) if name): codes.add('BUILD_USER')
     return codes
+
+
+def permissions(name, folder):
+    """The same on every Mac: readable by everybody, changed by the owner only."""
+    return 0o755 if folder or name == PROGRAM else 0o644
 
 
 def check_app(app, facts, machine, hotspot):
@@ -167,9 +207,11 @@ def check_app(app, facts, machine, hotspot):
     app = Path(app)
     if app.is_symlink() or not app.is_dir(): return ['APP_MISSING']
     codes, found = set(), set()
+    if stat.S_IMODE(app.stat().st_mode) != permissions('', True): codes.add('PERMISSIONS_DIFFER')
     for path in app.rglob('*'):
         name = path.relative_to(app).as_posix()
         mode = path.lstat().st_mode
+        if not stat.S_ISLNK(mode) and stat.S_IMODE(mode) != permissions(name, stat.S_ISDIR(mode)): codes.add('PERMISSIONS_DIFFER')
         if stat.S_ISDIR(mode):
             if name not in FOLDERS: codes.add('UNEXPECTED_FILE')
             continue
@@ -181,7 +223,8 @@ def check_app(app, facts, machine, hotspot):
         data = path.read_bytes()
         codes |= content_codes(data, machine, hotspot)
         if name == 'Contents/Info.plist': codes |= info_codes(data, facts)
-        if name == 'Contents/MacOS/koe':
+        if name == 'Contents/Resources/' + NOTICES and (not data.strip() or data != facts.notices): codes.add('LICENSE_NOTICE_DIFFERS')
+        if name == PROGRAM:
             codes |= program_codes(data, facts)
             if mode & 0o111 != 0o111: codes.add('NOT_EXECUTABLE')
     if EXPECTED - found: codes.add('MISSING_FILE')
@@ -189,7 +232,7 @@ def check_app(app, facts, machine, hotspot):
 
 
 def check_archive(path):
-    """Names and kinds only. The unpacked app is checked again as a whole."""
+    """Names, kinds and permissions only. The unpacked app is checked again as a whole."""
     try:
         with zipfile.ZipFile(path) as archive:
             items, comment = archive.infolist(), archive.comment
@@ -201,6 +244,8 @@ def check_archive(path):
     if (files != Counter('koe.app/' + name for name in EXPECTED) or comment or not plain
             or not folders <= {'koe.app', *('koe.app/' + name for name in FOLDERS)}):
         return ['ARCHIVE_CONTENT_DIFFERS']
+    if any(stat.S_IMODE(item.external_attr >> 16) != permissions(item.filename[len('koe.app/'):], item.is_dir()) for item in items):
+        return ['PERMISSIONS_DIFFER']
     return []
 
 
@@ -211,13 +256,15 @@ def report(kind, codes):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind', choices=('version', 'app', 'archive'))
+    parser.add_argument('kind', choices=('version', 'source', 'licenses', 'app', 'archive'))
     parser.add_argument('path', nargs='?', type=Path)
     args = parser.parse_args(argv)
-    if (args.path is None) != (args.kind == 'version'): parser.error('app and archive need a path')
+    if (args.path is None) != (args.kind in ('version', 'source')): parser.error('licenses, app and archive need a path')
     try:
         if args.kind == 'archive': return report('archive', check_archive(args.path))
+        if args.kind == 'source': return report('source', source_codes(ROOT, known_hotspot_values(ROOT)))
         facts = project_facts(ROOT)
+        if args.kind == 'licenses': return report('licenses', license_codes(args.path, facts.notices))
         if args.kind == 'version':
             print(facts.version)
             return 0
