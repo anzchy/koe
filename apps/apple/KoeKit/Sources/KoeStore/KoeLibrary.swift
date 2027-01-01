@@ -12,12 +12,14 @@ public actor KoeLibrary {
     public let root: ManagedLibraryRoot
     private var database: LibraryDatabase?
     private var lease: LibraryRootLease?
+    private let runtimeCustody: LibraryRuntimeCustody
     private var registrationObserver: (@Sendable (LibraryRegistrationObservation) -> Void)?
     func observeRegistrationForTesting(_ observer: @escaping @Sendable (LibraryRegistrationObservation) -> Void) {
         registrationObserver = observer
     }
     private init(root: ManagedLibraryRoot, database: LibraryDatabase, lease: LibraryRootLease) {
         self.root = root; self.database = database; self.lease = lease
+        runtimeCustody = LibraryRuntimeCustody(lease: lease)
     }
     deinit { database?.close(); lease?.release() }
     public static func open(_ intent: LibraryOpenIntent) async throws -> KoeLibrary {
@@ -83,6 +85,63 @@ public actor KoeLibrary {
         let ownedDatabase = database, ownedLease = lease
         database = nil; lease = nil
         ownedDatabase?.close(); ownedLease?.release()
+    }
+    // Opt-in C4 resource custody only. A newly minted owner has no pin and no
+    // transport permission. Existing C1/C2/C5 callers never enter this path.
+    func taskJournalRuntimeOwner() throws -> LibraryTaskRuntimeOwner {
+        try Task.checkCancellation()
+        do { _ = try resources(); return try runtimeCustody.makeOwner() }
+        catch { throw issue(error) }
+    }
+    func beginTaskJournalActivity(owner: LibraryTaskRuntimeOwner) throws -> LibraryTaskActivity {
+        try Task.checkCancellation()
+        do { _ = try resources(); return try runtimeCustody.begin(owner: owner) }
+        catch { throw issue(error) }
+    }
+    func reserveTaskJournalQuiescence(owner: LibraryTaskRuntimeOwner) throws -> LibraryTaskQuiescence {
+        try Task.checkCancellation()
+        do { _ = try resources(); return try runtimeCustody.reserve(owner: owner) }
+        catch { throw issue(error) }
+    }
+    func cancelTaskJournalQuiescence(_ reservation: LibraryTaskQuiescence, owner: LibraryTaskRuntimeOwner) throws {
+        try runtimeCustody.cancel(reservation, owner: owner)
+    }
+    func beginTaskJournalRuntimeCall(_ activity: LibraryTaskActivity, owner: LibraryTaskRuntimeOwner) throws -> LibraryTaskRuntimeCall {
+        try Task.checkCancellation()
+        do { _ = try resources(); return try runtimeCustody.beginCall(activity, owner: owner) }
+        catch { throw issue(error) }
+    }
+    // Only the actual adapter's confirmed return/settled durable lookup completes
+    // a call. A thrown/unknown acknowledgement must retain its call token.
+    func completeTaskJournalRuntimeCall(_ call: LibraryTaskRuntimeCall, owner: LibraryTaskRuntimeOwner) throws {
+        try runtimeCustody.completeCall(call, owner: owner)
+    }
+    // Called only at real Queue retirement, after publishers and journal calls
+    // have returned/settled. Wrapper omission leaves the actual pin held.
+    func retireTaskJournalActivity(_ activity: LibraryTaskActivity, owner: LibraryTaskRuntimeOwner) throws {
+        try runtimeCustody.retire(activity, owner: owner)
+    }
+    // Non-public wrapper, same pattern as withValidatedDatabase below. Only
+    // Store-owned code sees LibraryDatabase; UI/Download receive domain values.
+    // No await is permitted between the fresh C2 read, attempt0 write and return.
+    func promoteTaskJournalQuiescence<Value: Sendable>(
+        _ reservation: LibraryTaskQuiescence, owner: LibraryTaskRuntimeOwner,
+        firstCheckpoint body: @Sendable (LibraryDatabase) throws -> Value
+    ) throws -> LibraryTaskPromotion<Value> {
+        try Task.checkCancellation()
+        let database: LibraryDatabase
+        do { database = try resources().0 }
+        catch { throw issue(error) }
+        let (activity, call) = try runtimeCustody.promote(reservation, owner: owner)
+        do {
+            let value = try body(database)
+            try runtimeCustody.completeCall(call, owner: owner)
+            return LibraryTaskPromotion(activity: activity, result: .success(value), unresolvedCall: nil)
+        } catch {
+            // May be a committed write whose return was lost. Always return the
+            // actual activity/call along with the controlled failure; no unlock.
+            return LibraryTaskPromotion(activity: activity, result: .failure(issue(error)), unresolvedCall: call)
+        }
     }
     // Synchronous actor turn: no public connection, root lease or FD export.
     func withValidatedDatabase<Value: Sendable>(
