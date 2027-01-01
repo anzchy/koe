@@ -127,7 +127,7 @@ import KoeStore
 }
 
 /// Holds whoever comes by until it is opened, and counts them.
-actor Gate {
+actor DownloadGate {
     private(set) var arrivals = 0
     private var isOpen: Bool
     private var held: [CheckedContinuation<Void, Never>] = []
@@ -240,11 +240,11 @@ actor RegistrationFaults {
     private var refusals: Int
     private var reviews: Int
     private var failedLookups: Int
-    private let gate: Gate
+    private let gate: DownloadGate
 
     /// `refusals`: registrations that are not made. `reviews`: made, but reported as not
     /// tidied up. `failedLookups`: questions for the result that get no answer.
-    init(refusals: Int = 0, reviews: Int = 0, failedLookups: Int = 0, gate: Gate = Gate(isOpen: true)) {
+    init(refusals: Int = 0, reviews: Int = 0, failedLookups: Int = 0, gate: DownloadGate = DownloadGate(isOpen: true)) {
         self.refusals = refusals
         self.reviews = reviews
         self.failedLookups = failedLookups

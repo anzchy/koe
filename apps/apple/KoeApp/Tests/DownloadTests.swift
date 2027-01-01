@@ -298,7 +298,7 @@ import Testing
     // retry the failed queue is still there; cancelling that one would change nothing.
     @Test(arguments: [false, true])
     func currentRecordingCanBeCancelledBeforeItsQueueIsReady(onRetry isRetry: Bool) async throws {
-        let gate = Gate(isOpen: isRetry)
+        let gate = DownloadGate(isOpen: isRetry)
         let fixture = try await DownloadFixture(["one", "two"], transfer: .breaks(after: 10),
                                                 storage: DownloadStorage(beforeApproval: { await gate.pass() }))
         if isRetry {
@@ -328,7 +328,7 @@ import Testing
 
     // The file is being registered, which is finished first.
     @Test func cancellingTooLateIsNotShownAnyLonger() async throws {
-        let gate = Gate()
+        let gate = DownloadGate()
         let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(gate: gate)))
         fixture.start()
         #expect(await fixture.card.wait { await gate.arrivals == 1 })
