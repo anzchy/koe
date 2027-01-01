@@ -14,6 +14,16 @@ public struct WiFiDownloadTiming: Sendable {
     }
 }
 
+// Result of connecting to the card's file port without sending anything.
+public enum WiFiPortCheck: Equatable, Sendable {
+    case reachable // something accepted the connection; NOT evidence that it is the card
+    case refused, timedOut, localNetworkDenied, wifiUnavailable, cancelled
+    case unknown // not connected, and the system gave no usable reason
+    case busy // a download or another check is running
+    case reselectRequired // no current approval, or the hotspot was opened too late
+    case hotspotNotOpen
+}
+
 // Evidence of one real, successful list check, issued only by the source that ran
 // it. It holds no "valid" flag: every use asks that source again whether this check
 // is still the current one and its hotspot is still open to the same card.
@@ -52,19 +62,26 @@ public actor WiFiDownloadSource: DownloadSource {
     private let network: any WiFiByteConnecting
     private let endpoint: @Sendable () async throws -> WiFiEndpoint
     private let timing: WiFiDownloadTiming
+    private let onCardConfirmed: (@Sendable (DownloadRequest) -> Void)?
     private var approval: Approval?
     private var latestCheck: UUID?
     private var active: Active?
+    private var checkingPort = false
     private var used: Set<UUID> = []
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     // `hotspotSession` is the authenticated session of the connection that
     // controls the hotspot. `endpoint` is asked for each file, after joining.
+    // `onCardConfirmed` runs once per attempt, when the first real reply to that file
+    // request is well formed and has its exact size. It must return quickly. It says
+    // nothing about the rest of the file, and never runs after `end` was called.
     public init(verifier: DownloadSelectionVerifier, hotspot: HotspotController, hotspotSession: SessionContext,
                 network: any WiFiByteConnecting, endpoint: @escaping @Sendable () async throws -> WiFiEndpoint,
-                timing: WiFiDownloadTiming = WiFiDownloadTiming()) {
+                timing: WiFiDownloadTiming = WiFiDownloadTiming(),
+                onCardConfirmed: (@Sendable (DownloadRequest) -> Void)? = nil) {
         self.verifier = verifier; self.hotspot = hotspot; self.hotspotSession = hotspotSession
         self.network = network; self.endpoint = endpoint; self.timing = timing
+        self.onCardConfirmed = onCardConfirmed
     }
 
     // Full existing selection check against a fresh list. Replaces any earlier
@@ -92,6 +109,10 @@ public actor WiFiDownloadSource: DownloadSource {
     // state of the one Bluetooth connection that holds the hotspot.
     func standing(of id: UUID, _ request: DownloadRequest) async -> DownloadVerification {
         guard let current = approval, current.id == id, current.requests.contains(request) else { return .changed }
+        return await standing(of: id)
+    }
+    private func standing(of id: UUID) async -> DownloadVerification {
+        guard let current = approval, current.id == id else { return .changed }
         if let opened = await hotspot.openingStarted, current.checkStarted.duration(to: opened) > timing.approvalLifetime { return .changed }
         let open = await hotspot.isOpen
         guard approval?.id == id else { return .changed } // replaced while waiting
@@ -105,8 +126,47 @@ public actor WiFiDownloadSource: DownloadSource {
         }
     }
 
+    // Connects to the file port, sends nothing, and returns once that connection is
+    // closed. Needs the same approval and open hotspot as a download, before and
+    // after connecting. Uses no attempt and leaves the approval as it was.
+    public func checkPort() async -> WiFiPortCheck {
+        guard active == nil, !checkingPort else { return .busy }
+        guard let id = approval?.id else { return .reselectRequired }
+        checkingPort = true
+        defer { checkingPort = false }
+        if let refusal = await portRefusal(of: id) { return refusal }
+        guard !Task.isCancelled else { return .cancelled }
+        do {
+            let stream = try await network.connect(to: endpoint(), timeout: timing.connect)
+            await stream.close()
+        } catch { return Task.isCancelled ? .cancelled : Self.portCheck(error) }
+        let refusal = await portRefusal(of: id)
+        return Task.isCancelled ? .cancelled : refusal ?? .reachable
+    }
+    private func portRefusal(of id: UUID) async -> WiFiPortCheck? {
+        switch await standing(of: id) {
+        case .unchanged: return nil
+        case .changed: return .reselectRequired
+        case .unknown: return .hotspotNotOpen
+        }
+    }
+    private static func portCheck(_ error: any Error) -> WiFiPortCheck {
+        switch error {
+        case is CancellationError: return .cancelled
+        case WiFiTransferFailure.connectionRefused: return .refused
+        case WiFiTransferFailure.timedOut: return .timedOut
+        case WiFiTransferFailure.localNetworkDenied: return .localNetworkDenied
+        case WiFiTransferFailure.wifiUnavailable: return .wifiUnavailable
+        default: return .unknown
+        }
+    }
+    private func cardReplied(to request: DownloadRequest, attempt: UUID) {
+        guard let active, active.attempt == attempt, !active.closing else { return }
+        onCardConfirmed?(request)
+    }
+
     public func begin(_ request: DownloadRequest, attempt: UUID) async throws -> DownloadTransferStart {
-        guard active == nil else { throw DownloadIssue.busy }
+        guard active == nil, !checkingPort else { throw DownloadIssue.busy }
         guard let approval, approval.requests.contains(request), case .verifiedSerial(let serial) = request.session.identity else { throw DownloadIssue.reselectRequired }
         guard used.insert(attempt).inserted else { throw DownloadIssue.staleAttempt }
         let file = try BluetoothDownloadRequest(generation: request.session.generation, attempt: attempt, verifiedSerial: serial,
@@ -127,7 +187,8 @@ public actor WiFiDownloadSource: DownloadSource {
         do {
             let stream = try await withTaskCancellationHandler { try await opening.value } onCancel: { opening.cancel() }
             guard active?.attempt == attempt, active?.closing == false else { throw DownloadIssue.cancelled }
-            let reader = WiFiTransferReader(attempt: attempt, stream: stream, receiver: WiFiDownloadReceiver(request: file), quiet: timing.trailingQuiet)
+            let reader = WiFiTransferReader(attempt: attempt, stream: stream, receiver: WiFiDownloadReceiver(request: file), quiet: timing.trailingQuiet,
+                                            confirmed: { await self.cardReplied(to: request, attempt: attempt) })
             // Pull based: a slow disk slows the socket instead of growing a queue.
             return DownloadTransferStart(outcome: .sent, input: AsyncThrowingStream(unfolding: { try await reader.next() }))
         } catch {
@@ -156,16 +217,28 @@ private actor WiFiTransferReader {
     private let stream: any WiFiByteStream
     private let quiet: Duration
     private var receiver: WiFiDownloadReceiver
+    private let confirmed: @Sendable () async -> Void
+    private var announced = false
     private var finished = false
-    init(attempt: UUID, stream: any WiFiByteStream, receiver: WiFiDownloadReceiver, quiet: Duration) {
-        self.attempt = attempt; self.stream = stream; self.receiver = receiver; self.quiet = quiet
+    init(attempt: UUID, stream: any WiFiByteStream, receiver: WiFiDownloadReceiver, quiet: Duration,
+         confirmed: @escaping @Sendable () async -> Void) {
+        self.attempt = attempt; self.stream = stream; self.receiver = receiver; self.quiet = quiet; self.confirmed = confirmed
+    }
+    // Once, as soon as the receiver accepted the first reply, even if later bytes
+    // of the same read are bad.
+    private func announceCard() async {
+        guard receiver.declared, !announced else { return }
+        announced = true
+        await confirmed()
     }
     func next() async throws -> DownloadInput? {
         guard !finished else { return nil }
         do {
             while !receiver.completed {
                 guard let bytes = try await stream.receive(upTo: Self.readBytes) else { throw WiFiTransferFailure.truncated }
-                let wire = try receiver.append(bytes)
+                let wire: Data
+                do { wire = try receiver.append(bytes) } catch { await announceCard(); throw error }
+                await announceCard()
                 if !wire.isEmpty { return .bytes(attempt: attempt, wire) }
             }
             // The card sends no end-of-window marker after "done". Require a short
@@ -202,6 +275,8 @@ private actor WiFiTransferReader {
         case let issue as DownloadIssue: return issue
         case WiFiTransferFailure.sizeMismatch: return .invalidSize
         case WiFiTransferFailure.truncated, WiFiTransferFailure.disconnected: return .missingCompletion
+        // Not the card's framing or order. Extra data in valid order stays invalidTransfer.
+        case WiFiTransferFailure.unexpectedFrame, is ProtocolFailure: return .unexpectedReply
         default: return .invalidTransfer
         }
     }

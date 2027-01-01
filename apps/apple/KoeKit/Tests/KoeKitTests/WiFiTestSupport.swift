@@ -64,6 +64,9 @@ actor HotspotLinkStub: HotspotLink {
 let quickHotspot = HotspotTiming(open: .milliseconds(500), close: .milliseconds(500))
 let steadyHotspot = HotspotTiming(open: .seconds(5), close: .seconds(5))
 
+// The production connector with one change: it requires loopback instead of Wi-Fi.
+let loopbackNetwork = LocalNetworkConnector(interface: .loopback)
+
 // A real TCP card on 127.0.0.1 with a system-chosen port. It reads one request per
 // connection and plays the script for that file name; nothing leaves the host.
 final class LocalCardServer: @unchecked Sendable {
@@ -73,6 +76,8 @@ final class LocalCardServer: @unchecked Sendable {
     private let script: @Sendable (String) -> [Step]
     private var requests: [Data] = []
     private var connections: [NWConnection] = []
+    private var received = Data()
+    private var ended = 0
     private var starting: CheckedContinuation<UInt16, any Error>?
 
     init(script: @escaping @Sendable (String) -> [Step]) throws {
@@ -103,6 +108,10 @@ final class LocalCardServer: @unchecked Sendable {
     func receivedRequests() async -> [Data] {
         await withCheckedContinuation { c in queue.async { c.resume(returning: self.requests) } }
     }
+    // Everything connections sent before their request was complete, and how many ended.
+    func incompleteTraffic() async -> (connections: Int, bytes: Data, ended: Int) {
+        await withCheckedContinuation { c in queue.async { c.resume(returning: (self.connections.count, self.received, self.ended)) } }
+    }
     // Writes on an already used connection, whatever the client did since.
     func sendLate(_ bytes: Data, connection index: Int) async {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in queue.async {
@@ -113,7 +122,8 @@ final class LocalCardServer: @unchecked Sendable {
         connections.append(connection)
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 16, maximumLength: 16) { [weak self] head, _, _, _ in
-            guard let self, let head, head.count == 16 else { return }
+            guard let self else { return }
+            guard let head, head.count == 16 else { self.received += head ?? Data(); self.ended += 1; return }
             let length = Int(head[head.startIndex + 8]) // test names are short
             connection.receive(minimumIncompleteLength: length, maximumLength: length) { name, _, _, _ in
                 guard let name else { return }
@@ -149,6 +159,7 @@ struct WiFiBench {
 
     static func make(_ files: [(name: String, size: Int)], steps: [HotspotLinkStub.Step] = [.reply(true), .reply(false)],
                      timing: HotspotTiming = steadyHotspot, clock: any DownloadClock = MonotonicDownloadClock(),
+                     onCardConfirmed: (@Sendable (DownloadRequest) -> Void)? = nil,
                      script: @escaping @Sendable (String) -> [LocalCardServer.Step]) async throws -> WiFiBench {
         let session = downloadRequest().session
         let entries = files.enumerated().map {
@@ -159,8 +170,8 @@ struct WiFiBench {
         let link = HotspotLinkStub(steps), hotspot = HotspotController(link: link, timing: timing)
         let source = WiFiDownloadSource(
             verifier: DownloadSelectionVerifier(sessions: SessionStub(context: session), lists: ListStub(snapshot: list), baseline: list),
-            hotspot: hotspot, hotspotSession: session, network: LocalNetworkConnector(), endpoint: { endpoint },
-            timing: WiFiDownloadTiming(connect: .seconds(3), trailingQuiet: .milliseconds(100)))
+            hotspot: hotspot, hotspotSession: session, network: loopbackNetwork, endpoint: { endpoint },
+            timing: WiFiDownloadTiming(connect: .seconds(3), trailingQuiet: .milliseconds(100)), onCardConfirmed: onCardConfirmed)
         let root = downloadPrivateRoot()
         return WiFiBench(requests: entries.map { DownloadRequest(session: session, entry: $0, candidate: .none) }, source: source,
                          queue: DownloadQueue(source: source, directory: try DownloadDirectory(root: root), clock: clock),

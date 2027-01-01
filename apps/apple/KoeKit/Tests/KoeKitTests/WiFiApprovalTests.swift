@@ -147,7 +147,7 @@ private func isApproved(_ source: WiFiDownloadSource) async -> Bool { await sour
     func localStopIsNeverThePeersOrderlyEnd(byCancelling: Bool) async throws {
         let server = try LocalCardServer { name in name == "ends" ? [.finish] : [.hold] }
         let endpoint = try await server.start()
-        let held = try await LocalNetworkConnector().connect(to: endpoint, timeout: .seconds(3))
+        let held = try await loopbackNetwork.connect(to: endpoint, timeout: .seconds(3))
         let reading = Task { try await held.receive(upTo: 16) }
         try await ContinuousClock().sleep(for: .milliseconds(50))
         if byCancelling { reading.cancel() } else { await held.close() }
@@ -156,7 +156,7 @@ private func isApproved(_ source: WiFiDownloadSource) async -> Bool { await sour
         await #expect(throws: CancellationError.self) { try await downloadBounded { try await held.send(Data([1])) } }
         await held.close()
 
-        let ended = try await LocalNetworkConnector().connect(to: endpoint, timeout: .seconds(3))
+        let ended = try await loopbackNetwork.connect(to: endpoint, timeout: .seconds(3))
         try await ended.send(wifiFrame(1, Data("ends".utf8)))
         #expect(try await downloadBounded { try await ended.receive(upTo: 16) } == nil)
         #expect(try await downloadBounded { try await ended.receive(upTo: 16) } == nil)

@@ -2,7 +2,10 @@ import Foundation
 import KoeProtocol
 
 public enum WiFiTransferFailure: Error, Equatable, Sendable {
-    case invalidEndpoint, connectionFailed, timedOut, disconnected
+    case invalidEndpoint, timedOut, disconnected
+    case connectionFailed // not connected, and the system gave no usable reason
+    case connectionRefused, localNetworkDenied
+    case wifiUnavailable // no usable Wi-Fi path, or the connection was not on Wi-Fi
     case unexpectedFrame, sizeMismatch, truncated, trailingData
 }
 
@@ -68,7 +71,8 @@ public struct WiFiDownloadReceiver: Sendable {
     private static let chunk = 4096 // body plus 4-byte offset must fit one frame
     private let target: UInt64
     private var decoder = WiFiFrameDecoder()
-    private var declared = false
+    // True after a well-formed first reply with the selected file's exact size.
+    public private(set) var declared = false
     private var received: UInt64 = 0
     private var failure: (any Error)?
     public private(set) var completed = false
@@ -79,7 +83,11 @@ public struct WiFiDownloadReceiver: Sendable {
         do {
             guard !completed || bytes.isEmpty else { throw WiFiTransferFailure.trailingData }
             var output = Data()
-            for frame in try decoder.append(bytes) {
+            // Moved out while `self` changes with each frame.
+            var decoder = self.decoder
+            self.decoder = WiFiFrameDecoder()
+            defer { self.decoder = decoder }
+            try decoder.append(bytes) { frame in
                 guard !completed else { throw WiFiTransferFailure.trailingData }
                 switch frame {
                 case .size(let size):
@@ -107,6 +115,11 @@ public struct WiFiDownloadReceiver: Sendable {
                 do { try decoder.finish() } catch { throw WiFiTransferFailure.trailingData }
             }
             return output
-        } catch { failure = error; throw error }
+        } catch {
+            // Whatever follows a complete file is extra data, also if it is not a frame.
+            let reason: any Error = completed ? WiFiTransferFailure.trailingData : error
+            failure = reason
+            throw reason
+        }
     }
 }
