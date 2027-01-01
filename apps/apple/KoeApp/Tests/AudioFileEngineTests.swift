@@ -8,7 +8,7 @@ import Testing
 
 /// The real system player with silent recordings. Nothing is audible: the
 /// samples hold silence and the volume is 0. Opening and placing need no sound
-/// output; the two tests that play expect a clear refusal where there is none.
+/// output; the tests that play expect a clear refusal where there is none.
 @Suite struct AudioFileEngineTests {
     private func sample(_ folder: TestFolder, seconds: Int) throws -> URL {
         let file = folder.url.appending(path: "silent-\(seconds).ogg")
@@ -184,10 +184,27 @@ import Testing
         #expect(position > 10 && position < 30)
     }
 
-    @Test func endAndEarlyStopAreToldApart() {
-        #expect(AudioFileEngine.hasEnded(last: 99, elapsed: 1, rate: 1, duration: 100))
-        #expect(AudioFileEngine.hasEnded(last: 97, elapsed: 1.5, rate: 2, duration: 100))
-        #expect(!AudioFileEngine.hasEnded(last: 30, elapsed: 0.25, rate: 2, duration: 100))
+    // The end is asked for late: first the rate changes, then pause is pressed.
+    @Test func theEndIsStillKnownAfterChangingTheRate() async throws {
+        let folder = try TestFolder(), file = try sample(folder, seconds: 60)
+        defer { withExtendedLifetime(folder) {} }
+        let answer: Result<[PlaybackMoment], PlaybackProblem>? = await within(.seconds(20)) {
+            let engine = AudioFileEngine(volume: 0)
+            do {
+                _ = try await engine.open(file)
+                try await engine.play(from: 59, rate: 2)
+                try await Task.sleep(for: .milliseconds(1_500))
+                await engine.setRate(0.75)
+                let moments = [await engine.status(), await engine.pause(), await engine.status()]
+                await engine.close()
+                return .success(moments)
+            } catch {
+                return .failure(error as? PlaybackProblem ?? .stopped)
+            }
+        }
+        let result = try #require(answer, "playing did not answer in time")
+        print("KOE_PLAYBACK_OUTPUT rate-after-end=\(result)")
+        #expect(result == (AudioFileEngine.hasDefaultOutput() ? .success([.ended, .ended, .ended]) : .failure(.noOutput)))
     }
 }
 

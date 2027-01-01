@@ -10,7 +10,9 @@ actor FakeEngine: PlaybackEngine {
     private var moment = PlaybackMoment.at(0)
     private var openProblem: PlaybackProblem?
     private var playProblem: PlaybackProblem?
-    private var holdsNextOpen = false
+    /// A step that can be stopped halfway, to fix the order of events.
+    enum Step { case open, play, pause }
+    private var stepToHold: Step?
     private var held: CheckedContinuation<Void, Never>?
     private let length: TimeInterval
 
@@ -19,9 +21,13 @@ actor FakeEngine: PlaybackEngine {
     func answer(_ moment: PlaybackMoment) { self.moment = moment }
     func refuseOpening(_ problem: PlaybackProblem?) { openProblem = problem }
     func refusePlaying(_ problem: PlaybackProblem?) { playProblem = problem }
-    func holdNextOpen() { holdsNextOpen = true }
+    func holdNext(_ step: Step) { stepToHold = step }
     var isHolding: Bool { held != nil }
-    func release() { held?.resume(); held = nil }
+    func release() {
+        stepToHold = nil
+        held?.resume()
+        held = nil
+    }
     /// Whether the last thing asked for was sound.
     var isSounding: Bool {
         calls.reduce(false) { sounding, call in
@@ -33,21 +39,29 @@ actor FakeEngine: PlaybackEngine {
         }
     }
 
+    private func wait(in step: Step) async {
+        guard stepToHold == step else { return }
+        stepToHold = nil
+        await withCheckedContinuation { held = $0 }
+    }
+
     func open(_ file: URL) async throws -> TimeInterval {
         calls.append(.open(file.lastPathComponent))
-        if holdsNextOpen {
-            holdsNextOpen = false
-            await withCheckedContinuation { held = $0 }
-        }
+        await wait(in: .open)
         if let openProblem { throw openProblem }
         return length
     }
-    func play(from position: TimeInterval, rate: Double) throws {
+    func play(from position: TimeInterval, rate: Double) async throws {
         calls.append(.play(position, rate))
+        await wait(in: .play)
         if let playProblem { throw playProblem }
         moment = .at(position)
     }
-    func pause() -> PlaybackMoment { calls.append(.pause); return moment }
+    func pause() async -> PlaybackMoment {
+        calls.append(.pause)
+        await wait(in: .pause)
+        return moment
+    }
     func setRate(_ rate: Double) { calls.append(.rate(rate)) }
     func status() -> PlaybackMoment { moment }
     func close() { calls.append(.close) }

@@ -16,8 +16,7 @@ actor AudioFileEngine: PlaybackEngine {
     private let hasOutput: @Sendable () -> Bool
     private let willOpen: (@Sendable () -> Void)?
     private var player: AVAudioPlayer?
-    /// The last position known while playing, to tell the end from a failure.
-    private var last: (position: TimeInterval, time: SuspendingClock.Instant)?
+    private var tracker = PlaybackTracker()
 
     /// Tests use volume 0, pretend that there is no output, or wait in `willOpen`.
     init(volume: Float = 1, hasOutput: @escaping @Sendable () -> Bool = { AudioFileEngine.hasDefaultOutput() },
@@ -46,57 +45,43 @@ actor AudioFileEngine: PlaybackEngine {
 
     func play(from position: TimeInterval, rate: Double) throws {
         guard let player else { throw PlaybackProblem.stopped }
+        tracker.reset()
         player.currentTime = position
         // Asked first, because starting without a device may fail late or not return.
         guard hasOutput() else {
             player.pause()
-            last = nil
             throw PlaybackProblem.noOutput
         }
         player.rate = Float(rate)
         guard player.play() else { throw PlaybackProblem.noOutput }
-        last = (position, .now)
+        tracker.begin(at: position, rate: rate, now: .now)
     }
 
     func pause() -> PlaybackMoment {
         let moment = status()
         player?.pause()
-        last = nil
+        tracker.pause()
         return moment
     }
 
     func setRate(_ rate: Double) {
-        _ = status() // the time so far passed at the old rate
+        guard case .at = status() else { return } // the next start brings its own rate
         player?.rate = Float(rate)
+        tracker.setRate(rate, now: .now)
     }
 
     func status() -> PlaybackMoment {
-        guard let player, let last else { return .interrupted }
-        if player.isPlaying {
-            let position = player.currentTime
-            // At its end the system's player may keep saying that it plays (seen on macOS 27).
-            if position >= player.duration {
-                player.pause()
-                self.last = nil
-                return .ended
-            }
-            self.last = (position, .now)
-            return .at(position)
-        }
-        // Or it has stopped and gone back to 0, so the place has to be worked out.
-        let elapsed = last.time.duration(to: .now) / .seconds(1)
-        return Self.hasEnded(last: last.position, elapsed: elapsed, rate: Double(player.rate), duration: player.duration) ? .ended : .interrupted
+        guard let player else { return .interrupted }
+        let moment = tracker.read(position: player.currentTime, isPlaying: player.isPlaying, duration: player.duration, now: .now)
+        if case .at = moment { return moment }
+        player.pause() // it may still say that it plays, and must not go on by itself
+        return moment
     }
 
     func close() {
         player?.stop()
         player = nil
-        last = nil
-    }
-
-    /// Half a second covers the delay between the sound and its clock.
-    static func hasEnded(last: TimeInterval, elapsed: TimeInterval, rate: Double, duration: TimeInterval) -> Bool {
-        last + elapsed * rate >= duration - 0.5
+        tracker.reset()
     }
 
     static func hasDefaultOutput() -> Bool {

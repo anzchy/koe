@@ -23,6 +23,27 @@ import Testing
         await player.settle()
         return player
     }
+    /// Playing at 30, but the engine is still busy starting, as with slow headphones.
+    private func startingSlowly() async -> PlayerModel {
+        let player = await opened()
+        player.seek(to: 30)
+        await engine.holdNext(.play)
+        player.play()
+        await engineIsHeld()
+        return player
+    }
+    /// Gives up after a while, so broken code fails a test instead of hanging it.
+    private func engineIsHeld() async {
+        let limit = ContinuousClock.now.advanced(by: .seconds(10))
+        while await !engine.isHolding {
+            guard ContinuousClock.now < limit else { Issue.record("the engine was never asked"); return }
+            await Task.yield()
+        }
+    }
+    private func finish(_ player: PlayerModel) async {
+        await engine.release()
+        await player.settle()
+    }
 
     @Test func selectingShowsTheLengthAndStaysSilent() async {
         let player = makePlayer()
@@ -142,15 +163,141 @@ import Testing
     // The first file is still opening when another recording is chosen.
     @Test func lateOpeningDoesNotReplaceTheNewSelection() async {
         let player = makePlayer()
-        await engine.holdNextOpen()
+        await engine.holdNext(.open)
         player.show(first)
         player.play()
-        while await !engine.isHolding { await Task.yield() }
+        await engineIsHeld()
         player.show(second)
         await engine.release()
         await player.settle()
         #expect(player.recording?.id == "two" && player.phase == .paused)
         #expect(await engine.calls == [.open("one"), .open("two")])
+    }
+
+    // MARK: A late answer must not undo a move
+
+    @Test func aMoveTheEngineHasNotMadeSurvivesPausing() async {
+        let player = await startingSlowly()
+        player.seek(to: 60)
+        player.pause()
+        await finish(player)
+        #expect(player.phase == .paused && player.position == 60)
+        #expect(await engine.calls == [.open("one"), .play(30, 1), .pause])
+        player.play()
+        await player.settle()
+        #expect(await engine.calls.last == .play(60, 1))
+    }
+
+    @Test func aMoveTheEngineHasNotMadeSurvivesSwitching() async {
+        let player = await startingSlowly()
+        player.seek(to: 60)
+        player.show(second)
+        await finish(player)
+        #expect(player.position == 0)
+        player.show(first)
+        await player.settle()
+        #expect(player.phase == .paused && player.position == 60)
+    }
+
+    @Test func aMoveDuringPausingSurvivesSwitching() async {
+        let player = await playing(at: 30)
+        await engine.holdNext(.pause)
+        player.pause()
+        await engineIsHeld()
+        player.seek(to: 80)
+        player.show(second)
+        await finish(player)
+        player.show(first)
+        await player.settle()
+        #expect(player.position == 80)
+    }
+
+    // Once the engine has made the move, its own position is the exact one.
+    @Test func afterAMoveWasMadePausingKeepsTheExactPlace() async {
+        let player = await playing(at: 10)
+        player.seek(to: 60)
+        await player.settle()
+        await engine.answer(.at(63))
+        player.pause()
+        await player.settle()
+        #expect(player.position == 63)
+    }
+
+    @Test func aMoveInAnotherRecordingDoesNotMatter() async {
+        let player = makePlayer()
+        player.show(second)
+        await player.settle()
+        player.seek(to: 70) // never played from there
+        player.show(first)
+        await player.settle()
+        player.play()
+        await player.settle()
+        await engine.answer(.at(42))
+        player.show(second)
+        await player.settle()
+        #expect(player.position == 70)
+        player.show(first)
+        await player.settle()
+        #expect(player.position == 42)
+    }
+
+    // MARK: The file is let go
+
+    @Test func clearingTheSelectionClosesTheFileAfterKeepingThePlace() async {
+        let player = await playing()
+        await engine.answer(.at(7))
+        player.show(nil)
+        await player.settle()
+        #expect(await engine.calls == [.open("one"), .play(0, 1), .pause, .close])
+        player.show(first)
+        await player.settle()
+        #expect(player.position == 7)
+    }
+
+    @Test func aRecordingWithoutItsFileClosesTheOneBefore() async {
+        let player = await opened()
+        player.show(.synthetic("two", file: .missing))
+        await player.settle()
+        #expect(player.phase == .empty)
+        #expect(await engine.calls == [.open("one"), .close])
+    }
+
+    // The list did not know yet that the second file is gone.
+    @Test func aFileThatIsNotFoundClosesTheOneBefore() async {
+        let player = makePlayer { $0 == "one" ? .file(URL(filePath: "/synthetic/one")) : .folder(URL(filePath: "/synthetic")) }
+        player.show(first)
+        await player.settle()
+        player.show(second)
+        await player.settle()
+        #expect(player.phase == .failed(.missing))
+        #expect(await engine.calls == [.open("one"), .close])
+    }
+
+    // MARK: The slider
+
+    @Test func theHeldSliderMovesTheSoundWhenLetGo() async {
+        let player = await playing(at: 30)
+        player.hold(at: 70)
+        #expect(player.shownPosition == 70 && player.position == 30)
+        player.letGo()
+        await player.settle()
+        #expect(player.shownPosition == 70 && player.held == nil)
+        #expect(await engine.calls.last == .play(70, 1))
+    }
+
+    // The slider disappears with the failure and never says that it was let go.
+    @Test func aFailureWhileTheSliderIsHeldDoesNotLeaveItStuck() async {
+        let player = await playing(at: 30)
+        player.hold(at: 70)
+        await engine.answer(.interrupted)
+        await player.tick()
+        #expect(player.phase == .failed(.stopped))
+        player.retry()
+        await player.settle()
+        #expect(player.phase == .playing && player.shownPosition == 30)
+        await engine.answer(.at(31))
+        await player.tick()
+        #expect(player.shownPosition == 31)
     }
 
     @Test func aNewTitleDoesNotInterrupt() async {
@@ -173,6 +320,28 @@ import Testing
         await engine.answer(.ended)
         await player.tick()
         #expect(player.phase == .paused && player.position == 100)
+        player.play()
+        await player.settle()
+        #expect(player.phase == .playing && player.position == 0)
+        #expect(await engine.calls.last == .play(0, 1))
+    }
+
+    @Test func playingAgainCountsFromTheStartAtOnce() async {
+        let player = await opened()
+        player.seek(to: 100)
+        player.play()
+        #expect(controls.shown == NowPlaying(duration: 100, position: 0, rate: 1, isPlaying: true))
+        player.skip(15)
+        await player.settle()
+        #expect(player.phase == .playing && player.position == 15)
+        #expect(await engine.calls.last == .play(15, 1))
+    }
+
+    // Play was pressed before the engine could say that it had reached the end.
+    @Test func playingAgainBeforeTheEndIsKnownAlsoStartsOver() async {
+        let player = await playing(at: 99)
+        await engine.answer(.ended)
+        player.pause()
         player.play()
         await player.settle()
         #expect(player.phase == .playing && player.position == 0)
@@ -283,6 +452,7 @@ import Testing
         send(.seek(80))
         send(.rate(1.25))
         send(.toggle)
+        await player.settle()
         #expect(player.phase == .paused && player.position == 80 && player.rate == 1.25)
     }
 
@@ -300,6 +470,12 @@ import Testing
 
     @Test(arguments: [(0.0, "0:00"), (59.99, "0:59"), (2_892, "48:12"), (3_602.4, "1:00:02")])
     func timesAreRoundedDown(seconds: TimeInterval, expected: String) { #expect(text.clock(seconds) == expected) }
+
+    @Test(arguments: [-1, -0.5, .nan, .infinity, -.infinity, .greatestFiniteMagnitude] as [TimeInterval])
+    func impossibleTimesAreShownAsZero(seconds: TimeInterval) {
+        #expect(text.clock(seconds) == "0:00")
+        #expect(text.spoken(seconds, of: seconds) == "0秒，共0秒")
+    }
 
     @Test func ratesAndSpokenPosition() {
         #expect(PlayerModel.rates.map(text.rate) == ["0.75×", "1×", "1.25×", "1.5×", "2×"])

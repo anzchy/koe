@@ -3,7 +3,7 @@ import Foundation
 /// Where the sound is, as the engine last knew.
 enum PlaybackMoment: Equatable, Sendable {
     case at(TimeInterval)
-    /// Played to the end by itself.
+    /// Played to the end by itself. Stays the answer until the next start, opening or closing.
     case ended
     /// Stopped by itself before the end, or not playing at all.
     case interrupted
@@ -12,7 +12,7 @@ enum PlaybackMoment: Equatable, Sendable {
 /// Plays one file at a time. `PlayerModel` holds the rules and calls it in order;
 /// an engine only does the work, away from the main thread.
 protocol PlaybackEngine: Sendable {
-    /// Replaces the file that was open. Silent. Returns the length in seconds.
+    /// Replaces the file that was open, also when this one fails. Silent. Returns the length in seconds.
     /// Throws a `PlaybackProblem`.
     func open(_ file: URL) async throws -> TimeInterval
     /// Starts, or moves while already playing. Throws a `PlaybackProblem`.

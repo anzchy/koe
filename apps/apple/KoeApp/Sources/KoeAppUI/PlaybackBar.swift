@@ -5,8 +5,6 @@ import SwiftUI
 struct PlaybackBar: View {
     let player: PlayerModel
     let library: LibraryModel
-    /// Where the slider is held. The sound moves when it is let go.
-    @State private var held: TimeInterval?
     private let text = PlaybackText()
 
     var body: some View {
@@ -25,24 +23,18 @@ struct PlaybackBar: View {
         .background(KoeTokens.Palette.bgElevated.color, in: .rect(cornerRadius: KoeTokens.Radius.card))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("播放")
-        .onChange(of: player.recording?.id) { held = nil }
     }
-
-    private var shown: TimeInterval { held ?? player.position }
 
     private var progress: some View {
         HStack(spacing: KoeTokens.Spacing.sm) {
-            Text(text.clock(shown)).accessibilityHidden(true)
+            Text(text.clock(player.shownPosition)).accessibilityHidden(true)
             Slider(value: place, in: 0...(player.duration ?? 1)) { isHeld in
-                if isHeld { held = player.position } else if let target = held {
-                    held = nil
-                    player.seek(to: target)
-                }
+                if isHeld { player.hold(at: player.position) } else { player.letGo() }
             }
             .controlSize(.small)
             .disabled(!player.canMove)
             .accessibilityLabel("播放位置")
-            .accessibilityValue(player.duration.map { text.spoken(shown, of: $0) } ?? "正在打开")
+            .accessibilityValue(player.duration.map { text.spoken(player.shownPosition, of: $0) } ?? "正在打开")
             .accessibilityAdjustableAction { direction in
                 switch direction {
                 case .increment: player.skip(PlayerModel.skipLength)
@@ -58,7 +50,7 @@ struct PlaybackBar: View {
 
     /// The arrow keys change the value without holding the slider.
     private var place: Binding<TimeInterval> {
-        Binding { min(shown, player.duration ?? 1) } set: { if held == nil { player.seek(to: $0) } else { held = $0 } }
+        Binding { min(player.shownPosition, player.duration ?? 1) } set: { if player.held == nil { player.seek(to: $0) } else { player.hold(at: $0) } }
     }
 
     private var buttons: some View {

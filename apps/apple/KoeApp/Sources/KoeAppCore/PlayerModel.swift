@@ -20,6 +20,8 @@ import Observation
     public private(set) var recording: Recording?
     public private(set) var phase = Phase.empty
     public private(set) var position: TimeInterval = 0
+    /// Where the slider is held. The sound moves when it is let go.
+    public private(set) var held: TimeInterval?
     /// `nil` until the file is open.
     public private(set) var duration: TimeInterval?
     /// Stays when another recording is selected.
@@ -34,8 +36,12 @@ import Observation
     @ObservationIgnored private var positions: [Recording.ID: TimeInterval]
     /// Changes with every opening: an answer for an older one is dropped.
     @ObservationIgnored private var visit = 0
-    /// Changes with every move: an older position must not undo it.
+    /// Changes with every move: a position read before it is dropped.
     @ObservationIgnored private var moves = 0
+    /// Recordings moved to a place where the engine has not been yet. Until it
+    /// has, what the engine says about them is older than the move.
+    @ObservationIgnored private var unreached: Set<Recording.ID> = []
+    @ObservationIgnored private var engineHasFile = false
     @ObservationIgnored private var hasPlayed = false
     @ObservationIgnored private var waiting = 0
     @ObservationIgnored private var work: Task<Void, Never>?
@@ -56,6 +62,7 @@ import Observation
     public var isPlaying: Bool { phase == .playing || phase == .opening && playsWhenOpen }
     public var canPlay: Bool { phase == .opening || canMove }
     public var canMove: Bool { phase == .paused || phase == .playing }
+    public var shownPosition: TimeInterval { held ?? position }
 
     // MARK: Controls
 
@@ -93,8 +100,7 @@ import Observation
 
     public func seek(to target: TimeInterval) {
         guard canMove, let duration, target.isFinite else { return }
-        moves += 1
-        move(to: min(max(target, 0), duration))
+        place(at: min(max(target, 0), duration))
         if phase == .playing {
             if position < duration { startEngine() } else {
                 phase = .paused
@@ -102,6 +108,14 @@ import Observation
             }
         }
         publish()
+    }
+
+    public func hold(at place: TimeInterval) { if canMove { held = place } }
+
+    public func letGo() {
+        guard let target = held else { return }
+        held = nil
+        seek(to: target)
     }
 
     public func setRate(_ rate: Double) {
@@ -162,9 +176,14 @@ import Observation
     private func open() {
         visit += 1
         duration = nil
+        held = nil // a slider that disappeared was never let go
         position = recording.flatMap { positions[$0.id] } ?? 0
         defer { publish() }
-        guard let recording, recording.file == .present else { phase = .empty; return }
+        guard let recording, recording.file == .present else {
+            phase = .empty
+            enqueue { [self] in await closeFile() }
+            return
+        }
         phase = .opening
         let id = recording.id, visit = visit
         enqueue { [self] in
@@ -172,16 +191,27 @@ import Observation
                 guard visit == self.visit else { return }
                 let file = try await locate(id)
                 guard visit == self.visit else { return }
+                engineHasFile = false
                 let length = try await engine.open(file)
+                engineHasFile = true
                 guard visit == self.visit else { return }
                 duration = length
                 move(to: positions[id] ?? 0)
                 phase = .paused
                 if playsWhenOpen { start() } else { publish() }
             } catch {
-                if visit == self.visit { fail(error as? PlaybackProblem ?? .unreadable) }
+                guard visit == self.visit else { return }
+                fail(error as? PlaybackProblem ?? .unreadable)
+                await closeFile()
             }
         }
+    }
+
+    /// Lets go of the file of the recording before.
+    private func closeFile() async {
+        guard engineHasFile else { return }
+        engineHasFile = false
+        await engine.close()
     }
 
     private func locate(_ id: Recording.ID) async throws -> URL {
@@ -194,7 +224,10 @@ import Observation
         }
     }
 
+    private var isAtEnd: Bool { duration.map { position >= $0 } ?? false }
+
     private func start() {
+        if isAtEnd { place(at: 0) }
         phase = .playing
         hasPlayed = true
         startEngine()
@@ -205,8 +238,9 @@ import Observation
     private func startEngine() {
         let visit = visit
         enqueue { [self] in
-            guard visit == self.visit, phase == .playing else { return }
-            if let duration, position >= duration { move(to: 0); publish() } // from the start again
+            guard visit == self.visit, phase == .playing, let id = recording?.id else { return }
+            if isAtEnd { place(at: 0); publish() } // the pause before this found the end
+            unreached.remove(id)
             do { try await engine.play(from: position, rate: rate) } catch {
                 if visit == self.visit { fail(error as? PlaybackProblem ?? .stopped) }
             }
@@ -216,18 +250,24 @@ import Observation
     /// Pauses the engine and keeps the exact place for the recording it was playing.
     private func stopEngine() {
         guard let id = recording?.id else { return }
-        let length = duration, moves = moves
+        let length = duration
         enqueue { [self] in
             let reached: TimeInterval? = switch await engine.pause() {
             case .at(let time): time
             case .ended: length
             case .interrupted: nil
             }
-            let isShown = recording?.id == id
-            guard let reached, !isShown || moves == self.moves else { return }
+            guard let reached, !unreached.contains(id) else { return }
             positions[id] = reached
-            if isShown { move(to: reached); publish() }
+            if recording?.id == id { move(to: reached); publish() }
         }
+    }
+
+    /// A move that was asked for, unlike one that the engine reports.
+    private func place(at time: TimeInterval) {
+        moves += 1
+        if let id = recording?.id { unreached.insert(id) }
+        move(to: time)
     }
 
     private func move(to time: TimeInterval) {
