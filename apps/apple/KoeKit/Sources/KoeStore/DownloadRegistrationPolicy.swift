@@ -21,8 +21,13 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
     }
     private let library: KoeLibrary
     private let selections: [ListingSelection]
-    private let sessions: any SessionProviding
-    private let lists: any ListProviding
+    // How a selection is checked before its file request. There is no "skip" case:
+    // Wi-Fi needs the evidence of a list check that really succeeded.
+    private enum Review: Sendable {
+        case live(any SessionProviding, any ListProviding)
+        case approvedBatch(WiFiBatchApproval)
+    }
+    private let review: Review
     private let batchID: BatchID
     private let mode: DownloadRegistrationMode
     private let observer: ManagedPublicationObserver?
@@ -30,13 +35,23 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
     public init(library: KoeLibrary, selection: ListingSelection, sessions: any SessionProviding,
                 lists: any ListProviding, batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
                 observer: ManagedPublicationObserver? = nil) {
-        self.library = library; selections = [selection]; self.sessions = sessions; self.lists = lists
+        self.library = library; selections = [selection]; review = .live(sessions, lists)
         self.batchID = batchID; self.mode = mode; self.observer = observer
     }
     public init(library: KoeLibrary, selections: [ListingSelection], sessions: any SessionProviding,
                 lists: any ListProviding, batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
                 observer: ManagedPublicationObserver? = nil) {
-        self.library = library; self.selections = selections; self.sessions = sessions; self.lists = lists
+        self.library = library; self.selections = selections; review = .live(sessions, lists)
+        self.batchID = batchID; self.mode = mode; self.observer = observer
+    }
+    // Wi-Fi only. While the hotspot is open the card's list cannot be read, so the
+    // whole batch was checked once before; each file is then held to that approval,
+    // the same card and an open hotspot. Library, capacity, ownership, receipt and
+    // registration rules are the same code as above.
+    public init(library: KoeLibrary, selections: [ListingSelection], approvedBatch: WiFiBatchApproval,
+                batchID: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary,
+                observer: ManagedPublicationObserver? = nil) {
+        self.library = library; self.selections = selections; review = .approvedBatch(approvedBatch)
         self.batchID = batchID; self.mode = mode; self.observer = observer
     }
     public nonisolated func accepts(_ request: DownloadRequest) -> Bool {
@@ -68,8 +83,14 @@ public actor DownloadRegistrationPolicy: ManagedDownloadPolicy, ManagedDownloadR
         _ = try selection(context) // immutable pre-request binding remains required
         guard live else { return } // after begin, never touch the card/session/list
         let selected = try selection(context)
-        let verifier = DownloadSelectionVerifier(sessions: sessions, lists: lists, baseline: selected.userSnapshot)
-        let result = await verifier.check(context.request); _ = try owned(context, id: id, permit: permit)
+        let result: DownloadVerification
+        switch review {
+        case .live(let sessions, let lists):
+            result = await DownloadSelectionVerifier(sessions: sessions, lists: lists, baseline: selected.userSnapshot).check(context.request)
+        case .approvedBatch(let approval):
+            result = await approval.confirm(context.request, listedIn: selected.userSnapshot)
+        }
+        _ = try owned(context, id: id, permit: permit)
         guard case .unchanged = result else { throw StoreIssue.invalidRequest }
         _ = try await library.validateManagedRoot(); _ = try owned(context, id: id, permit: permit)
         try permit?.directory.validateNow()
