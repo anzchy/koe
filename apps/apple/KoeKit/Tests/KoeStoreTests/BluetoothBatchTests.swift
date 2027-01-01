@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Testing
+import GRDB
 import KoeProtocol
 import KoeSession
 import KoeTransport
@@ -16,6 +17,7 @@ private enum CardChange: String, CaseIterable, Sendable {
 private struct CardTraffic: Equatable, Sendable {
     var connections = 0, counts = 0, windows = 0
     var downloads: [String] = []
+    var order: [String] = [] // every request as the card received it
 }
 private actor BatchRadio: BluetoothRadio {
     private static let prefix: [UInt8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0, 0]
@@ -99,13 +101,13 @@ private actor BatchRadio: BluetoothRadio {
     }
     private func response(_ command: UInt16, _ body: Data) throws -> [Data] {
         guard command == 0x43 else {
-            traffic.counts += 1
+            traffic.counts += 1; traffic.order.append("count")
             if let next = beforeAnswer, next.count == traffic.counts { beforeAnswer = nil; next.action(self) }
             var counts = [entries.count]
             if contradictory { contradictory = false; counts.append(entries.count + 1) }
             return try counts.map { try Frame(command: 0x42, body: pr46U32(UInt32($0)) + pr46U32(1) + pr46U32(0)).encoded() }
         }
-        traffic.windows += 1
+        traffic.windows += 1; traffic.order.append("window")
         let bytes = Array(body), first = Int(bytes[0]), last = Int(bytes[4]) // synthetic lists stay below 256
         let rows = (first...last).filter { $0 <= entries.count }.map { index -> String in
             let entry = entries[index - 1]
@@ -114,7 +116,7 @@ private actor BatchRadio: BluetoothRadio {
         return [try Frame(command: 0x43, body: Data(rows.joined().utf8)).encoded()]
     }
     func file(_ name: String) -> Data {
-        traffic.downloads.append(name)
+        traffic.downloads.append(name); traffic.order.append(name)
         if let action = onFirstDownload { onFirstDownload = nil; action(self) }
         return wire
     }
@@ -149,18 +151,17 @@ private actor BatchPhysical: BluetoothConnection {
     func close() async { notice.continuation.finish(); await radio.closed(generation) }
 }
 
-// A change that becomes visible while the second file is being checked. Counts 1 and 2
-// belong to its first check, 3 and 4 to the check directly before the request.
+// A change that becomes visible while the second file is being checked. That file is
+// checked once, directly before its request: count 1 opens the check, count 2 ends it.
 private enum ChangeDuringCheck: String, CaseIterable, Sendable {
     case addedBetweenCounts, addedThenLost, contradictoryCounts, renamedBeforeRequest, addedBeforeRequest
-    var intents: Int { self == .renamedBeforeRequest || self == .addedBeforeRequest ? 2 : 1 }
     func schedule(on radio: isolated BatchRadio) {
         switch self {
         case .addedBetweenCounts: radio.beforeCount(2) { $0.apply(.added) }
         case .addedThenLost: radio.beforeCount(1) { $0.apply(.added); $0.loseCard() }
         case .contradictoryCounts: radio.beforeCount(2) { $0.contradictNextCount() }
-        case .renamedBeforeRequest: radio.beforeCount(3) { $0.apply(.renamed) }
-        case .addedBeforeRequest: radio.beforeCount(4) { $0.apply(.added) }
+        case .renamedBeforeRequest: radio.beforeCount(1) { $0.apply(.renamed) }
+        case .addedBeforeRequest: radio.beforeCount(1) { $0.apply(.added) }
         }
     }
 }
@@ -173,6 +174,46 @@ private func batchWhenIdle<T: Sendable>(_ body: @escaping @Sendable () async thr
             do { return try await body() } catch ConnectionIssue.busy { try Task.checkCancellation(); await Task.yield() }
         }
     }
+}
+
+// What each recording had cost the card when its `begin` was called and when it returned.
+private actor BeginWitness: ManagedDownloadPolicy, ManagedDownloadResourceReleasing {
+    let base: DownloadRegistrationPolicy
+    let radio: BatchRadio
+    private let afterBegin: @Sendable (String) async throws -> Void
+    private var spans: [(before: CardTraffic, after: CardTraffic)] = []
+    init(_ base: DownloadRegistrationPolicy, radio: BatchRadio, afterBegin: @escaping @Sendable (String) async throws -> Void = { _ in }) {
+        self.base = base; self.radio = radio; self.afterBegin = afterBegin
+    }
+    func begin(_ c: ManagedDownloadContext) async throws -> ManagedDownloadPermit {
+        let before = await radio.counted()
+        let result: Result<ManagedDownloadPermit, any Error>
+        do { result = .success(try await base.begin(c)) } catch { result = .failure(error) }
+        let after = await radio.counted()
+        spans.append((before: before, after: after))
+        let permit = try result.get()
+        try await afterBegin(c.request.entry.originalName)
+        return permit
+    }
+    func validateRequest(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit) async throws { try await base.validateRequest(c, permit: permit) }
+    func prepare(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit, material: DownloadPreparedPublication) async throws -> ManagedPublicationPlan { try await base.prepare(c, permit: permit, material: material) }
+    func validatePublication(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan) async throws { try await base.validatePublication(c, permit: permit, plan: plan) }
+    func commit(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan, copy: LocalCopy) async throws -> ManagedRegistrationAcknowledgement { try await base.commit(c, permit: permit, plan: plan, copy: copy) }
+    func lookup(_ c: ManagedDownloadContext, permit: ManagedDownloadPermit, plan: ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement { try await base.lookup(c, permit: permit, plan: plan) }
+    func releaseResources(_ c: ManagedDownloadContext) async { await base.releaseResources(c) }
+    func begins() -> Int { spans.count }
+    func everyBeginLeftTheCardAlone() -> Bool { spans.allSatisfy { $0.before == $0.after } }
+}
+// Registration intents. The table exists only after the first one was written.
+private func bluetoothIntents(_ root: ManagedLibraryRoot) throws -> Int {
+    guard try c4Count(root, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='download_registration_handoffs'") == 1 else { return 0 }
+    return try c4Count(root, "SELECT count(*) FROM download_registration_handoffs")
+}
+// The newest attempt that has an intent.
+private func newestAttempt(_ root: ManagedLibraryRoot) throws -> UUID {
+    let text = try c4Database(root) { try String.fetchOne($0, sql: "SELECT attempt_id FROM download_registration_handoffs ORDER BY rowid DESC LIMIT 1") }
+    guard let text, let id = UUID(uuidString: text) else { throw PR46SetupFailure.incompleteControl }
+    return id
 }
 
 private struct BluetoothBatch: Sendable {
@@ -197,18 +238,33 @@ private struct BluetoothBatch: Sendable {
         return .init(fixture: fixture, radio: radio, access: access, authorization: authorization, choices: choices, source: source)
     }
     // The composition the App uses.
-    func policy() async throws -> DownloadRegistrationPolicy {
+    func policy(batch: BatchID = BatchID(), mode: DownloadRegistrationMode = .ordinary) async throws -> DownloadRegistrationPolicy {
         let review = try await access.makeDownloadReview(authorization)
-        return DownloadRegistrationPolicy(library: fixture.library, selections: choices, sessions: review, lists: review)
+        return DownloadRegistrationPolicy(library: fixture.library, selections: choices, sessions: review, lists: review, batchID: batch, mode: mode)
     }
-    func queue(_ policy: DownloadRegistrationPolicy) async throws -> (queue: DownloadQueue, ids: [UUID]) {
-        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: fixture.audio), managedPolicy: policy)
+    func queue(_ policy: any ManagedDownloadPolicy, journal: TaskJournalDownloadJournal? = nil) async throws -> (queue: DownloadQueue, ids: [UUID]) {
+        let queue = DownloadQueue(source: source, directory: try DownloadDirectory(root: fixture.audio), managedPolicy: policy, lifecycleJournal: journal)
         var ids: [UUID] = []
         for value in choices {
             ids.append(try await queue.enqueue(DownloadRequest(session: value.session, entry: value.entry,
                                                               candidate: value.candidate, forceDownload: value.forceDownload)))
         }
         return (queue, ids)
+    }
+    // The user connects again, reads the changed list and chooses one recording from it.
+    func chooseAgain(_ name: String) async throws -> Self {
+        await access.disconnect()
+        let access = self.access, card = try #require(try await batchWhenIdle { try await access.discover() }.first)
+        _ = try await batchWhenIdle {
+            try await access.connect(card.id, device: String(repeating: "11", count: 16), transport: String(repeating: "22", count: 16))
+        }
+        let snapshot = try await access.refresh().snapshot
+        let entry = try #require(snapshot.entries.first { $0.originalName == name })
+        let choice = try await access.listing.prepareSelection(entry)
+        let authorization = try CardDownloadAuthorization(snapshot: snapshot, targets: [choice.entry],
+            outputDirectory: fixture.audio, confirmedTargets: true, confirmedOutput: true)
+        return .init(fixture: fixture, radio: radio, access: access, authorization: authorization, choices: [choice],
+                     source: try await access.makeDownloadSource(authorization))
     }
     // Only the first recording exists: on the card's request log, in SQLite and on disk.
     func expectOnlyTheFirstWasDownloaded(_ first: DownloadReport) async throws {
@@ -225,11 +281,12 @@ private struct BluetoothBatch: Sendable {
 
 @Suite(.storeExecutor) struct BluetoothBatchTests {
     // One confirmation, no reconnect and no new choice by the user. Also measures what
-    // the two full checks before each file cost in connections.
+    // the full check before each file costs in connections.
     @Test(arguments: [2, 6])
     func oneAuthorizationDownloadsAndRegistersEveryRecording(listed: Int) async throws {
         let batch = try await BluetoothBatch.make(listed: listed, files: 2)
-        let (queue, ids) = try await batch.queue(batch.policy()), before = await batch.radio.counted()
+        let witness = BeginWitness(try await batch.policy(), radio: batch.radio)
+        let (queue, ids) = try await batch.queue(witness), before = await batch.radio.counted()
         var streams: [AsyncThrowingStream<DownloadEvent, any Error>] = []
         for id in ids { streams.append(await queue.events(for: id)) }
         try await queue.start()
@@ -245,9 +302,14 @@ private struct BluetoothBatch: Sendable {
         #expect(try repairFiles(batch.fixture.audio) == .init(partials: 0, formals: 2, inodes: 2))
         let after = await batch.radio.counted(), pages = (listed + 4) / 5
         #expect(after.downloads == ["synthetic-bt-1", "synthetic-bt-2"])
-        #expect(after.counts - before.counts == 2 * 2 * (1 + pages)) // files x checks x counts per list
-        #expect(after.windows - before.windows == 2 * 2 * pages)
-        #expect(after.connections - before.connections == 2 * (2 * (1 + 2 * pages) + 1))
+        // One complete check for each file, directly before its request and nowhere else.
+        let check = ["count"] + (0..<pages).flatMap { _ in ["window", "count"] }
+        #expect(Array(after.order.dropFirst(before.order.count)) == check + ["synthetic-bt-1"] + check + ["synthetic-bt-2"])
+        #expect(after.counts - before.counts == 2 * (1 + pages)) // files x counts per list
+        #expect(after.windows - before.windows == 2 * pages)
+        #expect(after.connections - before.connections == 2 * ((1 + 2 * pages) + 1))
+        #expect(await witness.begins() == 2)
+        #expect(await witness.everyBeginLeftTheCardAlone())
         #expect(await batch.radio.mostConnectionsAtOnce() == 1)
         print("TASK80_MEASURED listed=\(listed) files=2 connections=\(after.connections - before.connections) counts=\(after.counts - before.counts) windows=\(after.windows - before.windows)")
         await batch.cleanup(queue)
@@ -276,8 +338,9 @@ private struct BluetoothBatch: Sendable {
         try await queue.start()
         let saved = try await pr46Report(first), refused = try await pr46Report(second)
         #expect(refused.download == .failed(.interrupted) && refused.attemptCopyFact == .noneFromThisAttempt)
-        // Nothing about the second file was recorded, not even the intent.
-        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == 1)
+        // The check runs after the second file's intent was written. It holds no receipt.
+        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == 2)
+        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs WHERE state='intended' AND receipt_json IS NULL") == 1)
         // Putting the old card or list back does not revive this authorization.
         await batch.radio.restore()
         await #expect(throws: DownloadIssue.reselectRequired) { try await queue.retry(ids[1]) }
@@ -297,8 +360,8 @@ private struct BluetoothBatch: Sendable {
         try await queue.start()
         let saved = try await pr46Report(first), refused = try await pr46Report(second)
         #expect(refused.download == .failed(.interrupted) && refused.attemptCopyFact == .noneFromThisAttempt)
-        // An intent shows that the first check passed and the one before the request refused.
-        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == change.intents)
+        // The only check comes after the intent, so each of these changes finds one.
+        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == 2)
         await batch.radio.restore()
         let before = await batch.radio.counted()
         await #expect(throws: DownloadIssue.reselectRequired) {
@@ -323,13 +386,125 @@ private struct BluetoothBatch: Sendable {
         let saved = try await pr46Report(first)
         #expect(try await pr46Report(second).download == .failed(.interrupted))
         try await batch.expectOnlyTheFirstWasDownloaded(saved)
-        #expect(await batch.radio.counted().counts - before.counts == 5) // four for the first file, one here
+        #expect(await batch.radio.counted().counts - before.counts == 3) // two for the first file, one here
         await batch.radio.restore()
         let third = await queue.events(for: ids[2])
         try await queue.retry(ids[1])
         #expect(try await pr46Report(third).attemptCopyFact == .savedRegistered)
         #expect(await batch.radio.counted().downloads == ["synthetic-bt-1", "synthetic-bt-2", "synthetic-bt-3"])
         #expect(try await repairRows(batch.fixture.library) == [3, 3, 3])
+        await batch.cleanup(queue)
+    }
+
+    // The list changes after `begin` wrote the intent and before the only check. Nothing is
+    // requested, the attempt ends with an intent that has no receipt, and the recording can
+    // be downloaded after the user has read and chosen from the new list.
+    enum Changed: String, CaseIterable, Sendable { case renamed, added, removed }
+    enum Retry: String, CaseIterable, Sendable { case warm, cold }
+    @Test(arguments: Changed.allCases, [0, 1])
+    func aListChangedAfterTheIntentRequestsNothingAndCanBeChosenAgain(change: Changed, target: Int) async throws {
+        for retry in Retry.allCases { try await changedAfterTheIntent(change, target: target, retry: retry) }
+    }
+    private func changedAfterTheIntent(_ kind: Changed, target: Int, retry: Retry) async throws {
+        let batch = try await BluetoothBatch.make(), fixture = batch.fixture, library = fixture.library, radio = batch.radio
+        let name = batch.choices[target].entry.originalName, stable = batch.choices.map { _ in ItemID() }, batchID = BatchID()
+        let change: CardChange = switch kind { case .renamed: .renamed; case .added: .added; case .removed: .removed }
+        let base = try await batch.policy(batch: batchID)
+        let policy = BeginWitness(base, radio: radio, afterBegin: { current in
+            guard current == name else { return }
+            if let first = try await library.recordings().first { _ = try await library.setTitle("synthetic-kept-title", for: first.id) }
+            await radio.apply(change) // all three leave the first two recordings as they were
+        })
+        let store = TaskJournalStore(library: library), journal = TaskJournalDownloadJournal(store: store, batchID: batchID)
+        let (queue, ids) = try await batch.queue(policy, journal: journal), queued = await queue.snapshot().items
+        var approvals: [TaskJournalQueueApproval] = []
+        for index in queued.indices { approvals.append(try .init(queued: queued[index], selection: batch.choices[index], stableItemID: stable[index])) }
+        try await journal.approve(approvals)
+        let saved = await queue.events(for: ids[0]), stopped = await queue.events(for: ids[target])
+        try await queue.start()
+        let refused = try await pr46Report(stopped), earlier = Array(batch.choices.prefix(target)).map(\.entry.originalName)
+        #expect(refused.download == .failed(.interrupted) && refused.attemptCopyFact == .noneFromThisAttempt)
+        #expect(await radio.counted().downloads == earlier)
+        #expect(await policy.everyBeginLeftTheCardAlone())
+        let states: [DownloadItemState] = target == 0 ? [.failed, .waiting, .waiting] : [.saved, .failed, .waiting]
+        #expect(await queue.snapshot().items.map(\.state) == states)
+        #expect(try repairFiles(fixture.audio) == .init(partials: 0, formals: target, inodes: target))
+        #expect(try await repairRows(library) == [target, target, target])
+
+        // C2 holds exactly an intent, and the task history has ended with its operation.
+        let attempt = AttemptID(try newestAttempt(fixture.reference))
+        #expect(await base.observation(for: attempt.rawValue)?.issue == .invalidRequest)
+        guard case .bound(let intent, let review) = try await DownloadRegistrationHandoff(library: library).localReview(forAttempt: attempt) else {
+            throw PR46SetupFailure.incompleteControl
+        }
+        #expect(review.receiptObservation == .noReceiptForBoundIntent && review.resolution?.state == .intended)
+        let ended = try #require(try await store.history(for: batchID)?.items[target].attempts.last)
+        #expect(ended.id == attempt && ended.operationID == intent.operationID && ended.recordingID == nil)
+        #expect(ended.checkpoints.last?.phase == .settled && ended.checkpoints.last?.effectiveBytes == 0)
+        #expect(ended.reopenState == .requiresRecheck)
+
+        // The old authorization is over, also for the recordings that were still waiting.
+        let asked = await radio.counted()
+        await #expect(throws: DownloadIssue.reselectRequired) { try await queue.retry(ids[target]) }
+        #expect(await radio.counted() == asked)
+        #expect(await queue.snapshot().items.dropFirst(target).allSatisfy { $0.state == .failed })
+
+        let again = try await batch.chooseAgain(name), nextJournal = TaskJournalDownloadJournal(store: store, batchID: batchID)
+        let (next, nextIDs) = try await again.queue(again.policy(batch: batchID, mode: .manualRetry), journal: nextJournal)
+        let waiting = try #require(await next.snapshot().items.first)
+        let approval = try TaskJournalQueueApproval(queued: waiting, selection: again.choices[0], stableItemID: stable[target], mode: .manualRetry)
+        switch retry {
+        case .warm: try await nextJournal.authorizeRetry(from: queue, item: ids[target], approval: approval)
+        case .cold:
+            try await queue.retireLifecycle()
+            #expect(await c4Occupancy(library) == nil)
+            try await nextJournal.authorizeColdRetry(approval: approval, replacing: attempt)
+        }
+        let finished = await next.events(for: nextIDs[0])
+        try await next.start()
+        #expect(try await pr46Report(finished).attemptCopyFact == .savedRegistered)
+        #expect(await radio.counted().downloads == earlier + [name])
+        #expect(try await store.history(for: batchID)?.items[target].attempts.map(\.ordinal) == [1, 2])
+        try await next.retireLifecycle()
+        #expect(await c4Occupancy(library) == nil)
+        if target == 1 {
+            guard case .saved(let copy) = try await pr46Report(saved).download else { throw PR46SetupFailure.incompleteControl }
+            #expect(try Data(contentsOf: copy.location) == fixture.bytes)
+            let titles = try await library.recordings().filter { $0.originalName == batch.choices[0].entry.originalName }.map(\.title)
+            #expect(titles == ["synthetic-kept-title"])
+        }
+        await next.shutdown(); await batch.cleanup(queue)
+    }
+
+    // Already over when the queue starts: refused before an intent, and the card is not asked.
+    enum Ended: String, CaseIterable, Sendable { case disconnected, listChanged, selectionSession }
+    @Test(arguments: Ended.allCases)
+    func anEndedAuthorizationIsRefusedBeforeTheIntentWithoutConnecting(ended: Ended) async throws {
+        let batch = try await BluetoothBatch.make(), selected = batch.authorization.snapshot
+        let base: DownloadRegistrationPolicy
+        switch ended {
+        case .disconnected:
+            base = try await batch.policy(); await batch.access.disconnect()
+        case .listChanged:
+            base = try await batch.policy()
+            let review = try await batch.access.makeDownloadReview(batch.authorization)
+            await batch.radio.beforeCount(1) { $0.apply(.added) }
+            await #expect(throws: ListingFailure.countChanged) { try await review.revalidate(selected) }
+            await batch.radio.restore()
+        case .selectionSession: // the plain session, without any download authorization
+            base = DownloadRegistrationPolicy(library: batch.fixture.library, selections: batch.choices,
+                                              sessions: batch.access.sessions, lists: batch.access.listing)
+            await batch.access.sessions.disconnect()
+        }
+        let policy = BeginWitness(base, radio: batch.radio), (queue, ids) = try await batch.queue(policy), before = await batch.radio.counted()
+        let first = await queue.events(for: ids[0])
+        try await queue.start()
+        let refused = try await pr46Report(first)
+        #expect(refused.download == .failed(.interrupted) && refused.attemptCopyFact == .noneFromThisAttempt)
+        #expect(await policy.begins() == 1)
+        #expect(try bluetoothIntents(batch.fixture.reference) == 0)
+        #expect(await batch.radio.counted() == before)
+        #expect(await queue.snapshot().items.map(\.state) == [.failed, .waiting, .waiting])
         await batch.cleanup(queue)
     }
 
@@ -367,21 +542,24 @@ private struct BluetoothBatch: Sendable {
     @Test func anUnreachableCardPausesTheBatchAndARetryChecksAgain() async throws {
         let batch = try await BluetoothBatch.make()
         await batch.radio.whenFirstFileIsRequested { $0.loseCard() }
-        let (queue, ids) = try await batch.queue(batch.policy())
+        let policy = try await batch.policy(), (queue, ids) = try await batch.queue(policy)
         let first = await queue.events(for: ids[0]), second = await queue.events(for: ids[1])
         try await queue.start()
         let saved = try await pr46Report(first)
         #expect(try await pr46Report(second).download == .failed(.interrupted))
         try await batch.expectOnlyTheFirstWasDownloaded(saved)
-        // Refused by the check itself: an unread list did not pass as an unchanged one.
-        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == 1)
+        // Refused by the check itself: an unread list did not pass as an unchanged one. The
+        // intent is already there, so only the policy's own refusal can show this.
+        #expect(try c4Count(batch.fixture.reference, "SELECT count(*) FROM download_registration_handoffs") == 2)
+        let refusedAttempt = try newestAttempt(batch.fixture.reference)
+        #expect(await policy.observation(for: refusedAttempt)?.issue == .invalidRequest)
         await batch.radio.restore()
         let before = await batch.radio.counted(), third = await queue.events(for: ids[2])
         try await queue.retry(ids[1])
         #expect(try await pr46Report(third).attemptCopyFact == .savedRegistered)
         let after = await batch.radio.counted()
         #expect(after.downloads == ["synthetic-bt-1", "synthetic-bt-2", "synthetic-bt-3"])
-        #expect(after.windows - before.windows == 4) // two files, two checks each
+        #expect(after.windows - before.windows == 2) // two files, one check each
         #expect(try await repairRows(batch.fixture.library) == [3, 3, 3])
         await batch.cleanup(queue)
     }

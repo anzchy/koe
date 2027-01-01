@@ -455,6 +455,9 @@ private struct GrantConnector: CardDownloadConnecting {
 
 // Every count comes from the verified card. One that differs from the authorized count
 // proves a change, whatever happens to the rest of the read, so it is recorded at once.
+// The reader also reports `countChanged` when the frames of one reply disagree, either in
+// the count or only in the free space. Both end the authorization, even if the count is
+// the authorized one: a card that is being written to is not proven unchanged.
 private struct ReviewListing: ListingAdapter {
     let access: BluetoothCardAccess
     let authorization: CardDownloadAuthorization
@@ -464,7 +467,7 @@ private struct ReviewListing: ListingAdapter {
             let reply = try await reader.independentCount(request)
             guard reply.count == authorization.snapshot.independentCount else { throw ListingFailure.countChanged }
             return reply
-        } catch ListingFailure.countChanged { // also two different counts in one reply
+        } catch ListingFailure.countChanged { // also two different counts or free-space values in one reply
             await access.endDownloads(authorization)
             throw ListingFailure.countChanged
         }
