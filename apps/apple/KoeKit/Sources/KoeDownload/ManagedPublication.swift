@@ -120,8 +120,8 @@ public final class ManagedPublicationDirectory: @unchecked Sendable {
         var info = statfs()
         guard fstatfs(fd, &info) == 0, let blocks = UInt64(exactly: info.f_bavail), let size = UInt64(exactly: info.f_bsize) else { throw DownloadIssue.storageFailure }
         let (available, overflow) = blocks.multipliedReportingOverflow(by: size)
-        // Conservative state-write allowance, not a tested capacity guarantee.
-        let (required, requiredOverflow) = bytes.addingReportingOverflow(65_536)
+        // Conservative reserve for library state writes, not a guarantee of actual capacity.
+        let (required, requiredOverflow) = bytes.addingReportingOverflow(DownloadStorageAllowance.stateWriteBytes)
         guard !overflow, !requiredOverflow, available >= required else { throw DownloadIssue.storageFailure }
     }
     public func matches(_ url: URL) -> Bool {

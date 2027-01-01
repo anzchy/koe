@@ -106,6 +106,9 @@ def check_sources(sources):
 
 # StoreTestExecutor's idle wait runs only on the plain threads it owns.
 REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/StoreTestExecutor.swift::take::0bd35fd3942b5167c0313989e119af89390abff376ffbbd5de7e8fcfb5cf57df'] = 'dedicated test executor thread waiting for its next job'
+# C6 child-process helpers: the whole launch-and-wait is one StoreTestBlocking job.
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C6CleanupKillSupport.swift::child::57ffb13184e433db107a5517e87b4592dbfa9ad864dcb0f0ee2fe01ef0b197a1'] = 'runs on a StoreTestBlocking operation-queue thread in the test process; its availableData read runs on the FileHandle readability callback queue'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C6HarnessSafetyTests.swift::harnessOnWorker::8ac0ac1fbe5731321378f545ecc55dbdcf3aab0d23fd0e9659236804dc66539f'] = 'runs on a StoreTestBlocking operation-queue thread in the test process; waits up to 20 s for the helper, then reads the pipes of the exited helper'
 # C4 and runtime-custody drivers: every parent wait is off the cooperative pool
 # and the test executor. Each driver's queue runs one launch or wait at a time.
 REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ColdAuthorizationProcessSupport.swift::run::5878caf9fa368d04bcd38014aabe132b526e8a1292ba1d5097b0ef2d4b19304c'] = 'async caller only suspends; its blocking call runs on private serial queue koe.c4.cold-child'
