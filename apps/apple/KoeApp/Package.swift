@@ -17,7 +17,9 @@ let package = Package(
             .product(name: "KoeStore", package: "KoeKit")
         ]),
         .target(name: "KoeAppUI", dependencies: ["KoeAppCore"]),
-        .testTarget(name: "KoeAppTests", dependencies: ["KoeAppCore", "KoeAppUI"], path: "Tests")
+        .testTarget(name: "KoeAppTests", dependencies: ["KoeAppCore", "KoeAppUI"], path: "Tests", exclude: ["DownloadProcessHarness"]),
+        // Started and killed by the tests. Not part of the app; empty in Release.
+        .executableTarget(name: "DownloadProcessHarness", dependencies: ["KoeAppCore"], path: "Tests/DownloadProcessHarness")
     ],
     swiftLanguageModes: [.v6]
 )

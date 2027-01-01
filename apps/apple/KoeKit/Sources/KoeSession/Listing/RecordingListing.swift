@@ -156,28 +156,48 @@ public actor RecordingListing: ListProviding {
     }
 
     public func prepareSelection(_ intent: ListingSelectionIntent) async throws -> ListingSelection {
-        guard intent.viewID == viewID, intent.snapshot == userSnapshot else { throw ListingFailure.invalidated }
+        try await prepareSelections([intent])[0]
+    }
+
+    /// Prepares several chosen recordings with ONE new read of the whole list. Every rule
+    /// of `prepareSelection(_:)` applies to each of them, and one refusal refuses them all.
+    /// The result has the order of `entries`.
+    public func prepareSelections(_ entries: [RecordingEntry]) async throws -> [ListingSelection] {
+        guard !entries.isEmpty else { throw ListingFailure.selectionChanged }
+        return try await prepareSelections(entries.map { try selectionIntent(for: $0) })
+    }
+
+    // Never empty. All intents belong to one view: they must name the current one.
+    private func prepareSelections(_ intents: [ListingSelectionIntent]) async throws -> [ListingSelection] {
+        let first = intents[0]
+        guard intents.allSatisfy({ $0.viewID == viewID && $0.snapshot == userSnapshot }) else { throw ListingFailure.invalidated }
         do {
-            _ = try await revalidate(intent.snapshot)
-            let resolved = try await resolveCandidate(intent.entry)
-            guard revision == resolved.operation, intent.viewID == viewID, !reading else { throw ListingFailure.invalidated }
-            let needsDownload: Bool
-            switch resolved.match {
-            case .none: needsDownload = true
-            case .candidate(let copy): needsDownload = intent.forceDownload || copy.state != .verified
-            case .ambiguous(let copies):
-                guard intent.forceDownload || copies.allSatisfy({ $0.state != .verified }) else { throw ListingFailure.ambiguousCandidate }
-                needsDownload = true
-            }
-            return ListingSelection(userSnapshot: intent.snapshot, session: resolved.session, forceDownload: intent.forceDownload,
-                entry: resolved.entry, source: resolved.session.identity, candidate: resolved.match,
-                downloadRequired: needsDownload, preserveExistingUserEdits: true, restoreDeletedUserEdits: false,
-                keepSourceIndependent: true, retainNewIfCandidateUnavailable: true)
+            _ = try await revalidate(first.snapshot)
+            var selections: [ListingSelection] = []
+            for intent in intents { selections.append(try await resolvedSelection(intent)) }
+            return selections
         } catch {
             let mapped = listingError(error)
-            if intent.viewID == viewID, mapped != .ambiguousCandidate && mapped != .busy { invalidate() }
+            if first.viewID == viewID, mapped != .ambiguousCandidate && mapped != .busy { invalidate() }
             throw mapped
         }
+    }
+
+    private func resolvedSelection(_ intent: ListingSelectionIntent) async throws -> ListingSelection {
+        let resolved = try await resolveCandidate(intent.entry)
+        guard revision == resolved.operation, intent.viewID == viewID, !reading else { throw ListingFailure.invalidated }
+        let needsDownload: Bool
+        switch resolved.match {
+        case .none: needsDownload = true
+        case .candidate(let copy): needsDownload = intent.forceDownload || copy.state != .verified
+        case .ambiguous(let copies):
+            guard intent.forceDownload || copies.allSatisfy({ $0.state != .verified }) else { throw ListingFailure.ambiguousCandidate }
+            needsDownload = true
+        }
+        return ListingSelection(userSnapshot: intent.snapshot, session: resolved.session, forceDownload: intent.forceDownload,
+            entry: resolved.entry, source: resolved.session.identity, candidate: resolved.match,
+            downloadRequired: needsDownload, preserveExistingUserEdits: true, restoreDeletedUserEdits: false,
+            keepSourceIndependent: true, retainNewIfCandidateUnavailable: true)
     }
 
     private func resolveCandidate(_ entry: RecordingEntry) async throws -> (entry: RecordingEntry, session: SessionContext, match: CandidateMatch, operation: UInt64) {

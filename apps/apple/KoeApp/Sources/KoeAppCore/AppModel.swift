@@ -6,10 +6,14 @@ import Observation
     public let library: LibraryModel
     /// The app's only player.
     public let player: PlayerModel
+    /// The app's only download.
+    public let downloads: DownloadModel
     public let isDemo: Bool
     private var settingsRequested: Bool
     /// The same library, asked what was downloaded from a card.
     @ObservationIgnored private(set) var cardCopies: (any CardCopySource)?
+    /// Whether an earlier run was looked at since the library was opened.
+    @ObservationIgnored private var hasRecovered = false
     /// Demo mode only: play as soon as the chosen recording is shown.
     private var playsFirstSelection = false
 
@@ -22,29 +26,52 @@ import Observation
                                      positions: first.map { [$0.selection: $0.position] } ?? [:])
             self.init(.from(arguments: arguments), library: demo, player: player)
             cardCopies = demo
+            DemoDownloads.show(arguments, in: self.downloads)
             self.library.selection = first?.selection
             playsFirstSelection = first?.plays ?? false
             return
         }
         #endif
-        let library = LibraryAccess(place: place)
-        self.init(.from(arguments: arguments), library: library, controls: SystemMediaControls())
+        self.init(.from(arguments: arguments), place: place, controls: SystemMediaControls(), sleep: IdleSleepBlocker())
+    }
+
+    /// The library at `place` and the downloads into it. Tests replace what belongs to the system.
+    convenience init(_ start: AppStart, place: LibraryPlace, controls: (any MediaControls)?, sleep: any IdleSleepBlocking,
+                     storage: DownloadStorage = DownloadStorage()) {
+        let user = LibraryUser()
+        let library = LibraryAccess(place: place, beforeClosing: { await user.stop() })
+        let downloads = DownloadModel(library: library, sleep: sleep, storage: storage)
+        user.downloads = downloads
+        self.init(start, library: library, controls: controls, downloads: downloads)
         cardCopies = library
     }
 
     convenience init(_ start: AppStart, library: any LibrarySource, engine: any PlaybackEngine = AudioFileEngine(),
-                     controls: (any MediaControls)? = nil) {
+                     controls: (any MediaControls)? = nil, downloads: DownloadModel? = nil) {
         // The library names the file; the app never builds such a path itself.
         let player = PlayerModel(files: { try await library.revealTarget(for: $0) }, engine: engine, controls: controls)
-        self.init(start, library: library, player: player)
+        self.init(start, library: library, player: player, downloads: downloads)
     }
 
-    private init(_ start: AppStart, library: any LibrarySource, player: PlayerModel) {
+    private init(_ start: AppStart, library: any LibrarySource, player: PlayerModel, downloads: DownloadModel? = nil) {
         page = start.page
         self.library = LibraryModel(library)
         self.player = player
+        self.downloads = downloads ?? DownloadModel(library: nil)
         isDemo = start.isDemo
         settingsRequested = start.opensSettings
+        self.downloads.onSaved = { [library = self.library] in await library.load() }
+    }
+
+    /// Opens and reads the library. Once it is open, looks for what an earlier run left
+    /// behind; not again each time the window is opened.
+    public func load() async {
+        await library.load()
+        guard library.state == .ready else { hasRecovered = false; return }
+        guard !hasRecovered else { return }
+        hasRecovered = true
+        // A task of its own: closing the window ends the caller's.
+        await Task { await downloads.recover() }.value
     }
 
     public func connectCard() { page = .card }
@@ -65,10 +92,20 @@ import Observation
         return settingsRequested
     }
 
-    /// Called once when quitting. The order matters: first end the download
-    /// queue, then close the library it writes to. There is no queue yet.
-    public func close() async {
+    /// Called once when quitting. The order matters: first end the download, which settles
+    /// its queue and closes the connection, then close the library it writes to.
+    /// `false` if a queue could not be settled. The library is closed even then, and the
+    /// system frees it when the app has quit; the next start checks what was left.
+    @discardableResult public func close() async -> Bool {
         player.close()
+        let isSettled = await downloads.close()
         await library.close()
+        return isSettled
     }
+}
+
+/// Lets the library end the downloads, which are made after it.
+@MainActor private final class LibraryUser {
+    weak var downloads: DownloadModel?
+    func stop() async -> Bool { await downloads?.stop() ?? true }
 }

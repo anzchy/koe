@@ -27,12 +27,19 @@ protocol LibrarySource: Sendable {
 /// finding the reason is one shared step: nobody opens the library during it.
 public actor LibraryAccess: LibrarySource {
     private let place: LibraryPlace
+    /// Ends the downloads, which hold the library too. `false` if one could not be settled.
+    private let beforeClosing: @Sendable () async -> Bool
     private var opened: KoeLibrary?
     private var opening: Task<KoeLibrary, any Error>?
     private var releasing: Task<LibraryProblem, Never>?
     private var isClosed = false
 
-    public init(place: LibraryPlace) { self.place = place }
+    public init(place: LibraryPlace) { self.init(place: place, beforeClosing: { true }) }
+
+    init(place: LibraryPlace, beforeClosing: @escaping @Sendable () async -> Bool) {
+        self.place = place
+        self.beforeClosing = beforeClosing
+    }
 
     /// The shared open library, for downloading and playback. Callers must not close it.
     /// Throws once `close` has begun, also when the opening started before it.
@@ -131,10 +138,13 @@ public actor LibraryAccess: LibrarySource {
     /// for itself, so until it is over `library()` and `close()` wait.
     private func release(_ library: KoeLibrary, after issue: StoreIssue) async -> LibraryProblem {
         opened = nil
-        let place = place
+        let place = place, beforeClosing = beforeClosing
         let task: Task<LibraryProblem, Never> = Task.detached {
+            let isFree = await beforeClosing()
             await library.close()
             await place.duringStep?(.closed)
+            // Looking closer would find the library in use and blame another program.
+            guard isFree else { return .downloadNotFinished }
             return await Self.problem(issue, at: library.root)
         }
         releasing = task
