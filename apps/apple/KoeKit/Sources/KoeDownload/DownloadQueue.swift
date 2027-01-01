@@ -691,7 +691,7 @@ public actor DownloadQueue: DownloadProviding {
     }
     private func fail(_ token: UUID, issue: DownloadIssue) async {
         guard token == attempt, !ending, !terminalStarted, let id = active else { return }
-        if lifecycleJournal != nil { lifecycleTerminalIssue = issue }
+        if lifecycleJournal != nil { lifecycleTerminalIssue = issue.recorded }
         terminalStarted = true
         paused = true
         if managedOwner == token, let permit = managedPermit, managedRecords[id] == nil {
