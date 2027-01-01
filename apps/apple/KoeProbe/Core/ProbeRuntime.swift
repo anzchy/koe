@@ -108,6 +108,13 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
     public func compareListing(progress: @escaping @Sendable (ProbeListProgress) async -> Void) async throws -> ProbeListComparison {
         guard !comparing, !nativeBatchWorking, nativeBatchCancellation == nil, nativeAuthorization == nil, nativeRecoveryOperation == nil else { throw ConnectionIssue.busy }
         comparing = true; defer { comparing = false }
+        let value = await comparedLists(progress: progress)
+        // No list of a comparison, whatever its conclusion, and no list read before it may
+        // authorize a download. That needs a new read.
+        await listing.invalidate()
+        return value
+    }
+    private func comparedLists(progress: @escaping @Sendable (ProbeListProgress) async -> Void) async -> ProbeListComparison {
         guard let session = try? await sessions.currentSession() else {
             return ProbeListComparison(outcome: .incomplete(.sessionEnded), full: nil, early: nil)
         }
@@ -143,7 +150,7 @@ public actor ProbeRuntime: ProbeNativeConnectionDiagnosing, ProbeListComparing {
         }
         guard current, result.snapshot.session == session else { return (.failure(.sessionEnded), numbers) }
         guard result.isDownloadReady, let count = result.snapshot.independentCount else { return (.failure(.readFailed), numbers) }
-        guard numbers.followed(rule, count: count) else { return (.failure(.ruleNotFollowed), numbers) }
+        guard numbers.followedRule(count: count) else { return (.failure(.ruleNotFollowed), numbers) }
         return (.success(result.snapshot), numbers)
     }
     public func disconnect() async {

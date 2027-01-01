@@ -139,7 +139,7 @@ private struct ProbeListCompareView: View {
                 Button("开始对比两种读法", action: model.compare).disabled(!model.canCompare)
                 if let progress = model.comparisonProgress { Text(progress).monospacedDigit() }
                 if let value = model.comparison {
-                    Text(value.headline).font(.headline).foregroundStyle(value.outcome == .identical ? Color.primary : Color.red)
+                    Text(value.headline).font(.headline).foregroundStyle(value.mayGoOn ? Color.primary : Color.red)
                         .accessibilityIdentifier("probeListCompareResult")
                     ForEach(Array(value.details.enumerated()), id: \.offset) { _, line in Text(line).monospacedDigit() }
                     Button("复制对比报告") {

@@ -66,7 +66,9 @@ private func steady(_ rows: [CardRow]) -> CardScript {
         return [try countFrame(rows.count)]
     }
 }
-private enum WindowHabit: Sendable { case obeysCheck, neverEndsEarly, alwaysEndsEarly }
+// The last one ends as many requests early as the new rule expects, but the wrong ones: with
+// eight recordings, the first of the second read waits and the last of it does not.
+private enum WindowHabit: Sendable { case obeysCheck, neverEndsEarly, alwaysEndsEarly, endsTheWrongOnes }
 
 private actor ComparisonCard {
     let clock = ComparisonClock()
@@ -119,12 +121,14 @@ private actor ComparisonPhysical: BluetoothConnection {
         let bytes = Array(body)
         let page: ClosedRange<Int>? = command == 0x43 ? Self.word(bytes, 0)...Self.word(bytes, 4) : nil
         var replies: [Data] = []
-        for frame in try await card.answer(command, page) {
+        let answers = try await card.answer(command, page), number = await card.commands.count
+        let wrong = habit == .endsTheWrongOnes ? number : 0
+        for frame in answers {
             try window.append(BluetoothPacket(generation: generation, bytes: frame))
             replies.append(frame)
-            guard let isComplete else { continue }
-            let accepted = isComplete(replies)
-            if habit == .alwaysEndsEarly || (accepted && habit == .obeysCheck) {
+            let accepted = isComplete?(replies) ?? (wrong == 10)
+            if isComplete == nil, !accepted { continue }
+            if habit == .alwaysEndsEarly || (accepted && habit != .neverEndsEarly && wrong != 6) {
                 await card.ended(early: true)
                 return BluetoothWindowReply(replies: replies, endedEarly: true)
             }
@@ -227,6 +231,60 @@ private actor ProgressLog {
         #expect(value.outcome == .identical)
         #expect(value.full?.lateFrames == 2) // the last count has no early end to compare with
         #expect(value.reportText.contains("收齐之后又到 2 帧"))
+        #expect(!value.mayGoOn)
+        for text in [value.headline, value.nextStep] { #expect(text.contains("不要下载")) }
+        #expect(value.reportText.contains("记入 #90"))
+    }
+
+    // A page is complete with its second frame here, so only the third one is late.
+    @Test func framesThatCompleteAPageAreNotLate() async throws {
+        let all = rows(8)
+        let value = try await compare(ComparisonCard({ number, page in
+            guard let page else { return [try countFrame(8)] }
+            if number != 2 { return [try pageFrame(all, page)] }
+            let second = try pageFrame(all, 4...5)
+            return [try pageFrame(all, 1...3), second, second]
+        }))
+        #expect(value.outcome == .identical)
+        #expect(value.full?.lateFrames == 1)
+    }
+
+    @Test func changedSizeInTheSecondReadIsADifference() async throws {
+        let before = steady(rows(8))
+        var changed = rows(8); changed[6].bytes += 1
+        let after = steady(changed)
+        let value = try await compare(ComparisonCard({ number, page in try number < 6 ? before(number, page) : after(number, page) }))
+        #expect(value.outcome == .different(ProbeListDifferences(totals: false, onlyFull: 0, onlyEarly: 0, times: 0, sizes: 1, order: 0)))
+    }
+
+    private func grant(_ list: ListSnapshot) throws -> ProbeNativeDownloadAuthorization {
+        try ProbeNativeDownloadAuthorization(snapshot: list, targets: [list.entries[0]],
+            outputDirectory: FileManager.default.temporaryDirectory, confirmedTargets: true, confirmedOutput: true)
+    }
+    // Whatever the conclusion, neither a list of the comparison nor an earlier one may be used.
+    @Test(arguments: [0, 1, 2]) func noListOutlivesAComparison(ending: Int) async throws {
+        let plain = steady(rows(8)), more = steady(rows(9))
+        // Requests 1 to 5 are the earlier list, 6 to 10 the first read, 11 to 15 the second.
+        let card = ComparisonCard({ number, page in
+            if ending == 1, number > 10 { return try more(number, page) }
+            if ending == 2, number == 12 { return [] }
+            return try plain(number, page)
+        })
+        let runtime = try await connected(ComparisonRadio(card))
+        let before = try await runtime.refresh().snapshot
+        let value = try await runtime.compareListing { _ in }
+        switch ending {
+        case 0: #expect(value.outcome == .identical)
+        case 1: #expect(value.outcome == .different(ProbeListDifferences(totals: true, onlyFull: 0, onlyEarly: 1, times: 0, sizes: 0, order: 0)))
+        default: #expect(value.outcome == .incomplete(.readFailed))
+        }
+        #expect(await runtime.listing.currentResult() == nil)
+        let refused = try grant(before)
+        await #expect(throws: (any Error).self) { _ = try await runtime.makeNativeDownloadSource(refused) }
+        if ending == 0 { // a new read is accepted again
+            _ = try await runtime.makeNativeDownloadSource(try grant(try await runtime.refresh().snapshot))
+        }
+        await runtime.disconnect()
     }
 
     @Test func lateContradictionStopsBeforeTheSecondRead() async throws {
@@ -280,6 +338,9 @@ private actor ProgressLog {
         let hasty = try await compare(ComparisonCard(steady(rows(8))), habit: .alwaysEndsEarly)
         #expect(hasty.outcome == .incomplete(.ruleNotFollowed))
         #expect(hasty.early == nil)
+        let misplaced = try await compare(ComparisonCard(steady(rows(8))), habit: .endsTheWrongOnes)
+        #expect(misplaced.outcome == .incomplete(.ruleNotFollowed))
+        #expect(misplaced.early != nil)
     }
 
     @Test func nothingElseStartsDuringAComparison() async throws {
@@ -361,6 +422,9 @@ private func list(_ rows: [CardRow]) -> ListSnapshot {
         let progress = ProbeListProgress(rule: .fullWindows, finished: 1, total: 401, elapsed: .seconds(4))
         #expect(progress.text.contains("1/401"))
         #expect(progress.text.contains("还需约 27 分钟"))
+        let last = ProbeListProgress(rule: .fullWindows, finished: 401, total: 401, elapsed: .seconds(1604))
+        #expect(last.text.contains("401/401"))
+        #expect(!last.text.contains("还需"))
     }
 }
 
@@ -392,6 +456,28 @@ private func list(_ rows: [CardRow]) -> ListSnapshot {
         #expect(model.comparison == nil) // the next card starts without it
         await model.waitForOperation()
         await model.cancel()
+    }
+
+    // Every ending but an identical list without late frames says so in the status line too.
+    @Test func statusLeadsOnOnlyAfterACleanComparison() async throws {
+        let plain = steady(rows(8)), more = steady(rows(9))
+        let cards: [(CardScript, String)] = [
+            (plain, "如需下载"),
+            ({ number, page in try number == 2 ? plain(number, page) + plain(number, page) : plain(number, page) }, "先不要下载"),
+            ({ number, page in try number < 6 ? plain(number, page) : more(number, page) }, "不要下载"),
+            ({ number, page in try number < 3 ? plain(number, page) : more(number, page) }, "没有完成。不要下载"),
+            // The session itself ends here; the status line then names that cause.
+            ({ number, page in try number == 7 ? [] : plain(number, page) }, "已停止")
+        ]
+        for (index, (script, text)) in cards.enumerated() {
+            let model = try await readyModel(ComparisonRadio(ComparisonCard(script)))
+            model.compare()
+            await model.waitForOperation()
+            #expect(model.comparison?.mayGoOn == (index == 0))
+            #expect(model.status.contains(text))
+            #expect(model.status.contains("如需下载") == (index == 0))
+            await model.cancel()
+        }
     }
 
     @Test func cancelledComparisonIsNotCompleteAndBlocksOtherReadsUntilThen() async throws {

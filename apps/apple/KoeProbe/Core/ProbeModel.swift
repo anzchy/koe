@@ -275,7 +275,7 @@ extension ProbeRuntime: ProbeModelRuntime {
             guard accepts(token), !Task.isCancelled else { return }
             guard ready, token.session == lease else { throw SessionFailure.staleSession }
             settleComparison(value)
-            status = "清单对比已结束，结论见“对比两种读法”。如需下载，须另行读取完整清单。"
+            status = value.nextStep
         }
     }
     private func show(_ progress: ProbeListProgress, for token: Operation) {

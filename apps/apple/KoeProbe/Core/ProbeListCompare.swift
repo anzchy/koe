@@ -16,7 +16,8 @@ public enum ProbeListRule: Sendable {
 public struct ProbeListPassNumbers: Equatable, Sendable {
     public var count: Int?
     public var requests = 0
-    public var earlyEnds = 0
+    // Set once one request waited or ended early against the rule of its read.
+    var againstRule = false
     // Reply frames that arrived after the reply was already complete. The last count of a
     // read is not included: nothing may end it early, so "complete" is not decided there.
     public var lateFrames = 0
@@ -41,6 +42,7 @@ public struct ProbeListProgress: Equatable, Sendable {
     public var text: String {
         let name = rule.text
         guard let total, finished > 0, total >= finished else { return "\(name)：已完成 \(finished) 个请求。" }
+        guard total > finished else { return "\(name)：已完成 \(finished)/\(total) 个请求。" }
         let minutes = (elapsed / finished * (total - finished)).probeSeconds / 60
         let rest = minutes < 1 ? "不到 1 分钟" : "约 \(Int(minutes.rounded())) 分钟"
         return "\(name)：已完成 \(finished)/\(total) 个请求。按目前速度，这一遍还需\(rest)。"
@@ -93,17 +95,30 @@ public struct ProbeListComparison: Equatable, Sendable {
             + "。每个请求还要重新连接和认证，第 2 遍另计，所以实际更久。开始后会按实测速度显示剩余时间。"
     }()
 
+    /// Only identical lists without a late frame lead on. Everything else stops here.
+    public var mayGoOn: Bool { outcome == .identical && full?.lateFrames == 0 }
     public var headline: String {
         switch outcome {
-        case .identical: "结论：一致。两遍的文件名、录制时间、大小、顺序和总数都相同。"
+        case .identical where mayGoOn: "结论：一致。两遍的文件名、录制时间、大小、顺序和总数都相同。"
+        case .identical: "结论：清单一致，但收齐之后仍有内容到达。先不要下载。"
         case .different: "结论：不一致。不要下载。"
         case .incomplete: "结论：没有完成，不能当作一致。不要下载。"
+        }
+    }
+    /// For the status line of the window, next to the conclusion.
+    public var nextStep: String {
+        switch outcome {
+        case .identical where mayGoOn: "清单对比已结束，两遍一致。对比用的清单不能用来下载；如需下载，须另行读取完整清单。"
+        case .identical: "清单对比已结束：清单一致，但收齐之后仍有内容到达。先不要下载，复制报告并记入 #90，由仓库所有者决定。"
+        case .different: "清单对比已结束：两遍不一致。不要下载。"
+        case .incomplete: "清单对比没有完成。不要下载。"
         }
     }
     public var details: [String] {
         var lines: [String] = []
         switch outcome {
-        case .identical: break
+        case .identical:
+            if !mayGoOn { lines.append("请复制报告并记入 #90，由仓库所有者决定是否继续。") }
         case .different(let value):
             if value.totals { lines.append("总数：旧规则 \(Self.number(full?.count)) 条，新规则 \(Self.number(early?.count)) 条。") }
             if value.onlyFull + value.onlyEarly > 0 {
@@ -159,9 +174,10 @@ actor ProbeListPass {
     init(rule: ProbeListRule, clock: any DownloadClock, began: Duration, progress: @escaping @Sendable (ProbeListProgress) async -> Void) {
         self.rule = rule; self.clock = clock; self.began = began; self.progress = progress
     }
-    fileprivate func finished(_ command: UInt16, _ reply: BluetoothWindowReply, completeAt: Int?) async {
+    // `mayEnd`: the listing allowed this request to end early.
+    fileprivate func finished(_ command: UInt16, _ reply: BluetoothWindowReply, mayEnd: Bool, completeAt: Int?) async {
         numbers.requests += 1
-        if reply.endedEarly { numbers.earlyEnds += 1 }
+        if reply.endedEarly != (mayEnd && rule == .earlyEnd) { numbers.againstRule = true }
         if let completeAt { numbers.lateFrames += reply.replies.count - completeAt }
         if numbers.count == nil, command == 0x42 { numbers.count = Self.count(reply.replies) }
         let finished = numbers.requests, total = numbers.count.map { ProbeListComparison.requests(for: $0) }
@@ -182,11 +198,9 @@ actor ProbeListPass {
     }
 }
 extension ProbeListPassNumbers {
-    // A read that did not wait, or did not end early, as its rule says proves nothing.
-    func followed(_ rule: ProbeListRule, count: Int) -> Bool {
-        let expected = ProbeListComparison.requests(for: count)
-        return requests == expected && earlyEnds == (rule == .fullWindows ? 0 : expected - 1)
-    }
+    // A read with one request that did not wait, or did not end early, as its rule says
+    // proves nothing.
+    func followedRule(count: Int) -> Bool { !againstRule && requests == ProbeListComparison.requests(for: count) }
 }
 
 // Passes everything through. Only a connection opened inside a comparison is observed;
@@ -229,7 +243,7 @@ private struct ObservedListConnection: BluetoothConnection {
             }
         }
         let reply = try await connection.readOnlyWindow(command: command, body: body, until: check)
-        await pass.finished(command, reply, completeAt: mark.value)
+        await pass.finished(command, reply, mayEnd: isComplete != nil, completeAt: mark.value)
         return reply
     }
     func notices() async -> AsyncStream<BluetoothNotice> { await connection.notices() }
