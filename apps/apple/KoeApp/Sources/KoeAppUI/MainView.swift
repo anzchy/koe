@@ -36,6 +36,8 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()
         }
+        .onChange(of: library.selectedRecording, initial: true) { model.selectionChanged() }
+        .background(PlaybackKeyMonitor(player: model.player))
         .task { if model.takeSettingsRequest() { openSettings() } }
         .task { await library.load() }
     }
