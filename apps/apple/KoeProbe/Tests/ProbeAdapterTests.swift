@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import KoeProtocol
 import KoeTransport
-import KoeSession
+@_spi(CardAccess) import KoeSession
 @testable import KoeProbeCore
 
 private actor Ledger {

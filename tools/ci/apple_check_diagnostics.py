@@ -24,7 +24,7 @@ MAX_SOURCE_FILES = 1024
 MAX_SOURCE_ENTRIES = 8192
 MAX_LINES = 12000
 MAX_LINE_CHARS = 4096
-CHECKS = frozenset(('koekit-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
+CHECKS = frozenset(('koekit-tests', 'koe-app-tests', 'probe-tests', 'cli-replay', 'ios-shared-build',
                    'native-app-build', 'contracts', 'command-safety', 'credentials',
                    'swift-credentials', 'python-regressions', 'python-native-regressions', 'delegator-tests'))
 EXCEPTIONS = frozenset(('AssertionError', 'ImportError', 'ModuleNotFoundError', 'TypeError',
@@ -37,6 +37,7 @@ EXCEPTIONS = frozenset(('AssertionError', 'ImportError', 'ModuleNotFoundError', 
 SWIFT_CAUGHT_EXCEPTIONS = frozenset(('DownloadTestTimeout', 'CancellationError'))
 SOURCE_ROOTS = ('apps/apple/KoeKit/Sources', 'apps/apple/KoeKit/Tests',
     'apps/apple/KoeProbe/Core', 'apps/apple/KoeProbe/Tests', 'apps/apple/KoeProbe/App',
+    'apps/apple/KoeApp/App', 'apps/apple/KoeApp/Sources', 'apps/apple/KoeApp/Tests',
     'apps/apple/KoeCLI/Sources', 'tests', 'tools/ci', '.agents/skills/koe-delegator/scripts')
 SOURCE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{0,119}\.(?:swift|py)\Z')
 IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]{0,119}'
@@ -196,7 +197,7 @@ class SourceIndex:
                 self.walk(fd, Path(prefix), 0)
             finally:
                 os.close(fd)
-        for package in ('KoeKit', 'KoeProbe', 'KoeCLI'):
+        for package in ('KoeKit', 'KoeProbe', 'KoeCLI', 'KoeApp'):
             self.add(Path('apps/apple') / package / 'Package.swift')
         # One known repository launcher source supplies public C API names for
         # compiler/linker diagnostics. Never read installed headers or emit code.

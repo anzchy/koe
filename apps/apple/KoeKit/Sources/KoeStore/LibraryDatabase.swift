@@ -155,17 +155,26 @@ final class LibraryDatabase: @unchecked Sendable {
         guard owner == "C1", sequence == 1 else { throw StoreIssue.storageUnavailable }
         try checkBusinessHeader(db, catalog: catalog ?? knownBusinessMigrations)
     }
+    private static let registeredColumns = """
+        o.operation_id, o.attempt_id, o.recording_id, r.title,
+            s.source_id, s.verified_serial, s.original_name, s.recorded_time, s.byte_count AS source_bytes,
+            c.copy_id, c.relative_path, c.byte_count AS copy_bytes, c.sha256, c.evidence
+        """
+    private static let registeredJoins = """
+        JOIN logical_recordings r ON r.recording_id=o.recording_id
+        JOIN recording_sources s ON s.source_id=o.source_id
+        JOIN local_copies c ON c.copy_id=o.copy_id
+        """
     private func load(_ db: Database, predicate: String, arguments: StatementArguments) throws -> RegisteredRecording? {
-        guard let row = try Row.fetchOne(db, sql: """
-            SELECT o.operation_id, o.attempt_id, o.recording_id, r.title,
-                s.source_id, s.verified_serial, s.original_name, s.recorded_time, s.byte_count AS source_bytes,
-                c.copy_id, c.relative_path, c.byte_count AS copy_bytes, c.sha256, c.evidence
+        try Row.fetchOne(db, sql: """
+            SELECT \(Self.registeredColumns)
             FROM registration_operations o
-            JOIN logical_recordings r ON r.recording_id=o.recording_id
-            JOIN recording_sources s ON s.source_id=o.source_id
-            JOIN local_copies c ON c.copy_id=o.copy_id
+            \(Self.registeredJoins)
             WHERE \(predicate) ORDER BY o.rowid DESC LIMIT 1
-            """, arguments: arguments) else { return nil }
+            """, arguments: arguments).map(registered)
+    }
+    // The only reading of a registered row, for one recording and for the list.
+    private func registered(_ row: Row) throws -> RegisteredRecording {
         let sourceBytes: Int64 = row["source_bytes"], copyBytes: Int64 = row["copy_bytes"], evidence: String = row["evidence"]
         guard sourceBytes > 0, sourceBytes <= 128 * 1024 * 1024, sourceBytes == copyBytes,
               evidence == CompleteFileEvidence.p1StrictOgg.rawValue else { throw StoreIssue.storageUnavailable }
@@ -182,6 +191,31 @@ final class LibraryDatabase: @unchecked Sendable {
         try read { db in
             try root.validate(); try Self.checkHeader(db, libraryID: root.reference.libraryID)
             return try load(db, predicate: "o.recording_id=?", arguments: [Self.key(id)])
+        }
+    }
+    // One query for the whole library, then metadata-only file checks outside the
+    // read transaction. Uses the same latest registration as recording(_:).
+    func recordingSummaries() throws -> [LibraryRecordingSummary] {
+        let listed = try validatedRead { db in
+            try Row.fetchAll(db, sql: """
+                SELECT \(Self.registeredColumns)
+                FROM (SELECT max(rowid) AS latest FROM registration_operations GROUP BY recording_id) l
+                JOIN registration_operations o ON o.rowid=l.latest
+                \(Self.registeredJoins)
+                """).map { try registered($0).registration }
+        }
+        var files = try root.audioFileStates(listed.map(\.copy))
+        // Receipts are read only for the few files that have a second name.
+        let doubled = files.indices.filter { files[$0].hasSecondName }
+        if !doubled.isEmpty {
+            var receipts: [CopyID: DownloadPublicationReceipt] = [:]
+            for index in doubled { receipts[listed[index].copy.id] = publicationReceipt(for: listed[index].copy) }
+            let checked = try root.audioFileStates(doubled.map { listed[$0].copy }, receipts: receipts)
+            for (index, file) in zip(doubled, checked) { files[index] = file }
+        }
+        return zip(listed, files).map { value, file in
+            LibraryRecordingSummary(id: value.recordingID, title: value.title, originalName: value.source.originalName,
+                                    recordedTime: value.source.recordedTime, byteCount: value.copy.byteCount, fileState: file.state)
         }
     }
     func registration(_ id: OperationID) throws -> RegisteredRecording? {

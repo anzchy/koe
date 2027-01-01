@@ -59,6 +59,8 @@ public enum ListingFailure: Error, Equatable, Sendable {
     case unknownCount, countLimit, countChanged, staleResponse, unfinishedWindow
     case protocolFailure(ProtocolFailure), transportFailure, sessionChanged, inventoryFailure, inventoryTimeout
     case busy, invalidated, invalidConfiguration, unverifiedIdentity, incomplete, selectionChanged, ambiguousCandidate
+    /// Listed, but larger than `ReceiveLimits.maximumFileBytes`. The view stays valid.
+    case exceedsFileLimit
 }
 
 public struct ListingReadResult: Sendable {

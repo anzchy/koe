@@ -1,0 +1,115 @@
+# koe Mac App
+
+正式的 Mac App。KoeProbe 是独立的验证工具，两者共用 `apps/apple/project.yml`。
+
+| 位置 | 内容 |
+|---|---|
+| `App/` | 应用入口和资源 |
+| `Sources/KoeAppCore` | 页面状态、录音库的打开与读取、启动方式、文案，不依赖 SwiftUI |
+| `Sources/KoeAppUI` | 窗口、页面和样式 |
+| `Tests/` | `KoeAppTests` |
+
+App 沙盒保持关闭：后续切换网络需要在沙盒之外进行。
+
+## 设计值
+
+颜色、字号、间距只在 `contracts/design-tokens.json` 中修改，然后运行：
+
+```sh
+python3 tools/ci/design_tokens.py write   # 生成 KoeTokens.swift 和强调色资源
+python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面中的硬编码
+```
+
+## 录音库
+
+默认位置是 `~/Library/Application Support/koe/library`。位置和 `libraryID` 记在旁边的
+`library-location.json`，以后只按这份记录打开原库。
+
+| 记录 | 录音库文件夹 | 启动时 |
+|---|---|---|
+| 没有 | 没有 | 首次启动：先写记录，再建库，最后确认 |
+| 没有 | 已存在 | 不新建，提示“无法确定原来的录音库” |
+| 读不出来 | 任意 | 同上，不当成首次启动 |
+| 未确认 | 没有 | 建库前中断：用记录里的编号继续新建 |
+| 未确认 | 完整 | 建库成功但记录没写成：打开这个库并补上确认 |
+| 未确认 | 不完整，或是别的录音库 | 提示“录音库可能没有建完”，不删除任何文件 |
+| 已确认 | 任意 | 只打开原库；缺失、缺少文件、被替换或损坏时进入修复页 |
+
+`LibraryAccess` 是整个 App 唯一打开录音库的对象，下载和播放也从它取用。
+打开后出错时，它先关闭录音库再查明原因；这期间的其他调用会等待，然后重新打开。
+退出时先结束下载队列，再关闭录音库。
+
+## 播放
+
+`PlayerModel` 是整个 App 唯一的播放器，始终对应列表中选中的录音。规则都在这里，
+实际播放由 `AudioFileEngine` 调用系统的 `AVAudioPlayer` 完成，并在单独的队列上运行。
+
+- 选中另一条时暂停原录音并记住位置，不自动播放。位置只保留到退出为止。
+- 用户指定的位置，在引擎真正移到那里之前，不会被引擎返回的旧位置覆盖。
+- 是否放完由 `PlaybackTracker` 判断。系统声称在播放、位置却 2 秒不动（刚开始播放、定位或改倍速后放宽到 10 秒），
+  靠近结尾算放完，否则算中途停止。
+- 文件位置由 `LibraryAccess` 提供，文件只读打开。“文件缺失”和“待核对”的录音不打开。
+- 空格播放或暂停。焦点在输入框或按钮上时，空格仍归它们使用。
+- 首次播放后才接管媒体键。控制中心只显示“koe 录音”、时长、位置和倍速，不显示标题、文件名和录制时间。
+
+## 演示模式
+
+只在 Debug 构建中存在，全部是模拟数据，窗口副标题会注明。启动参数：
+`--demo=empty`、`--demo=library`、`--demo=connect`、`--demo=settings`。
+演示模式不打开也不创建真实录音库。查看其他状态：
+
+- `--demo=many`：1000 条录音，用来检查滚动。
+- `--demo=loading`：一直停在读取中。
+- `--demo=missing`、`incomplete`、`replaced`、`damaged`、`in-use`、`no-access`、`newer-app`、`unknown-place`、`unfinished`：各种修复页。
+- `--demo=playing`、`paused`、`file-missing`、`undecodable`：播放中、暂停、文件缺失、不能解码。没有声音。
+
+文件缺失和待核对的录音在 `--demo=library` 中。
+
+录音卡页的各种状态用 `--demo=connect --card=名称` 查看。名称有 `import`、`idle`、`scanning`、`found`、`key`、
+`connecting`、`connected`、`notsaved`，以及 `CardProblem` 的每个取值，如 `bluetoothOff`、`wrongKey`。
+已连接后的清单用 `--demo=connect --card=connected --list=名称` 查看：`mixed`（默认，各种下载状态）、`many`（1000 条）、
+`empty`、`incomplete`、`timeout`、`changed`、`large`（超过上限）、`clock`（时间异常）、`unavailable`（录音库不可用）、`loading`。
+演示用模拟卡和内存存储，不碰蓝牙和钥匙串。示例密钥和传输层配置都是 32 个 0。
+
+Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会检查。
+
+## 连接与密钥
+
+- 打开 App 不扫描也不连接。扫描、连接都由用户点按开始，只用 KoeKit 的普通公开接口。
+- 传输层配置由用户首次使用时导入，只检查格式，随后存入钥匙串。
+- 录音卡密钥在认证成功后才按设备编号（SN）保存。广播标识只用来找到对应的密钥，连接后仍核对设备编号。
+- 会话只认第一张验证过的卡。连接另一张卡时会自动重新扫描，换用新的会话；重连同一张卡不用扫描。
+- 认证成功但钥匙串写入失败时，保持连接，提示没有保存，并可重试；断开后不再保留这把密钥。更换密钥时，旧密钥留在钥匙串里。
+- 更换密钥会先断开当前连接。失败或取消后保持断开，旧密钥不变。
+- 新增一类凭证时，在 `CredentialKind` 加一项即可。
+
+钥匙串用文件钥匙串，不用数据保护钥匙串。后者按授权（entitlement）划分访问组，而本机安装版没有描述文件。
+没有指定具体的钥匙串：新增的条目写入默认钥匙串，读取和更新按搜索列表查找。多数电脑上两者都是登录钥匙串，但用户可以更改。
+条目不同步到 iCloud。登录钥匙串解锁时可以读取；它通常在登录时解锁，锁屏时不一定上锁。
+
+## 卡上录音
+
+- 连接后，录音卡页第一次显示时读取清单，以后按 ⌘R 刷新。读取由 `CardListModel` 持有，切换页面不会中断它。
+- 清单是否完整由 KoeKit 判断。只有清单完整、录音库也答复之后才能选择；断开或换卡时，列表和选择立即清空。
+- 刷新后，文件名、录制时间和大小都相同的录音保留选择。读取失败时选择暂时不可用，下一份完整清单再核对。
+- 下载状态来自 `LibraryAccess`：逐条查索引，文件只统一看一次名称和大小，不读音频内容。录音库读不出时显示“下载状态未知”。
+- 录制时间比本机时间晚 5 分钟以上，或早于 2020 年时提示。koe 不设置录音卡的时钟，也不改录制时间。
+- 卡在读取清单时不再回应，KoeKit 会断开连接，页面显示“读取清单超时”。
+
+## 本机签名版
+
+```sh
+KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh          # Release
+KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
+```
+
+也可以把身份写在 `apps/apple/KoeApp/.signing.local` 的第一行，git 会忽略它。两者都没有时，脚本直接报错。
+脚本不显示身份，但本机的构建日志可能含有它，不要外传。CI 仍用不签名的构建，不经过这个脚本。
+
+### 钥匙串实测
+
+只在 Debug 构建中存在，不带参数就不会运行。它只读写合成值，并使用单独的服务名。
+
+```sh
+koe.app/Contents/MacOS/koe --keychain-check=write   # 还有 update、read、delete
+```
