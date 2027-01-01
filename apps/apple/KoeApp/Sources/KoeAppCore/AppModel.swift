@@ -6,10 +6,14 @@ import Observation
     public let library: LibraryModel
     public let isDemo: Bool
     private var settingsRequested: Bool
+    /// The same library, asked what was downloaded from a card.
+    @ObservationIgnored private(set) var cardCopies: (any CardCopySource)?
 
     /// Opens nothing yet; the library is opened when its page first loads.
     public convenience init(arguments: [String], place: LibraryPlace) {
-        self.init(.from(arguments: arguments), library: Self.library(arguments: arguments, place: place))
+        let library = Self.library(arguments: arguments, place: place)
+        self.init(.from(arguments: arguments), library: library)
+        cardCopies = library
     }
 
     init(_ start: AppStart, library: any LibrarySource) {
@@ -34,7 +38,7 @@ import Observation
         await library.close()
     }
 
-    private static func library(arguments: [String], place: LibraryPlace) -> any LibrarySource {
+    private static func library(arguments: [String], place: LibraryPlace) -> any LibrarySource & CardCopySource {
         #if DEBUG
         if let demo = DemoContent.library(arguments: arguments) { return demo }
         #endif

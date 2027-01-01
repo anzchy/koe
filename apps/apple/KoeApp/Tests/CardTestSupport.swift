@@ -18,10 +18,10 @@ enum Synthetic {
     let model: CardModel
 
     init(cards: [DemoCard] = [Synthetic.card], store: MemoryCredentialStore = MemoryCredentialStore(),
-         withTransport: Bool = true) async {
+         withTransport: Bool = true, library: (any CardCopySource)? = nil) async {
         radio = DemoRadio(cards: cards)
         self.store = store
-        model = CardModel(radio: radio, store: store)
+        model = CardModel(radio: radio, store: store, library: library)
         model.load()
         await model.settle()
         if withTransport, model.transport == .missing {

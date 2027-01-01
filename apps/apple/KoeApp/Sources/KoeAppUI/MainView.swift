@@ -15,7 +15,7 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .library: RecordingListView(library: model.library)
-                case .card: NearbyCardList(card: card)
+                case .card: CardColumn(card: card)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.listMin, ideal: KoeTokens.Size.listIdeal, max: KoeTokens.Size.listMax)

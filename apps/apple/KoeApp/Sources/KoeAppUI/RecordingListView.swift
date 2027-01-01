@@ -34,12 +34,7 @@ private struct RecordingRow: View {
 
     var body: some View {
         HStack(spacing: KoeTokens.Spacing.md) {
-            Image(systemName: "waveform")
-                .font(KoeFont.badgeSymbol)
-                .foregroundStyle(KoeTokens.Palette.accent.color)
-                .frame(width: KoeTokens.Size.badgeList, height: KoeTokens.Size.badgeList)
-                .background(KoeTokens.Palette.accent.color.opacity(KoeTokens.Opacity.badgeFill),
-                            in: .rect(cornerRadius: KoeTokens.Size.badgeList * KoeTokens.Size.badgeRadiusRatio))
+            WaveformBadge()
             VStack(alignment: .leading, spacing: KoeTokens.Spacing.xxs) {
                 Text(text.title(recording)).font(KoeFont.listTitle).lineLimit(1)
                 Text(text.subtitle(recording)).font(KoeFont.listSubtitle).foregroundStyle(.secondary)
@@ -53,5 +48,17 @@ private struct RecordingRow: View {
         .help(text.title(recording))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text.spoken(recording))
+    }
+}
+
+/// The mark in front of every recording, in the library and on the card.
+struct WaveformBadge: View {
+    var body: some View {
+        Image(systemName: "waveform")
+            .font(KoeFont.badgeSymbol)
+            .foregroundStyle(KoeTokens.Palette.accent.color)
+            .frame(width: KoeTokens.Size.badgeList, height: KoeTokens.Size.badgeList)
+            .background(KoeTokens.Palette.accent.color.opacity(KoeTokens.Opacity.badgeFill),
+                        in: .rect(cornerRadius: KoeTokens.Size.badgeList * KoeTokens.Size.badgeRadiusRatio))
     }
 }

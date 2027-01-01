@@ -38,6 +38,8 @@ public enum CardProblem: String, CaseIterable, Sendable {
     case bluetoothOff, permissionDenied, notFound, scanNotStarted
     case wrongKey, timeout, notVerified, notConnected, interrupted
     case unverifiedFirmware, differentCard, keychainUnreadable, unknown
+    /// The card stopped answering while its list was read, which ended the connection.
+    case listTimeout
 
     /// Names a cause only where KoeKit or the keychain reported that cause.
     init(_ error: any Error, whileScanning: Bool = false) {
@@ -64,6 +66,16 @@ public enum CardProblem: String, CaseIterable, Sendable {
         case .invalidReply, .staleReply, .missingSerial, .invalidSerial, .authenticationNotSent, .sendUnknown,
              .weakIdentityNotPermitted: self = .notVerified
         default: self = .unknown
+        }
+    }
+
+    /// A connection that ended by itself. `reading` is the last failed read, if any.
+    init(lost issue: ConnectionIssue, reading: CardReadFailure?) {
+        switch reading?.errorCode {
+        case .timeout: self = .listTimeout
+        case .poweredOff: self = .bluetoothOff
+        case .denied: self = .permissionDenied
+        default: self.init(issue)
         }
     }
 }

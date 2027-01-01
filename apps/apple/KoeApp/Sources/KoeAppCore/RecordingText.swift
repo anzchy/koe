@@ -56,7 +56,7 @@ public struct RecordingText: Sendable {
     }
 
     /// Only an empty file is "0 KB".
-    private func size(_ bytes: Int64) -> String {
+    func size(_ bytes: Int64) -> String {
         guard bytes < 1_000_000 else { return String(format: "%.1f MB", Double(bytes) / 1_000_000) }
         return "\(bytes > 0 ? max(1, (bytes + 500) / 1_000) : 0) KB"
     }

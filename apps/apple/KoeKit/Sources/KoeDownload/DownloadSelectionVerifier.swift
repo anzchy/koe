@@ -17,12 +17,12 @@ public struct DownloadSelectionVerifier: Sendable {
             guard currentSession == request.session else { return .changed }
             try await sessions.verify(request.session)
             let selected = try downloadMetadata(request.entry)
-            let originals = try baseline.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }
+            let originals = try baseline.entries.map(ListResponse.listed).sorted { $0.originalName < $1.originalName }
             guard originals.filter({ $0.originalName == selected.originalName }).count == 1,
                   originals.contains(selected), Set(originals.map(\.originalName)).count == originals.count else { return .changed }
             let fresh = try await lists.revalidate(baseline)
             guard complete(fresh) else { return .unknown }
-            let records = try fresh.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }
+            let records = try fresh.entries.map(ListResponse.listed).sorted { $0.originalName < $1.originalName }
             guard fresh.session == request.session, fresh.independentCount == baseline.independentCount, records == originals else { return .changed }
             try await sessions.verify(request.session)
             return .unchanged
