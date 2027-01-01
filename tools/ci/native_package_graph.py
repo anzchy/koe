@@ -6,11 +6,13 @@ No Package.swift source scanning or repository-wide dependency inference.
 import json
 import re
 from pathlib import Path
-from verify_package_locks import PackageLockFailure, LOCATION, VERSION, verify_lock, _read, _pairs
+from verify_package_locks import PackageLockFailure, LOCATION, VERSION, production_packages, verify_lock, _read, _pairs
 
 
 def native_requires_grdb(repo, project, run, log_dir, *, swift_options=()):
+    """Union over the shipped app targets; they share one project lock."""
     repo = Path(repo).resolve()
+    apps = ['KoeProbe'] + (['Koe'] if 'KoeApp' in production_packages(repo) else [])
     cache, visited, active = {}, set(), set()
 
     def failure():
@@ -95,30 +97,31 @@ def native_requires_grdb(repo, project, run, log_dir, *, swift_options=()):
         objects = data['objects']
         main = objects[data['rootObject']]
         if main.get('isa') != 'PBXProject': failure()
-        selected = [objects[k] for k in main['targets'] if objects[k].get('isa') == 'PBXNativeTarget' and objects[k].get('name') == 'KoeProbe']
-        if len(selected) != 1 or selected[0].get('productType') != 'com.apple.product-type.application': failure()
-        references = selected[0].get('packageProductDependencies')
-        if not isinstance(references, list) or not references or len(set(references)) != len(references): failure()
         results = []
-        for reference in references:
-            item = objects[reference]
-            if item.get('isa') != 'XCSwiftPackageProductDependency': failure()
-            refs = [item['package']] if item.get('package') else main.get('packageReferences', [])
-            candidates = []
-            for ref in refs:
-                if ref not in main.get('packageReferences', []): failure()
-                package = objects[ref]
-                if package.get('isa') != 'XCLocalSwiftPackageReference': failure()
-                raw = Path(package['relativePath'])
-                path = raw if raw.is_absolute() else Path(project) / raw
-                # XcodeGen may omit package on a local product reference.
-                # Resolve that normal form only by a unique actual export among
-                # this PBXProject's attached, repository-local package roots.
-                resolved = local(path.resolve())
-                _, exports, _ = metadata(resolved)
-                if item['productName'] in exports: candidates.append(resolved)
-            if len(candidates) != 1: failure()
-            results.append(product(candidates[0], item['productName']))
+        for app in apps:
+            selected = [objects[k] for k in main['targets'] if objects[k].get('isa') == 'PBXNativeTarget' and objects[k].get('name') == app]
+            if len(selected) != 1 or selected[0].get('productType') != 'com.apple.product-type.application': failure()
+            references = selected[0].get('packageProductDependencies')
+            if not isinstance(references, list) or not references or len(set(references)) != len(references): failure()
+            for reference in references:
+                item = objects[reference]
+                if item.get('isa') != 'XCSwiftPackageProductDependency': failure()
+                refs = [item['package']] if item.get('package') else main.get('packageReferences', [])
+                candidates = []
+                for ref in refs:
+                    if ref not in main.get('packageReferences', []): failure()
+                    package = objects[ref]
+                    if package.get('isa') != 'XCLocalSwiftPackageReference': failure()
+                    raw = Path(package['relativePath'])
+                    path = raw if raw.is_absolute() else Path(project) / raw
+                    # XcodeGen may omit package on a local product reference.
+                    # Resolve that normal form only by a unique actual export among
+                    # this PBXProject's attached, repository-local package roots.
+                    resolved = local(path.resolve())
+                    _, exports, _ = metadata(resolved)
+                    if item['productName'] in exports: candidates.append(resolved)
+                if len(candidates) != 1: failure()
+                results.append(product(candidates[0], item['productName']))
         return any_all(results)
     except PackageLockFailure: raise
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):

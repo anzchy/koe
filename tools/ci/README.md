@@ -29,7 +29,10 @@ policy must agree to narrow a path; policy changes themselves always run full.
 | Kit + Store, CLI tests, binary replay, no-Python-PATH replay | P1 `swift-macos`, `apple_ci.sh macos` |
 | iOS shared package and explicit Store compile | P1 `swift-ios`, `apple_ci.sh ios` |
 | Real Swift reporting integration fixtures | P1 `swift-macos`, unchanged serial discovery |
-| Probe and native App | Delegator `apple-probe`, CI-only `ci_plan.py` |
+| Koe App unit tests (`KoeAppTests`) | P1 `swift-macos`, `apple_ci.sh macos` |
+| Package locks of KoeKit, KoeCLI, KoeProbe and KoeApp | `verify_package_locks.py`, in every Apple lane |
+| Probe and native Apps (KoeProbe Debug, Koe Release) | Delegator `apple-probe`, CI-only `ci_plan.py` |
+| Design values and hard-coded value scan | P1 `python-contracts`, `tests/test_design_tokens.py` |
 | Linux-skipped NativeLauncherTests and BuilderIntegrationTests | CI wrapper, serial explicit class selection on macOS |
 | Swift credential integration fixtures and broad credential gates | Independent P1 `credential-safety` |
 | Destructive-command runtime and report guards | Independent P1 `command-safety` |

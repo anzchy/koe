@@ -36,6 +36,19 @@ The three independent stub tests demonstrate that tickets 02, 03 and 04 can star
 without waiting on each other's implementations. Paths and digest labels used by
 the stubs are synthetic descriptors; no recording files are opened.
 
+## What the App uses
+
+- `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
+  database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
+  `pendingReview`). `present` does not mean that the content was verified.
+- `TaskJournalStore.batches(unfinishedOnly:)` lists stored batches with item counts;
+  `history(for:)` has the details. Neither claims the task runtime or writes.
+- `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
+  `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
+
+`@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
+the App interface; App code must not import it.
+
 ## Wi-Fi transfer (#72)
 
 - `HotspotController` switches the card hotspot over one reserved, authenticated

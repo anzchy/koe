@@ -381,6 +381,24 @@ final class LibraryRootLease: @unchecked Sendable {
             return .damaged
         }
     }
+    // Metadata only: never opens a recording or follows a link. Anything other
+    // than a plain absence or the registered kind and size needs a review.
+    func audioFileStates(_ files: [(path: String, byteCount: UInt64)]) throws -> [RecordingFileState] {
+        try withValidatedAudioFD { audioFD in
+            files.map { file -> RecordingFileState in
+                let parts = file.path.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, parts[0] == "audio", !parts[1].isEmpty else { return .pendingReview }
+                var value = stat()
+                guard fstatat(audioFD, String(parts[1]), &value, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    return errno == ENOENT ? .missing : .pendingReview
+                }
+                let matches = value.st_mode & S_IFMT == S_IFREG && value.st_uid == geteuid() && value.st_nlink == 1
+                    && UInt64(truncatingIfNeeded: value.st_dev) == identity.audio.device
+                    && value.st_size >= 0 && UInt64(value.st_size) == file.byteCount
+                return matches ? .present : .pendingReview
+            }
+        }
+    }
     private static func normalizedPath(_ url: URL) throws -> String {
         guard url.isFileURL, url.query == nil, url.fragment == nil,
               url.host == nil || url.host == "" || url.host == "localhost" else { throw StoreIssue.invalidRequest }

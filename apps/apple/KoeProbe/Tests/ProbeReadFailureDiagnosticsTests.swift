@@ -3,7 +3,7 @@ import Testing
 import Observation
 import KoeProtocol
 import KoeTransport
-import KoeSession
+@_spi(CardAccess) import KoeSession
 @testable import KoeProbeCore
 
 enum DiagnosticFault: Sendable { case reconnect, reauthenticate, countWindow, listWindow, unknown, noticeCancellation, noticeSpecific, none }
