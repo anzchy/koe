@@ -34,6 +34,7 @@ import KoeDownload
                     }
                     Text(model.status).accessibilityIdentifier("probeStatus")
                     Text(model.summary).font(.callout)
+                    ProbeListCompareView(model: model)
                     Divider()
                     Text("当次完整清单中明确选择下载目标").font(.headline)
                     if let snapshot = model.download.available {
@@ -124,6 +125,31 @@ import KoeDownload
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
         if panel.runModal() == .OK { model.download.outputDirectory = panel.url }
+    }
+}
+
+// Shows and copies only the conclusion, numbers and times of `ProbeListComparison`.
+private struct ProbeListCompareView: View {
+    let model: ProbeModel
+    var body: some View {
+        GroupBox("对比两种读法（#90，只读）") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("对同一张卡连续读两遍清单，再逐条比较。不下载，不写录音库。开始前请确认录音卡已停录。")
+                Text(ProbeListComparison.planText).font(.caption).foregroundStyle(.secondary)
+                Button("开始对比两种读法", action: model.compare).disabled(!model.canCompare)
+                if let progress = model.comparisonProgress { Text(progress).monospacedDigit() }
+                if let value = model.comparison {
+                    Text(value.headline).font(.headline).foregroundStyle(value.mayGoOn ? Color.primary : Color.red)
+                        .accessibilityIdentifier("probeListCompareResult")
+                    ForEach(Array(value.details.enumerated()), id: \.offset) { _, line in Text(line).monospacedDigit() }
+                    Button("复制对比报告") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value.reportText, forType: .string)
+                    }
+                    Text("报告只含结论、条数和用时。").font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

@@ -33,7 +33,8 @@ import Observation
     public private(set) var isOverWiFi = false
     /// The user is asked whether the rest may be downloaded over Bluetooth.
     public private(set) var isConfirmingBluetooth = false
-    /// The card did not confirm that its hotspot was closed.
+    /// The card did not confirm that its hotspot was closed. Only a later confirmation ends
+    /// this, also in the next batch: that the user has dealt with it is not one.
     public private(set) var mayHotspotBeOpen = false
 
     /// Given to KoeKit when a card is connected.
@@ -85,6 +86,7 @@ import Observation
     @ObservationIgnored private var waiting: CheckedContinuation<Void, Never>?
     #if DEBUG
     @ObservationIgnored private var isDemo = false
+    @ObservationIgnored private var demoCanCloseHotspot = false
     #endif
 
     init(library: LibraryAccess?, sleep: any IdleSleepBlocking = IdleSleepBlocker(), storage: DownloadStorage = DownloadStorage(),
@@ -105,6 +107,21 @@ import Observation
         case .idle, .finished: false
         }
     }
+    /// Whether something is being checked or transferred. Not while the user decides.
+    public var isTransferring: Bool {
+        switch phase {
+        case .idle, .running(.switching), .paused, .finished: false
+        case .running, .stopping: true
+        }
+    }
+    /// Whether the card can still be asked to close its hotspot, from the result of the switch.
+    /// Nobody is told when that ends, so a page has to ask again.
+    public var canCloseHotspot: Bool {
+        #if DEBUG
+        if isDemo { return demoCanCloseHotspot }
+        #endif
+        return network?.canCloseAgain == true
+    }
     public var currentItem: DownloadItem? { items.first { $0.id == current } }
     /// Includes the current one.
     public var remainingCount: Int { items.filter { $0.result == .waiting || $0.result == .active }.count }
@@ -120,7 +137,8 @@ import Observation
         return step == .checking || step == .requesting || step == .receiving || step == .saving
     }
 
-    /// What the user can do about the current problem. Every one of them works now.
+    /// What the user can do about the current problem. Every one of them works now, except
+    /// Wi-Fi while it is being prepared: it keeps its place, so that no other takes it over.
     public var actions: [DownloadAction] {
         guard case .paused(let problem) = phase else { return [] }
         guard isOverWiFi else { return problem.actions }
@@ -128,7 +146,7 @@ import Observation
         let offered = problem.actions.flatMap { $0 == .retry ? [DownloadAction.useWiFi, .useBluetooth] : [$0] }
         return offered.filter { action in
             switch action {
-            case .useWiFi: network?.canOffer == true || isSimulated
+            case .useWiFi: canUseWiFi || network?.isPreparingLogin == true
             // The network is still being watched, and its result may ask the user to act.
             case .useBluetooth: network?.isSwitching != true
             case .skip: currentItem?.result == .failed || currentItem?.result == .unpublished
@@ -136,6 +154,12 @@ import Observation
             }
         }
     }
+
+    public func canPerform(_ action: DownloadAction) -> Bool {
+        actions.contains(action) && (action != .useWiFi || canUseWiFi)
+    }
+
+    private var canUseWiFi: Bool { network?.canOffer == true || isSimulated }
 
     /// A simulated batch has no switch of its own to ask.
     private var isSimulated: Bool {
@@ -156,6 +180,12 @@ import Observation
         canStart(from: card) && network.canOffer
     }
 
+    /// Whether Wi-Fi is the first choice for the connected card. Also while it is being
+    /// prepared, when it cannot be started again: Bluetooth must not take its place meanwhile.
+    public func offersWiFi(from card: CardModel, switching network: NetworkSwitchModel) -> Bool {
+        canStart(from: card) && (network.canOffer || network.isPreparingLogin)
+    }
+
     /// Downloads what is chosen on the connected card, over its hotspot. The user is asked
     /// for the hotspot's login if it is not stored yet, and before the network changes. Until
     /// the login is there nothing has begun.
@@ -165,6 +195,7 @@ import Observation
         if isDemo { launch(from: card, over: network); return }
         #endif
         guard case .verifiedSerial(let account)? = card.list.choice?.snapshot.session.identity else { return }
+        self.network = network // Bluetooth may be started instead
         network.prepareLogin(for: account) {
             self.account = account
             self.launch(from: card, over: network)
@@ -182,6 +213,7 @@ import Observation
         guard let library, let connection = card.beginDownload() else { return }
         self.card = card
         self.connection = connection
+        self.network?.withdrawLogin()
         self.network = network
         isOverWiFi = network != nil
         items = choice.entries.map(DownloadItem.init)
@@ -529,6 +561,7 @@ import Observation
     public func confirmBluetooth() {
         guard isConfirmingBluetooth, actions.contains(.useBluetooth) else { return }
         isConfirmingBluetooth = false
+        network?.withdrawLogin()
         #if DEBUG
         if isDemo { show(.running(.receiving)); return }
         #endif
@@ -554,13 +587,14 @@ import Observation
     /// Only the actions offered for the current problem do anything. Showing the folder is
     /// left to the view.
     public func perform(_ action: DownloadAction) {
-        guard actions.contains(action) else { return }
+        guard canPerform(action) else { return }
         if action == .useBluetooth { isConfirmingBluetooth = true; return }
         #if DEBUG
         if isDemo, action == .useWiFi { show(.running(.requesting), isOverWiFi: true); return }
         if isDemo { show(action == .end ? .finished(.partial) : .running(.receiving)); return }
         #endif
         let index = items.firstIndex { $0.id == current }
+        if action != .useWiFi { network?.withdrawLogin() }
         switch action {
         case .showFolder, .useBluetooth: break
         case .useWiFi:
@@ -569,7 +603,7 @@ import Observation
                 guard self.actions.contains(.useWiFi) else { return } // the batch has ended meanwhile
                 self.run(.approving) { await self.offerWiFi() }
             }
-        case .end: run(.confirming, phase: .stopping) { await self.finish(.partial) }
+        case .end: endPaused(.partial)
         case .retry:
             guard let index else { return }
             items[index].result = .active
@@ -627,8 +661,8 @@ import Observation
         if isDemo { show(.finished(.cancelled)); return }
         #endif
         if case .paused = phase {
-            if network?.phase == .enteringLogin { network?.cancel() }
-            run(.confirming, phase: .stopping) { await self.finish(.cancelled) }
+            network?.withdrawLogin()
+            endPaused(.cancelled)
             return
         }
         if usesHotspot {
@@ -681,6 +715,13 @@ import Observation
     private func ended() async {
         if usesHotspot { await withCheckedContinuation { hotspotWaiters.append($0) } }
         await work?.value
+    }
+
+    /// Nothing is running. The hotspot may still be asked to close once more, but its answer
+    /// must not go on with a batch that has ended.
+    private func endPaused(_ ending: DownloadEnding) {
+        wifi = nil
+        run(.confirming, phase: .stopping) { await self.finish(ending) }
     }
 
     private func finish(_ ending: DownloadEnding) async {
@@ -824,8 +865,9 @@ import Observation
     #if DEBUG
     /// Shows a state without a card, a library or files.
     func show(_ phase: DownloadPhase, items: [DownloadItem]? = nil, current: DownloadItem.ID? = nil, isCancelling: Bool = false,
-              isOverWiFi: Bool = false) {
+              isOverWiFi: Bool = false, canCloseHotspot: Bool = false) {
         isDemo = true
+        demoCanCloseHotspot = canCloseHotspot
         if let items {
             self.items = items
             self.current = current

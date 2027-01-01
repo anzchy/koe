@@ -14,10 +14,7 @@ struct DownloadPanel: View {
                 DownloadSymbol(phase: downloads.phase)
                 VStack(spacing: KoeTokens.Spacing.tight) {
                     Text(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
-                    Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
-                                   total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen))
-                        .font(KoeFont.body)
-                        .foregroundStyle(.secondary)
+                    note.font(KoeFont.body).foregroundStyle(.secondary)
                 }
                 if downloads.isActive, let item = downloads.currentItem {
                     VStack(spacing: KoeTokens.Spacing.tight) {
@@ -40,6 +37,21 @@ struct DownloadPanel: View {
         } message: {
             Text(text.bluetoothQuestion(downloads.remainingItems.map(\.title)))
         }
+    }
+
+    /// Nobody tells when the card can no longer be reached, so this one note asks each second.
+    @ViewBuilder private var note: some View {
+        if downloads.phase == .paused(.hotspotNotClosed) {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in noteText }
+        } else {
+            noteText
+        }
+    }
+
+    private var noteText: Text {
+        Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
+                       total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen,
+                       canCloseHotspot: downloads.canCloseHotspot))
     }
 
     // Each button tells the model, which alone decides. Never over the sheet of the switch.
@@ -111,8 +123,9 @@ private struct DownloadButtons: View {
                         Button(action.button) { perform(action) }
                             .buttonStyle(KoePrimaryButtonStyle())
                             .keyboardShortcut(.defaultAction)
+                            .disabled(!downloads.canPerform(action))
                     } else {
-                        Button(action.button) { perform(action) }
+                        Button(action.button) { perform(action) }.disabled(!downloads.canPerform(action))
                     }
                 }
             case .finished:

@@ -48,6 +48,9 @@ the stubs are synthetic descriptors; no recording files are opened.
   only connection until `end()`. `isGone` says at once whether that connection was given up
   or lost, after which nothing can switch the hotspot off. `approve` refuses it unless the selection comes from the
   same session; connecting to the same card again is another session.
+  Like every other wait for a closing connection, `end()` and `disconnect()` have a limit:
+  see `LimitedClosingRadio`. Past it the card stays busy until the connection is closed.
+  Share one such radio among several `BluetoothCardAccess` values.
 - `WiFiDownloadSource` is a `DownloadSource`, so selection, size, Ogg, digest,
   publication, registration and cancellation stay in the existing queue. Call
   `approve` before opening the hotspot; each file then uses its own TCP connection.

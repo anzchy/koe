@@ -152,6 +152,8 @@ actor StubHotspot: CardHotspot {
     }
     /// Before the first reply that shows the card.
     nonisolated var reply: Gate { gates[4] }
+    /// While the connection ends, after the closing was answered.
+    nonisolated var ending: Gate { gates[5] }
 
     func count(_ event: Event) -> Int { events.filter { $0 == event }.count }
     func returns(to reading: WiFiReading?) { returned = reading }
@@ -183,6 +185,8 @@ actor StubHotspot: CardHotspot {
         if let returned { await network.show(returned) }
         return closures.count > 1 ? closures.removeFirst() : closures[0]
     }
+
+    func closed(_ closure: HotspotClosure) async { await ending.pass() }
 }
 
 /// A transfer whose first reply comes after it was cancelled.
@@ -233,6 +237,8 @@ enum SyntheticHotspot {
     static let account = "SYNTHETIC-01"
     static let name = "Synthetic-Hotspot"
     static let phrase = "synthetic phrase"
+    static let newName = "Synthetic-Hotspot-2"
+    static let newPhrase = "synthetic phrase 2"
 }
 
 @MainActor struct SwitchFixture {
@@ -241,12 +247,13 @@ enum SyntheticHotspot {
     let pasteboard = StubPasteboard()
     /// Every wait of the model stops here while this is closed.
     let ticks = Gate()
-    /// For the steps of the hotspot: open, check, use and close, and for the first reply.
-    private let steps = [Gate(), Gate(), Gate(), Gate(), Gate()]
+    /// For the steps of the hotspot: open, check, use and close, for the first reply, and for
+    /// the end of the connection.
+    private let steps = [Gate(), Gate(), Gate(), Gate(), Gate(), Gate()]
     let store: MemoryCredentialStore
     let model: NetworkSwitchModel
 
-    init(_ now: WiFiReading = .home, marker: MemorySwitchMarker = MemorySwitchMarker(), hasLogin: Bool = true) {
+    init(_ now: WiFiReading = .home, marker: MemorySwitchMarker = MemorySwitchMarker(), hasLogin: Bool = true, joinLimit: Int = 300) {
         network = StubNetwork(now)
         self.marker = marker
         var values: [CredentialKind: [String: CredentialValue]] = [:]
@@ -258,7 +265,7 @@ enum SyntheticHotspot {
         let pause: Pause = { _ in await ticks.pass() }
         // The clipboard waits for real here, so only its own tests see it run out.
         let login = HotspotLoginModel(store: store, pasteboard: pasteboard) { try? await Task.sleep(for: $0) }
-        model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause)
+        model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause, joinLimit: joinLimit)
     }
 
     func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.reachable],

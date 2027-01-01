@@ -292,7 +292,8 @@ private final class Patience: Sendable {
     /// never does, because that is known only when the time is over.
     init(_ names: [String] = ["one"], replies: [String: LoopbackCard.Reply] = [:], in folder: TestFolder? = nil,
          storage: DownloadStorage = DownloadStorage(), marker: MemorySwitchMarker = MemorySwitchMarker(),
-         approvals: [Duration] = [], close: Duration = .seconds(10), hasLogin: Bool = true) async throws {
+         approvals: [Duration] = [], close: Duration = .seconds(10), hasLogin: Bool = true,
+         closing: StuckClosing? = nil) async throws {
         let files = names.map { ($0, DownloadFixture.audio($0)) }
         server = try LoopbackCard(files: Dictionary(uniqueKeysWithValues: files), replies: replies)
         sockets = LoopbackNetwork(port: try await server.start())
@@ -301,7 +302,7 @@ private final class Patience: Sendable {
                               hotspot: HotspotTiming(open: .seconds(10), close: close),
                               transfer: { WiFiDownloadTiming(connect: .seconds(10), trailingQuiet: .milliseconds(50),
                                                              approvalLifetime: lifetimes.next()) })
-        base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route)
+        base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route, closing: closing)
         reader = JoiningNetwork(base.radio)
         self.marker = marker
         let login = try HotspotLogin.make(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase).get()
@@ -310,7 +311,8 @@ private final class Patience: Sendable {
         let pause: Pause = { _ in if !patience.isOver { try? await Task.sleep(for: .milliseconds(1)) } }
         let logins = HotspotLoginModel(store: store, pasteboard: StubPasteboard()) { try? await Task.sleep(for: $0) }
         // Longer than any test waits. Without pauses, as after `letGo`, it is over soon.
-        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000)
+        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000,
+                                     downloads: base.downloads)
     }
 
     // The time limit of the suite cancels only the test. The steps of the models run in tasks
@@ -331,6 +333,7 @@ private final class Patience: Sendable {
         patience.end()
         await radio.hold { _ in false }
         await radio.release()
+        await store.release()
         network.cancel()
         downloads.cancelAll()
     }
@@ -349,6 +352,13 @@ private final class Patience: Sendable {
     func choose() {
         base.card.model.list.selectAllNew()
         downloads.start(from: base.card.model, switching: network)
+    }
+
+    /// Does what asks for the login, and stops where the keychain would ask the user.
+    func startUntilReadingLogin(_ ask: () -> Void) async -> Bool {
+        await store.hold(.read)
+        ask()
+        return await wait { await store.waiting == 1 }
     }
 
     /// The same, up to the question whether to switch.

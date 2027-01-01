@@ -14,6 +14,8 @@ import Testing
     /// Ends what the demo keeps running.
     private func stop(_ model: NetworkSwitchModel?) { model?.cancel() }
 
+    private let loginSteps = ["import", "unreadable", "login-again", "login-kept", "login-replaced", "login-not-replaced"]
+
     @Test func everyStepCanBeLookedAt() async {
         let expected: [String: SwitchPhase] = [
             "login": .enteringLogin, "looking": .looking, "confirm": .confirming([]), "notes": .confirming([.wifiOff, .otherNetwork, .vpn]),
@@ -32,7 +34,7 @@ import Testing
             #expect(model?.isDemo == true && model?.isPresented == true)
             stop(model)
         }
-        #expect(Set(DemoSwitches.steps.keys) == Set(expected.keys).union(["import", "unreadable"])) // those two are below
+        #expect(Set(DemoSwitches.steps.keys) == Set(expected.keys).union(loginSteps)) // those are below
         let joining = expected.values.compactMap { phase -> JoinStatus? in
             if case .joining(let status) = phase { status } else { nil }
         }
@@ -70,6 +72,25 @@ import Testing
         #expect(asked?.login.state == .missing)
         let unreadable = await play("unreadable") { $0 == .confirming([]) }
         #expect(unreadable?.login.state == .unreadable)
+        for (name, notice) in [("login-again", nil), ("login-kept", .kept), ("login-replaced", .replaced),
+                               ("login-not-replaced", .notReplaced)] as [(String, HotspotLoginNotice?)] {
+            let shown = await play(name) { $0 == .confirming([]) }
+            await shown?.login.settle()
+            #expect(shown?.login.notice == notice, "\(name)")
+            #expect(shown?.login.isEditing == (notice == nil || notice == .notReplaced), "\(name)")
+        }
+        let failed = await play("not-joined") { if case .finished = $0 { true } else { false } }
+        #expect(failed?.mayLoginBeWrong == true)
+    }
+
+    @Test func loginCanBeLookedAtInTheSettings() async {
+        for (name, state) in [("", HotspotLoginState.ready), (DemoSwitches.withoutLogin, .missing)] {
+            let arguments = ["koe", "--demo=connect", "--card=connected", "--network=" + name]
+            let network = NetworkSwitchModel.from(arguments: arguments), card = CardModel.from(arguments: arguments)
+            network.loadLogin(of: card)
+            await network.settle()
+            #expect(network.hasLogin(of: card) && network.login.state == state && network.phase == .idle)
+        }
     }
 
     // Any demo argument, also a mistyped one, must keep away from the real network.

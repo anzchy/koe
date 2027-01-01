@@ -150,6 +150,26 @@ import Testing
         await fixture.close()
     }
 
+    @Test func loginCanBeEnteredAgainBetweenTheCheckAndTheSwitch() async throws {
+        let fixture = try await WiFiFixture(), login = fixture.network.login
+        #expect(await fixture.startUntilApproving())
+        #expect(login.lock == .transferring)
+        await fixture.radio.release()
+        #expect(await fixture.isAsked())
+        #expect(login.lock == nil)
+        login.edit()
+        #expect(login.save(name: SyntheticHotspot.newName, phrase: SyntheticHotspot.newPhrase) == nil)
+        await login.settle()
+        fixture.server.hold("one")
+        fixture.network.start()
+        #expect(await fixture.wait { fixture.server.isHolding })
+        #expect(login.lock == .switching && login.name == SyntheticHotspot.newName)
+        fixture.server.release()
+        #expect(await fixture.isOver())
+        #expect(fixture.downloads.phase == .finished(.completed) && login.lock == nil)
+        await fixture.close()
+    }
+
     @Test func cancellingTheLoginChangesNothing() async throws {
         let fixture = try await WiFiFixture(["one", "two"], hasLogin: false), card = fixture.base.card.model
         let requests = await fixture.radio.requests, attempts = await fixture.radio.attempts
@@ -190,6 +210,90 @@ import Testing
         await fixture.close()
     }
 
+    // The keychain may ask the user, which takes time. Another click or the return key must
+    // not start Bluetooth meanwhile.
+    @Test func wiFiStaysTheFirstChoiceWhileItIsPrepared() async throws {
+        let fixture = try await WiFiFixture(), card = fixture.base.card.model, downloads = fixture.downloads
+        #expect(await fixture.startUntilReadingLogin { fixture.choose() })
+        #expect(downloads.offersWiFi(from: card, switching: fixture.network))
+        #expect(!downloads.canStart(from: card, switching: fixture.network))
+        #expect(downloads.canStart(from: card)) // whoever does not want to wait
+        fixture.network.cancel()
+        #expect(downloads.canStart(from: card, switching: fixture.network))
+        await fixture.store.release()
+        await fixture.settle()
+        #expect(downloads.phase == .idle)
+
+        await fixture.store.set(failsReads: true)
+        fixture.choose()
+        #expect(await fixture.wait { fixture.network.phase == .enteringLogin })
+        #expect(downloads.offersWiFi(from: card, switching: fixture.network))
+        fixture.network.cancel()
+        #expect(downloads.canStart(from: card, switching: fixture.network))
+        await fixture.store.set(failsReads: false)
+        #expect(await fixture.offer())
+        fixture.network.cancel()
+        #expect(await fixture.isOver())
+        await fixture.close()
+    }
+
+    @Test func wiFiStaysTheFirstActionWhileItIsPrepared() async throws {
+        let fixture = try await WiFiFixture(), downloads = fixture.downloads
+        #expect(await fixture.offer())
+        fixture.network.cancel()
+        #expect(await fixture.isOver())
+        #expect(downloads.canPerform(.useWiFi))
+        // The login was just read, but it is read again for each try.
+        #expect(await fixture.startUntilReadingLogin { downloads.perform(.useWiFi) })
+        #expect(downloads.actions == [.useWiFi, .useBluetooth, .end])
+        #expect(!downloads.canPerform(.useWiFi) && downloads.canPerform(.useBluetooth) && downloads.canPerform(.end))
+        downloads.perform(.useWiFi)
+        #expect(downloads.phase == .paused(.wifiNotUsed))
+        await fixture.store.release()
+        #expect(await fixture.isAsked())
+        fixture.network.cancel()
+        #expect(await fixture.isOver())
+        #expect(downloads.canPerform(.useWiFi))
+        await fixture.close()
+    }
+
+    enum Instead: CaseIterable, Sendable { case cancelling, ending, bluetooth }
+
+    // The keychain answers when nobody waits for the login any more.
+    @Test(arguments: Instead.allCases) func loginIsNotAskedForAfterTheUserChoseOtherwise(instead: Instead) async throws {
+        let fixture = try await WiFiFixture(), downloads = fixture.downloads
+        #expect(await fixture.offer())
+        fixture.network.cancel()
+        #expect(await fixture.isOver())
+        try await fixture.store.write(CredentialValue(Data()), .hotspot, account: Synthetic.card.serial)
+        #expect(await fixture.startUntilReadingLogin { downloads.perform(.useWiFi) })
+        switch instead {
+        case .cancelling: downloads.cancelAll()
+        case .ending: downloads.perform(.end)
+        case .bluetooth:
+            downloads.perform(.useBluetooth)
+            downloads.confirmBluetooth()
+        }
+        await fixture.settleDownloads()
+        #expect(downloads.phase == .finished(instead == .bluetooth ? .completed : instead == .ending ? .partial : .cancelled))
+        await fixture.store.release()
+        await fixture.settle()
+        #expect(fixture.network.phase == .idle && fixture.network.canOffer, "\(instead)")
+        await fixture.close()
+    }
+
+    @Test func bluetoothFromTheListTakesTheQuestionForTheLoginBack() async throws {
+        let fixture = try await WiFiFixture(hasLogin: false), downloads = fixture.downloads
+        #expect(await fixture.startUntilReadingLogin { fixture.choose() })
+        downloads.start(from: fixture.base.card.model)
+        await fixture.settleDownloads()
+        #expect(downloads.phase == .finished(.completed) && !downloads.isOverWiFi)
+        await fixture.store.release()
+        await fixture.settle()
+        #expect(fixture.network.phase == .idle && fixture.network.canOffer)
+        await fixture.close()
+    }
+
     @Test func changedListOpensNothing() async throws {
         let fixture = try await WiFiFixture(["one", "two"])
         #expect(await fixture.startUntilApproving())
@@ -224,6 +328,7 @@ import Testing
         #expect(await fixture.isOver())
         #expect(fixture.report?.ending == .hotspotLost && fixture.downloads.phase == .paused(.hotspotLost))
         #expect(fixture.report?.hotspot == (losesBluetooth ? .unknown : .closed))
+        #expect(!fixture.network.mayLoginBeWrong) // the cause is known
         #expect(fixture.server.connectionCount == 0 && fixture.base.results == [.waiting])
         await fixture.close()
     }
@@ -439,6 +544,92 @@ import Testing
         await fixture.close()
     }
 
+    enum Gone: CaseIterable, Sendable { case bluetooth, result }
+
+    // The page stays as it is while the way to close the hotspot goes away.
+    @Test(arguments: Gone.allCases) func noteAboutTheOpenHotspotPromisesOnlyWhatIsPossible(gone: Gone) async throws {
+        let fixture = try await WiFiFixture(close: .seconds(1)), downloads = fixture.downloads
+        func note() -> String {
+            DownloadText().note(downloads.phase, saved: 1, unregistered: 0, total: 1, canCloseHotspot: downloads.canCloseHotspot)
+        }
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(downloads.phase == .paused(.hotspotNotClosed) && downloads.canCloseHotspot && note().contains("再请录音卡关闭"))
+        switch gone {
+        case .bluetooth: await fixture.radio.dropLinks()
+        case .result: await fixture.finishSwitch()
+        }
+        #expect(await fixture.wait { !downloads.canCloseHotspot })
+        #expect(downloads.phase == .paused(.hotspotNotClosed) && note().contains("无法关闭"))
+        await fixture.close()
+    }
+
+    // KoeKit's connection is given up only after the answer was noted.
+    @Test func quittingWhileBluetoothEndsSaysThatTheHotspotIsClosed() async throws {
+        let fixture = try await WiFiFixture()
+        fixture.server.hold("one")
+        #expect(await fixture.offer())
+        fixture.network.start()
+        #expect(await fixture.wait { fixture.server.isHolding })
+        await fixture.radio.holdClosing()
+        fixture.server.release()
+        #expect(await fixture.wait { await fixture.radio.isHoldingAClosing })
+        #expect(!fixture.network.canQuit && fixture.network.quitNotice == .alreadyClosed)
+        await fixture.radio.release()
+        #expect(await fixture.isOver())
+        #expect(fixture.report?.hotspot == .closed && fixture.downloads.phase == .finished(.completed))
+        await fixture.close()
+    }
+
+    // The user has asked for another closing and then ends the batch. The answer arrives while
+    // the batch is ending, which `gate` holds, and must not end it a second time.
+    @Test(arguments: [true, false]) func lateClosingDoesNotEndTheBatchAgain(isCancelled: Bool) async throws {
+        let gate = DownloadGate()
+        let fixture = try await WiFiFixture(["one", "two"], replies: ["two": .breaks(after: 10)],
+                                            storage: DownloadStorage(allowsRetiring: { await gate.pass(); return true }), close: .seconds(1))
+        await gate.open() // for the first recording
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(fixture.downloads.phase == .paused(.hotspotNotClosed) && fixture.base.results == [.saved, .failed])
+        await gate.close()
+        let earlier = await gate.arrivals
+        await fixture.radio.update { $0.hotspot = .works }
+        await fixture.radio.hold { $0 == .hotspot(false) }
+        fixture.network.recheck()
+        #expect(await fixture.wait { await fixture.radio.isHolding })
+        if isCancelled { fixture.downloads.cancelAll() } else { fixture.downloads.perform(.end) }
+        #expect(await fixture.wait { await gate.arrivals > earlier })
+        await fixture.radio.release()
+        #expect(await fixture.wait { !fixture.network.isSwitching })
+        #expect(fixture.report?.hotspot == .closed && fixture.downloads.phase == .stopping)
+        await gate.open()
+        await fixture.settleDownloads()
+        #expect(fixture.downloads.phase == .finished(isCancelled ? .cancelled : .partial))
+        #expect(fixture.base.originals == [.unknown, .notChecked]) // nobody looked again
+        await fixture.close()
+    }
+
+    // Quitting at that moment still waits for the answer before the library is closed.
+    @Test func quittingWaitsForTheRepeatedClosing() async throws {
+        let fixture = try await WiFiFixture(close: .seconds(1))
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        await fixture.radio.update { $0.hotspot = .works }
+        await fixture.radio.hold { $0 == .hotspot(false) }
+        fixture.network.recheck()
+        #expect(await fixture.wait { await fixture.radio.isHolding })
+        let radio = fixture.radio, quitting = Task { await fixture.endForQuit() }
+        #expect(await fixture.wait { !fixture.network.canOffer })
+        #expect(await radio.isHotspotOn)
+        await radio.release()
+        await quitting.value // the order of `AppQuitter`
+        #expect(await !radio.isHotspotOn)
+        #expect(await fixture.closeLibrary())
+        #expect(fixture.downloads.phase == .finished(.cancelled) && !fixture.downloads.holdsLibrary)
+        #expect(await radio.openLinks == 0)
+        fixture.server.stop()
+    }
+
     @Test func checkWithoutASavedRecordingSaysSo() async throws {
         let fixture = try await WiFiFixture(replies: ["one": .breaks(after: 10)], close: .seconds(1))
         await fixture.radio.update { $0.hotspot = .staysOn }
@@ -455,8 +646,10 @@ import Testing
         // Another try that opens nothing says nothing about the first hotspot.
         await fixture.reader.stayAway() // the hotspot is on, but the Mac has left it
         await fixture.finishSwitch()
+        #expect(fixture.downloads.mayHotspotBeOpen) // the user's word is not the card's
         fixture.downloads.perform(.useWiFi)
         #expect(await fixture.isAsked())
+        #expect(fixture.downloads.mayHotspotBeOpen)
         await fixture.radio.update { $0.connectFailure = .bluetoothOff }
         fixture.network.start()
         #expect(await fixture.isOver())
@@ -539,6 +732,7 @@ import Testing
         #expect(fixture.downloads.interrupted.count == 2 && fixture.downloads.phase == .idle)
         fixture.base.card.model.list.selectAllNew()
         #expect(!fixture.downloads.canStart(from: fixture.base.card.model, switching: fixture.network))
+        #expect(!fixture.downloads.offersWiFi(from: fixture.base.card.model, switching: fixture.network)) // only Bluetooth, as before
         await fixture.finishSwitch()
         #expect(fixture.network.phase == .idle && fixture.downloads.interrupted.count == 2) // one does not clear the other
         #expect(await fixture.radio.attempts == attempts)

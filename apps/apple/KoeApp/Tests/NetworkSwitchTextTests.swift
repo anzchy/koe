@@ -66,7 +66,14 @@ import Testing
         #expect(!SwitchPhase.joining(.waiting).note.contains("自动"))
     }
 
+    @Test func keptLoginAndLockAreExplained() {
+        for notice in [HotspotLoginNotice.notReplaced, .kept] { #expect(notice.text.contains("原来") && notice.text.contains("没有改动")) }
+        #expect(HotspotLoginNotice.notReplaced.isWarning && !HotspotLoginNotice.kept.isWarning)
+        #expect(HotspotLoginLock.switching.text.contains("正在切换网络") && HotspotLoginLock.transferring.text.contains("正在下载"))
+    }
+
     @Test func everyStateHasItsOwnWords() {
+        #expect(Set(HotspotLoginNotice.allCases.map(\.text)).count == HotspotLoginNotice.allCases.count)
         #expect(Set(QuitNotice.allCases.map(\.text)).count == QuitNotice.allCases.count)
         #expect(Set(JoinStatus.allCases.map(\.text)).count == JoinStatus.allCases.count)
         #expect(Set(SwitchRefusal.allCases.map(\.note)).count == SwitchRefusal.allCases.count)

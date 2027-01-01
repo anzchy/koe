@@ -1,14 +1,19 @@
 import KoeAppCore
 import SwiftUI
 
-/// Replacing what is stored: the key of each card, and the transport configuration.
+/// Replacing what is stored: the key of each card, the hotspot login of the connected one,
+/// and the transport configuration.
 struct CardSettingsView: View {
     private enum Editing: Equatable { case transport, key(SavedCard.ID) }
 
     let card: CardModel
+    let network: NetworkSwitchModel
     @State private var editing: Editing?
 
-    init(card: CardModel) { self.card = card }
+    init(card: CardModel, network: NetworkSwitchModel) {
+        self.card = card
+        self.network = network
+    }
 
     var body: some View {
         Form {
@@ -30,6 +35,7 @@ struct CardSettingsView: View {
                     }
                 }
             }
+            Section("当前录音卡的热点") { hotspot }
             Section("传输层配置") {
                 LabeledContent(transportStatus) {
                     Button(card.transport == .ready ? "更换…" : "导入…") { editing = .transport }
@@ -62,6 +68,23 @@ struct CardSettingsView: View {
             }
         }
         .onAppear(perform: card.load)
+        .onChange(of: network.canLoadLogin(of: card), initial: true) { _, canLoad in
+            if canLoad { network.loadLogin(of: card) }
+        }
+        // One form at a time.
+        .onChange(of: network.login.isEditing) { _, isEditing in if isEditing { editing = nil } }
+        .onChange(of: editing) { _, editing in if editing != nil { network.leaveLogin() } }
+        .onDisappear(perform: network.leaveLogin)
+    }
+
+    @ViewBuilder private var hotspot: some View {
+        if card.connectedCard == nil {
+            Text("连接录音卡后，可以在这里查看和重新输入它的热点名称和密码。").foregroundStyle(.secondary)
+        } else if network.hasLogin(of: card) {
+            HotspotLoginView(login: network.login, asksAtOnce: false)
+        } else {
+            Text(HotspotLoginLock.switching.text).foregroundStyle(.secondary)
+        }
     }
 
     private var transportStatus: String {

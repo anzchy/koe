@@ -5,6 +5,7 @@ import KoeTransport
 /// model runs as usual, with a simulated network, card, keychain and clipboard. Nothing on
 /// this Mac is read or changed.
 struct DemoSwitch: Sendable {
+    enum Entry: Sendable { case open, cancelled, saved }
     /// `requesting` is a transfer without a reply yet.
     enum Hold: Sendable { case looking, opening, checking, requesting, using, closing, restoring }
 
@@ -27,6 +28,9 @@ struct DemoSwitch: Sendable {
     var unfinished: OriginalKind?
     var hasLogin = true
     var readsLogin = true
+    var savesLogin = true
+    /// What the simulated user does with the login while being asked whether to switch.
+    var entry: Entry?
     /// Starts with the question for the login, as before a transfer.
     var asksLogin = false
     /// Whether the simulated user agrees, and later stops the transfer.
@@ -37,16 +41,17 @@ struct DemoSwitch: Sendable {
     /// By default many more readings than anyone would watch.
     var joinLimit = 1_000_000
 
-    @MainActor func run(pause: @escaping Pause) -> DemoSwitchRun {
+    @MainActor func run(downloads: DownloadModel? = nil, pause: @escaping Pause) -> DemoSwitchRun {
         var values: [CredentialKind: [String: CredentialValue]] = [:]
         if hasLogin, let login = try? HotspotLogin.make(name: "Koe-Demo", phrase: DemoCards.sampleSecret).get() {
             values[.hotspot] = [DemoSwitches.account: login.stored]
         }
-        let login = HotspotLoginModel(store: MemoryCredentialStore(values, failsReads: !readsLogin),
+        let login = HotspotLoginModel(store: MemoryCredentialStore(values, failsReads: !readsLogin, failsWrites: !savesLogin),
                                       pasteboard: DemoPasteboard()) { try? await Task.sleep(for: $0) }
         let marker = MemorySwitchMarker(unfinished, failsSaving: !savesMarker, failsClearing: !clearsMarker)
         let network = DemoNetwork(self)
-        let model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause, joinLimit: joinLimit, isDemo: true)
+        let model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause, joinLimit: joinLimit,
+                                       downloads: downloads, isDemo: true)
         return DemoSwitchRun(demo: self, model: model, network: network, pause: pause)
     }
 }
@@ -70,10 +75,20 @@ struct DemoSwitch: Sendable {
         model.offer(hotspot, account: DemoSwitches.account)
         guard demo.hold != .looking else { return }
         await model.settle()
+        if let entry = demo.entry { enter(entry) }
         guard demo.agrees else { return }
         model.start()
         if demo.saysJoined, await reaches({ $0 == .joining(.similarRange) }) { model.checkNow() }
         if demo.cancels, await reaches({ $0 == .confirmed }) { model.cancel() }
+    }
+
+    private func enter(_ entry: DemoSwitch.Entry) {
+        model.login.edit()
+        switch entry {
+        case .open: break
+        case .cancelled: model.login.cancelEditing()
+        case .saved: _ = model.login.save(name: "Koe-Demo-2", phrase: DemoCards.sampleSecret)
+        }
     }
 
     /// Waits for a phase. Gives up when the switch ends without it.
@@ -91,7 +106,7 @@ struct DemoSwitch: Sendable {
 }
 
 @MainActor enum DemoSwitches {
-    static let account = "DEMO-CARD"
+    static let account = DemoCards.connected.serial
     private static let off = WiFiReading(radio: .off)
     private static let home = DemoSwitch().before
     private static let card = DemoSwitch().joined
@@ -105,6 +120,10 @@ struct DemoSwitch: Sendable {
         "login": DemoSwitch(hasLogin: false, asksLogin: true),
         "import": DemoSwitch(hasLogin: false, agrees: false),
         "unreadable": DemoSwitch(readsLogin: false, agrees: false),
+        "login-again": DemoSwitch(entry: .open, agrees: false),
+        "login-kept": DemoSwitch(entry: .cancelled, agrees: false),
+        "login-replaced": DemoSwitch(entry: .saved, agrees: false),
+        "login-not-replaced": DemoSwitch(savesLogin: false, entry: .saved, agrees: false),
         "no-adapter": DemoSwitch(before: WiFiReading(radio: .missing)),
         "several": DemoSwitch(before: WiFiReading(radio: .several)),
         "unsettled": DemoSwitch(before: WiFiReading(radio: .on, isJoined: true)),
@@ -149,14 +168,17 @@ struct DemoSwitch: Sendable {
         "not-cleared": DemoSwitch(clearsMarker: false)
     ]
 
+    /// For the settings: nothing is stored yet, and no switch is begun.
+    static let withoutLogin = "no-login"
+
     /// A simulated model for every demo start. Without a known name it has nothing to show.
-    static func model(arguments: [String]) -> NetworkSwitchModel? {
+    static func model(arguments: [String], downloads: DownloadModel? = nil) -> NetworkSwitchModel? {
         guard arguments.contains(where: { $0 == "--demo" || $0.hasPrefix("--demo=") }) else { return nil }
         let option = "--network="
         let name = arguments.first { $0.hasPrefix(option) }.map { String($0.dropFirst(option.count)) } ?? ""
         let demo = steps[name] ?? results[name]
         // Ten times as fast as in real use.
-        let run = (demo ?? DemoSwitch()).run { try? await Task.sleep(for: $0 / 10) }
+        let run = (demo ?? DemoSwitch(hasLogin: name != withoutLogin)).run(downloads: downloads) { try? await Task.sleep(for: $0 / 10) }
         if demo != nil { Task { await run.begin() } }
         return run.model
     }

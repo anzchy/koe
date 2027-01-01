@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     let card: CardModel
+    let network: NetworkSwitchModel
 
     var body: some View {
         TabView {
@@ -16,7 +17,7 @@ struct SettingsView: View {
                 }
             }
             Tab("录音卡", systemImage: "sensor.tag.radiowaves.forward") {
-                CardSettingsView(card: card)
+                CardSettingsView(card: card, network: network)
             }
             Tab("关于", systemImage: "info.circle") {
                 Form {

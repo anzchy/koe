@@ -33,7 +33,7 @@ public struct KoeScenes: Scene {
             CommandMenu("前往") { PageCommands(model: model, network: network) }
         }
         Settings {
-            SettingsView(card: card)
+            SettingsView(card: card, network: network)
         }
     }
 }
