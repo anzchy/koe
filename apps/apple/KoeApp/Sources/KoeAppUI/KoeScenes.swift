@@ -6,15 +6,17 @@ public struct KoeScenes: Scene {
     fileprivate static let mainWindow = "main"
     private let model: AppModel
     private let card: CardModel
+    private let network: NetworkSwitchModel
 
-    public init(model: AppModel, card: CardModel) {
+    public init(model: AppModel, card: CardModel, network: NetworkSwitchModel) {
         self.model = model
         self.card = card
+        self.network = network
     }
 
     public var body: some Scene {
         Window("koe", id: Self.mainWindow) {
-            MainView(model: model, card: card)
+            MainView(model: model, card: card, network: network)
         }
         .defaultSize(width: KoeTokens.Size.windowWidth, height: KoeTokens.Size.windowHeight)
         .windowResizability(.contentMinSize)
@@ -26,7 +28,7 @@ public struct KoeScenes: Scene {
                 DownloadCommands(downloads: model.downloads, card: card)
             }
             CommandMenu("播放") { PlaybackCommands(player: model.player) }
-            CommandMenu("前往") { PageCommands(model: model) }
+            CommandMenu("前往") { PageCommands(model: model, network: network) }
         }
         Settings {
             SettingsView(card: card)
@@ -37,11 +39,13 @@ public struct KoeScenes: Scene {
 /// Also brings the window back: it can be closed while a download goes on.
 private struct PageCommands: View {
     let model: AppModel
+    let network: NetworkSwitchModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Button("全部录音") { show(model.showLibrary) }.keyboardShortcut("1")
         Button("录音卡") { show(model.connectCard) }.keyboardShortcut("2")
+        Button("未结束的网络切换") { show(network.show) }.disabled(network.phase == .idle || network.isPresented)
     }
 
     private func show(_ page: () -> Void) {

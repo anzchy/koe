@@ -89,7 +89,7 @@ import Testing
 
     // The complete file is here; there is no transfer that could be cancelled.
     @Test func registeringAgainDoesNotOfferToCancelTheRecording() async throws {
-        let gate = Gate(isOpen: true)
+        let gate = DownloadGate(isOpen: true)
         let fixture = try await DownloadFixture(storage: FaultyRegistration.storage(RegistrationFaults(refusals: 1, gate: gate)))
         await fixture.download()
         #expect(fixture.downloads.phase == .paused(.notRegistered))
@@ -165,7 +165,7 @@ import Testing
     // MARK: Looking at an earlier run and downloading never overlap
 
     @Test func downloadWaitsUntilTheEarlierRunWasLookedAt() async throws {
-        let gate = Gate()
+        let gate = DownloadGate()
         let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
         let recovery = Task { await fixture.downloads.recover() }
         #expect(await fixture.card.wait { await gate.arrivals == 1 })
@@ -185,7 +185,7 @@ import Testing
     // The gate stays closed, so neither can have waited for the earlier run.
     @Test(arguments: [false, true])
     func waitingDownloadCanBeEnded(byQuitting quits: Bool) async throws {
-        let gate = Gate()
+        let gate = DownloadGate()
         let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
         let recovery = Task { await fixture.downloads.recover() }
         #expect(await fixture.card.wait { await gate.arrivals == 1 })
@@ -211,7 +211,7 @@ import Testing
     // `recover` is also what the page's button calls.
     @Test(arguments: [false, true])
     func earlierRunIsNotLookedAtDuringADownload(whilePaused isPaused: Bool) async throws {
-        let gate = Gate(isOpen: true)
+        let gate = DownloadGate(isOpen: true)
         let fixture = try await DownloadFixture(transfer: isPaused ? .breaks(after: 10) : .stalls(after: 10),
                                                 storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
         fixture.start()
@@ -233,7 +233,7 @@ import Testing
     }
 
     @Test func earlierRunIsLookedAtAgainAfterTheLibraryHasFailed() async throws {
-        let gate = Gate(isOpen: true)
+        let gate = DownloadGate(isOpen: true)
         let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
         await fixture.app.load()
         await fixture.app.load()
@@ -269,7 +269,7 @@ import Testing
     // The batch waits for the earlier run to be looked at, and has no library yet. Another
     // call finds the library failed. The batch goes on with the one that is opened next.
     @Test func failedLibraryDoesNotEndADownloadThatHasNoneYet() async throws {
-        let gate = Gate()
+        let gate = DownloadGate()
         let fixture = try await DownloadFixture(storage: DownloadStorage(beforeRecovery: { await gate.pass() }))
         let recovery = Task { await fixture.downloads.recover() }
         #expect(await fixture.card.wait { await gate.arrivals == 1 })

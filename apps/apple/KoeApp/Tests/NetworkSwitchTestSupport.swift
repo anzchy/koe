@@ -1,0 +1,244 @@
+import Foundation
+import KoeTransport
+@testable import KoeAppCore
+
+// Invented addresses. No test reads or changes the network of this Mac.
+extension WiFiReading {
+    static func joined(_ address: String, gateway: String?, other: Bool = false, vpn: Bool = false) -> WiFiReading {
+        WiFiReading(radio: .on, isJoined: true, address: IPv4(address), mask: IPv4("255.255.255.0"),
+                    gateways: Set([gateway].compactMap { $0.flatMap { IPv4($0) } }), hasOtherNetwork: other, hasVPN: vpn)
+    }
+
+    static let home = joined("10.1.2.3", gateway: "10.1.2.1")
+    static let office = joined("10.9.9.3", gateway: "10.9.9.1")
+    static let card = joined("192.168.0.50", gateway: nil)
+    /// A home network that uses the same range as the card.
+    static let similarHome = joined("192.168.0.20", gateway: "192.168.0.1")
+    static let off = WiFiReading(radio: .off)
+    static let notJoined = WiFiReading(radio: .on)
+    static let noAddress = WiFiReading(radio: .on, isJoined: true)
+    static let several = WiFiReading(radio: .several)
+    static let missing = WiFiReading(radio: .missing)
+}
+
+/// Holds the code under test at one place until the test lets it go on, so no test
+/// depends on real time. Cancelling the held task also lets it go on.
+actor Gate {
+    private var isClosed: Bool
+    private var held: [CheckedContinuation<Void, Never>] = []
+    private var watchers: [CheckedContinuation<Void, Never>] = []
+
+    init(closed: Bool = false) { isClosed = closed }
+
+    func close() { isClosed = true }
+
+    func open() {
+        isClosed = false
+        let waiting = held
+        held = []
+        for one in waiting { one.resume() }
+    }
+
+    func pass() async {
+        guard isClosed else { return }
+        let watching = watchers
+        watchers = []
+        for one in watching { one.resume() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { held.append($0) }
+        } onCancel: {
+            Task { await self.open() }
+        }
+    }
+
+    /// Returns once something is being held. If nothing ever arrives, the time limit of
+    /// the suite cancels the test, and this ends as well instead of hanging the run.
+    func arrival() async {
+        guard held.isEmpty else { return }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { watcher in
+                if Task.isCancelled { watcher.resume() } else { watchers.append(watcher) }
+            }
+        } onCancel: {
+            Task { await self.stopWatching() }
+        }
+    }
+
+    private func stopWatching() {
+        let watching = watchers
+        watchers = []
+        for one in watching { one.resume() }
+    }
+}
+
+/// The Wi-Fi state as the test sets it.
+actor StubNetwork: NetworkReader {
+    private var now: WiFiReading
+    private var coming: [WiFiReading] = []
+    private var flips: [WiFiReading] = []
+    private var reportsNetwork = true
+    private(set) var reads = 0
+    private(set) var pathQuestions = 0
+
+    init(_ now: WiFiReading) { self.now = now }
+
+    /// Shows each of `passing` once, then stays at `reading`.
+    func show(_ reading: WiFiReading, after passing: [WiFiReading] = []) {
+        now = reading
+        coming = passing
+        flips = []
+    }
+    /// Never settles.
+    func alternate(_ readings: [WiFiReading]) { flips = readings }
+    func report(network: Bool) { reportsNetwork = network }
+
+    func wifi() -> WiFiReading {
+        reads += 1
+        if !flips.isEmpty { return flips[reads % flips.count] }
+        return coming.isEmpty ? now : coming.removeFirst()
+    }
+
+    func systemReportsNetwork() -> Bool {
+        pathQuestions += 1
+        return reportsNetwork
+    }
+}
+
+/// The card's hotspot and the transfer. The user "joins" when it opens and the system
+/// "returns" when it closes, unless the test says otherwise.
+actor StubHotspot: CardHotspot {
+    enum Event: Equatable { case open, check, use, close }
+    struct Refused: Error {}
+
+    private let network: StubNetwork
+    private let marker: MemorySwitchMarker
+    private var joined: WiFiReading?
+    private var returned: WiFiReading?
+    private var answers: [CardCheck]
+    private var closures: [HotspotClosure]
+    private let refusesToOpen: Bool
+    private(set) var events: [Event] = []
+    /// What the marker said when the hotspot was about to open.
+    private(set) var markerAtOpening: OriginalKind?
+    let gates: [Gate]
+
+    /// The last of `answers` and `closures` is repeated.
+    init(_ network: StubNetwork, marker: MemorySwitchMarker, joined: WiFiReading? = .card, returned: WiFiReading? = .home,
+         answers: [CardCheck] = [.card], closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) {
+        self.network = network
+        self.marker = marker
+        self.joined = joined
+        self.returned = returned
+        self.answers = answers
+        self.closures = closures
+        self.refusesToOpen = refusesToOpen
+        gates = [Gate(), Gate(), Gate(), Gate()]
+    }
+
+    nonisolated func gate(_ event: Event) -> Gate {
+        switch event {
+        case .open: gates[0]
+        case .check: gates[1]
+        case .use: gates[2]
+        case .close: gates[3]
+        }
+    }
+
+    func count(_ event: Event) -> Int { events.filter { $0 == event }.count }
+    func returns(to reading: WiFiReading?) { returned = reading }
+
+    func open() async throws {
+        events.append(.open)
+        markerAtOpening = await marker.read()
+        await gate(.open).pass()
+        if refusesToOpen { throw Refused() }
+        if let joined { await network.show(joined) }
+    }
+
+    func check() async -> CardCheck {
+        events.append(.check)
+        await gate(.check).pass()
+        return answers.count > 1 ? answers.removeFirst() : answers[0]
+    }
+
+    func use() async {
+        events.append(.use)
+        await gate(.use).pass()
+    }
+
+    func close() async -> HotspotClosure {
+        events.append(.close)
+        await gate(.close).pass()
+        if let returned { await network.show(returned) }
+        return closures.count > 1 ? closures.removeFirst() : closures[0]
+    }
+}
+
+/// Remembers what was copied, without the clipboard of this Mac.
+@MainActor final class StubPasteboard: SecretPasteboard {
+    private(set) var text: String?
+    private var count = 0
+
+    func put(_ text: String) -> Int {
+        self.text = text
+        count += 1
+        return count
+    }
+    func clear(ifStill count: Int) { if count == self.count { text = nil } }
+    /// The user copies something else.
+    func replace(with text: String) { _ = put(text) }
+}
+
+enum SyntheticHotspot {
+    static let account = "SYNTHETIC-01"
+    static let name = "Synthetic-Hotspot"
+    static let phrase = "synthetic phrase"
+}
+
+@MainActor struct SwitchFixture {
+    let network: StubNetwork
+    let marker: MemorySwitchMarker
+    let pasteboard = StubPasteboard()
+    /// Every wait of the model stops here while this is closed.
+    let ticks = Gate()
+    let store: MemoryCredentialStore
+    let model: NetworkSwitchModel
+
+    init(_ now: WiFiReading = .home, marker: MemorySwitchMarker = MemorySwitchMarker(), hasLogin: Bool = true) {
+        network = StubNetwork(now)
+        self.marker = marker
+        var values: [CredentialKind: [String: CredentialValue]] = [:]
+        if hasLogin, case .success(let login) = HotspotLogin.make(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) {
+            values[.hotspot] = [SyntheticHotspot.account: login.stored]
+        }
+        store = MemoryCredentialStore(values)
+        let ticks = ticks
+        let pause: Pause = { _ in await ticks.pass() }
+        // The clipboard waits for real here, so only its own tests see it run out.
+        let login = HotspotLoginModel(store: store, pasteboard: pasteboard) { try? await Task.sleep(for: $0) }
+        model = NetworkSwitchModel(reader: network, marker: marker, login: login, pause: pause)
+    }
+
+    func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.card],
+                 closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) -> StubHotspot {
+        StubHotspot(network, marker: marker, joined: joined, returned: returned, answers: answers, closures: closures,
+                    refusesToOpen: refusesToOpen)
+    }
+
+    /// Up to the question whether to switch.
+    func offer(_ hotspot: StubHotspot) async {
+        model.offer(hotspot, account: SyntheticHotspot.account)
+        await model.settle()
+    }
+
+    /// The whole way, without stopping.
+    func run(_ hotspot: StubHotspot) async {
+        await offer(hotspot)
+        model.start()
+        await model.settle()
+    }
+
+    var report: SwitchReport? {
+        if case .finished(let report) = model.phase { report } else { nil }
+    }
+}
