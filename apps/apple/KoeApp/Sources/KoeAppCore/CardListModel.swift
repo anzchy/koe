@@ -44,10 +44,13 @@ public struct CardChoice: Equatable, Sendable {
     public private(set) var recordings: [CardRecording] = []
 
     private var reader: (any CardListReader)?
+    /// A download uses the connection: the list can be seen, but not read or chosen from.
+    public private(set) var isLocked = false
     /// Kept while nothing can be selected, for example during a refresh.
     private var picked: Set<CardRecording.ID> = []
     @ObservationIgnored private var snapshot: ListSnapshot?
-    @ObservationIgnored private let copies: (any CardCopySource)?
+    /// Not private, so that tests can see what was handed over.
+    @ObservationIgnored let copies: (any CardCopySource)?
     @ObservationIgnored private let now: @Sendable () -> Date
     /// Changes with every step, so that the result of an older one is recognized.
     @ObservationIgnored private var step = 0
@@ -66,12 +69,16 @@ public struct CardChoice: Equatable, Sendable {
         self.reader = reader
     }
 
+    /// Called when a download has taken over what was chosen here.
+    func lock() { isLocked = true }
+
     /// Forgets the card, its recordings and the selection at once.
     func end() {
         step += 1
         work?.cancel()
         work = nil
         reader = nil
+        isLocked = false
         snapshot = nil
         picked = []
         show([])
@@ -81,7 +88,7 @@ public struct CardChoice: Equatable, Sendable {
 
     // MARK: Reading
 
-    public var canRefresh: Bool { reader != nil && state != .reading }
+    public var canRefresh: Bool { reader != nil && state != .reading && !isLocked }
 
     /// Reads the list of a newly connected card. Called when its page appears.
     public func load() {
@@ -89,14 +96,14 @@ public struct CardChoice: Equatable, Sendable {
     }
 
     public func refresh() {
-        guard let reader, state != .reading else { return }
+        guard let reader, canRefresh else { return }
         state = .reading
         start { await self.read(reader, $0) }
     }
 
     /// Asks the library again, without reading the card.
     public func checkLibrary() {
-        guard snapshot != nil, state != .reading else { return }
+        guard snapshot != nil, canRefresh else { return }
         start { await self.checkLibrary($0) }
     }
 
@@ -170,10 +177,14 @@ public struct CardChoice: Equatable, Sendable {
 
     // MARK: Selecting
 
-    private var canSelect: Bool { state == .complete && library == .known }
+    private var canSelect: Bool { state == .complete && library == .known && !isLocked }
 
     public func canPick(_ recording: CardRecording) -> Bool {
-        canSelect && !recording.isTooLarge && (recording.copy == .notDownloaded || recording.copy == .fileMissing)
+        guard canSelect, !recording.isTooLarge else { return false }
+        switch recording.copy {
+        case .notDownloaded, .interrupted, .fileMissing: return true
+        case .inLibrary, .needsCheck, .unsettled, nil: return false
+        }
     }
 
     public var selection: Set<CardRecording.ID> {
@@ -184,7 +195,7 @@ public struct CardChoice: Equatable, Sendable {
         }
     }
 
-    private var new: [CardRecording] { recordings.filter { $0.copy == .notDownloaded && canPick($0) } }
+    private var new: [CardRecording] { recordings.filter { $0.copy != .fileMissing && canPick($0) } }
     public var newCount: Int { new.count }
 
     /// Adds every recording that was not downloaded to the selection.

@@ -16,10 +16,11 @@ struct SidebarView: View {
                     .tag(AppPage.library)
             }
             Section("录音卡") {
-                Label(card.connectedCard?.name ?? card.phase.status, systemImage: "sensor.tag.radiowaves.forward")
-                    .badge(card.connectedCard == nil ? nil : Text(card.phase.status))
+                let status = DownloadText().badge(model.downloads.phase) ?? card.phase.status
+                Label(card.connectedCard?.name ?? status, systemImage: "sensor.tag.radiowaves.forward")
+                    .badge(card.connectedCard == nil ? nil : Text(status))
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("录音卡，" + (card.connectedCard.map { $0.name + "，" } ?? "") + card.phase.status)
+                    .accessibilityLabel("录音卡，" + (card.connectedCard.map { $0.name + "，" } ?? "") + status)
                     .tag(AppPage.card)
             }
         }

@@ -11,6 +11,13 @@ public enum CardCopy: String, CaseIterable, Sendable {
     case needsCheck
     /// An earlier download was not settled; there may be a complete file.
     case unsettled
+    /// An earlier download ended without a file. It can be downloaded from the start.
+    case interrupted
+}
+
+extension RecordingEntry {
+    /// Name, time and size, without the place in the list.
+    var recordingID: CardRecording.ID { CardRecording.ID(name: originalName, time: recordedTime, byteCount: byteCount) }
 }
 
 /// A recording time that cannot be right. It is only hinted at: koe never sets the
@@ -56,7 +63,7 @@ public struct CardRecording: Identifiable, Equatable, Sendable {
                           byteCount: Int64(clamping: entry.byteCount), file: .present)
     }
 
-    public var id: ID { ID(name: entry.originalName, time: entry.recordedTime, byteCount: entry.byteCount) }
+    public var id: ID { entry.recordingID }
     public var isTooLarge: Bool { entry.byteCount > ReceiveLimits.maximumFileBytes }
 }
 

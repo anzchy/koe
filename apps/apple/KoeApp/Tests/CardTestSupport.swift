@@ -1,4 +1,5 @@
 import Foundation
+import KoeSession
 @testable import KoeAppCore
 
 // Obviously synthetic material. No real Bluetooth or keychain is used by any test.
@@ -18,10 +19,11 @@ enum Synthetic {
     let model: CardModel
 
     init(cards: [DemoCard] = [Synthetic.card], store: MemoryCredentialStore = MemoryCredentialStore(),
-         withTransport: Bool = true, library: (any CardCopySource)? = nil) async {
+         withTransport: Bool = true, library: (any CardCopySource)? = nil,
+         candidates: any CandidateInventory = SuppliedCandidateInventory()) async {
         radio = DemoRadio(cards: cards)
         self.store = store
-        model = CardModel(radio: radio, store: store, library: library)
+        model = CardModel(radio: radio, store: store, library: library, candidates: candidates)
         model.load()
         await model.settle()
         if withTransport, model.transport == .missing {

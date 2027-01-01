@@ -30,9 +30,12 @@ struct NearbyCardList: View {
 /// Scanning, pairing and the connection of one card.
 struct CardView: View {
     let card: CardModel
+    let downloads: DownloadModel
 
     var body: some View {
-        content
+        Group {
+            if downloads.phase == .idle { content } else { DownloadPanel(downloads: downloads) }
+        }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear(perform: card.load)
             .onChange(of: card.phase) {
@@ -61,7 +64,7 @@ struct CardView: View {
             case .connecting:
                 CardPanel(title: "正在连接 \(name)", note: "正在连接并验证密钥。", isBusy: true, card: card) { cancel }
             case .connected(let connected):
-                CardListPanel(card: card, connected: connected)
+                CardListPanel(card: card, connected: connected, downloads: downloads)
             case .problem(let problem):
                 CardPanel(title: problem.title, note: problem.note, isProblem: true, card: card) {
                     CardProblemButtons(card: card, problem: problem)
@@ -105,6 +108,7 @@ struct CardProblemButtons: View {
         Button(problem.button, action: act)
             .buttonStyle(KoePrimaryButtonStyle())
             .keyboardShortcut(.defaultAction)
+            .disabled(!card.canPerform(problem.action))
         if settings != nil { Button("重新扫描") { card.perform(.scanAgain) } }
     }
 

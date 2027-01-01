@@ -43,6 +43,25 @@ struct DemoRecordings: Sendable {
         }
     }
 
+    /// What the card sends, by original name. The sizes have to match the list.
+    var files: [String: Data] = [:]
+
+    /// A file as the card sends it: its size, pieces that say where they end, and the end.
+    /// With a limit it stops after that many bytes.
+    static func packets(_ content: Data, upTo limit: Int? = nil) throws -> [Data] {
+        let size = Data(bytes(UInt32(content.count))), last = min(content.count, limit ?? content.count)
+        var packets = [try Frame(command: 0x0245, body: size).encoded()]
+        var start = 0
+        while start < last {
+            let end = min(start + 4_096, last)
+            let body = Data(bytes(UInt32(end))) + content.dropFirst(start).prefix(end - start)
+            packets.append(try Frame(command: 0x0345, body: body).encoded())
+            start = end
+        }
+        if limit == nil { packets.append(try Frame(command: 0x0445, body: size).encoded()) }
+        return packets
+    }
+
     private static func bytes(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) } }
     private static func number(_ bytes: [UInt8], at index: Int) -> Int { Int(bytes[index]) | Int(bytes[index + 1]) << 8 }
 }
