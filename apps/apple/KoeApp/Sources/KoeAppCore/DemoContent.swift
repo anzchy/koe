@@ -8,7 +8,7 @@ enum DemoContent {
     static let marker = "koe-demo-content-synthetic-only"
 
     static let problems: [String: LibraryProblem] = [
-        "missing": .missing, "replaced": .replaced, "damaged": .damaged, "in-use": .inUse, "no-access": .noAccess,
+        "missing": .missing, "incomplete": .incomplete, "replaced": .replaced, "damaged": .damaged, "in-use": .inUse, "no-access": .noAccess,
         "newer-app": .needsNewerApp, "unknown-place": .placeUnknown, "unfinished": .unfinishedCreation
     ]
 

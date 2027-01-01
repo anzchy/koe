@@ -23,32 +23,46 @@ protocol LibrarySource: Sendable {
 /// library is opened at the first use and then shared.
 ///
 /// Library-level failures are thrown as `LibraryProblem` and close the library,
-/// so the next use opens the same library again from the start.
+/// so the next use opens the same library again from the start. Closing and
+/// finding the reason is one shared step: nobody opens the library during it.
 public actor LibraryAccess: LibrarySource {
     private let place: LibraryPlace
     private var opened: KoeLibrary?
     private var opening: Task<KoeLibrary, any Error>?
+    private var releasing: Task<LibraryProblem, Never>?
     private var isClosed = false
 
     public init(place: LibraryPlace) { self.place = place }
 
     /// The shared open library, for downloading and playback. Callers must not close it.
+    /// Throws once `close` has begun, also when the opening started before it.
     public func library() async throws -> KoeLibrary {
-        guard !isClosed else { throw LibraryProblem.noAccess }
-        if let opened { return opened }
-        let task: Task<KoeLibrary, any Error>
-        if let opening { task = opening } else {
-            let place = place
-            task = Task.detached { try await Self.open(place) }
-            opening = task
-        }
-        do {
-            let library = try await task.value
-            if opening == task { opening = nil; opened = library }
-            return library
-        } catch {
-            if opening == task { opening = nil }
-            throw error
+        while true {
+            await waitForRelease()
+            guard !isClosed else { throw LibraryProblem.noAccess }
+            if let opened { return opened }
+            let task: Task<KoeLibrary, any Error>
+            if let opening {
+                task = opening
+                await place.duringStep?(.waiting)
+            } else {
+                let place = place
+                task = Task.detached {
+                    let library = try await Self.open(place)
+                    await place.duringStep?(.opened)
+                    return library
+                }
+                opening = task
+            }
+            do {
+                let library = try await task.value
+                if opening == task { opening = nil; opened = library }
+                // Meanwhile the app may have quit, or the library may have failed
+                // for another call and been closed. The next round decides.
+            } catch {
+                if opening == task { opening = nil }
+                throw error
+            }
         }
     }
 
@@ -85,20 +99,55 @@ public actor LibraryAccess: LibrarySource {
         opened = nil
         opening = nil
         await library?.close()
-        if let task, let late = try? await task.value { await late.close() }
+        if let task {
+            await place.duringStep?(.waiting)
+            if let late = try? await task.value { await late.close() }
+        }
+        await waitForRelease()
     }
 
-    private func use<Value: Sendable>(_ body: @Sendable (KoeLibrary) async throws -> Value) async throws -> Value {
-        let library = try await self.library()
-        do {
-            return try await body(library)
-        } catch let issue as StoreIssue {
-            // These concern one request; the library itself is fine.
-            if [StoreIssue.notFound, .invalidRequest, .operationConflict].contains(issue) { throw issue }
-            // Release it first: the check below needs the library for itself.
-            if opened === library { opened = nil }
+    /// Internal for tests.
+    func use<Value: Sendable>(_ body: @Sendable (KoeLibrary) async throws -> Value) async throws -> Value {
+        while true {
+            let library = try await self.library()
+            do {
+                return try await body(library)
+            } catch let issue as StoreIssue {
+                // These concern one request; the library itself is fine. A conflict
+                // is not among them: reading and changing a title only meet one
+                // when the library's own feature list does not match.
+                if [StoreIssue.notFound, .invalidRequest].contains(issue) { throw issue }
+                // Another call released this library meanwhile, so the failure says
+                // nothing about its state. Use the newly opened one. This ends: each
+                // round needs another call to have failed, and after `close` the
+                // line above throws.
+                if opened !== library { continue }
+                throw await release(library, after: issue)
+            }
+        }
+    }
+
+    /// Closes the failed library, then finds out why. The check takes the library
+    /// for itself, so until it is over `library()` and `close()` wait.
+    private func release(_ library: KoeLibrary, after issue: StoreIssue) async -> LibraryProblem {
+        opened = nil
+        let place = place
+        let task: Task<LibraryProblem, Never> = Task.detached {
             await library.close()
-            throw await Self.problem(issue, at: library.root)
+            await place.duringStep?(.closed)
+            return await Self.problem(issue, at: library.root)
+        }
+        releasing = task
+        let problem = await task.value
+        if releasing == task { releasing = nil }
+        return problem
+    }
+
+    private func waitForRelease() async {
+        while let task = releasing {
+            await place.duringStep?(.waiting)
+            _ = await task.value
+            if releasing == task { releasing = nil }
         }
     }
 
@@ -138,7 +187,7 @@ public actor LibraryAccess: LibrarySource {
     private static func finishCreation(_ root: ManagedLibraryRoot) async throws -> KoeLibrary {
         if try exists(root.location) {
             do { return try await openExisting(root) }
-            catch LibraryProblem.missing, LibraryProblem.replaced { throw LibraryProblem.unfinishedCreation }
+            catch LibraryProblem.missing, LibraryProblem.incomplete, LibraryProblem.replaced { throw LibraryProblem.unfinishedCreation }
         }
         do {
             try FileManager.default.createDirectory(at: root.location.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -154,23 +203,28 @@ public actor LibraryAccess: LibrarySource {
     }
 
     /// The library must be closed: a closer look takes it for a moment.
+    /// An unsupported version is looked at too: an emptied database has version 0.
     private static func problem(_ error: any Error, at root: ManagedLibraryRoot) async -> LibraryProblem {
         switch error as? StoreIssue {
-        case .rootMissing: return .missing
+        case .rootMissing: return absence(at: root)
         case .rootIdentityMismatch, .linkedObject: return .replaced
         case .writerBusy: return .inUse
-        case .unsupportedVersion: return .needsNewerApp
         case .closed: return .noAccess
         default: break
         }
         switch await LibraryRecovery.inspect(root).condition {
-        case .missing: return .missing
+        case .missing: return absence(at: root)
         case .identityMismatch: return .replaced
         case .damaged: return .damaged
         case .futureVersion, .unrecognizedSchema: return .needsNewerApp
         case .inUse: return .inUse
         case .ready, .upgradeAvailable, .interruptedWrite, .unavailable: return .noAccess
         }
+    }
+
+    /// KoeKit reports a missing folder and a missing file inside it alike.
+    private static func absence(at root: ManagedLibraryRoot) -> LibraryProblem {
+        (try? exists(root.location)) == true ? .incomplete : .missing
     }
 
     /// Only a definite "nothing there" counts as absent.

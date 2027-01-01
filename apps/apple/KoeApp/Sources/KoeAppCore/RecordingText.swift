@@ -55,8 +55,10 @@ public struct RecordingText: Sendable {
         return minutes > 0 ? "\(minutes)分钟" : "\(seconds)秒"
     }
 
+    /// Only an empty file is "0 KB".
     private func size(_ bytes: Int64) -> String {
-        bytes < 1_000_000 ? "\((bytes + 500) / 1_000) KB" : String(format: "%.1f MB", Double(bytes) / 1_000_000)
+        guard bytes < 1_000_000 else { return String(format: "%.1f MB", Double(bytes) / 1_000_000) }
+        return "\(bytes > 0 ? max(1, (bytes + 500) / 1_000) : 0) KB"
     }
 
     private func moment(_ recording: Recording) -> String {

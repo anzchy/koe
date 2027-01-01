@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import KoeStore
 import os
@@ -104,6 +105,19 @@ import Testing
         await access.close()
     }
 
+    // Someone put another library where the first one should have been made.
+    @Test func otherLibraryAtAnUnconfirmedPlaceIsNotCalledEmpty() async throws {
+        let folder = try TestFolder(), other = try TestFolder()
+        _ = try await initialize(other)
+        let root = try ManagedLibraryRoot(location: folder.place.directory, libraryID: LibraryID())
+        try folder.record.save(LibraryRecord(root: root, isCreated: false), replacing: false)
+        try FileManager.default.moveItem(at: other.place.directory, to: folder.place.directory)
+        let before = try folder.contents()
+        #expect(await problem(LibraryAccess(place: folder.place)) == .unfinishedCreation)
+        #expect(try folder.contents() == before)
+        #expect(LibraryProblem.unfinishedCreation.advice.contains("请先在访达中确认里面没有录音"))
+    }
+
     // MARK: After the first start, only the original library is opened
 
     @Test func missingLibraryIsNeverReplacedByAnEmptyOne() async throws {
@@ -152,6 +166,15 @@ import Testing
         #expect(!folder.exists(folder.place.directory))
     }
 
+    @Test func locationLinkedToAMissingFileIsNotTakenForAnotherProgram() async throws {
+        let folder = try TestFolder(), link = folder.place.recordFile
+        try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder.url.appending(path: "gone.json"))
+        let before = try folder.contents()
+        #expect(await problem(LibraryAccess(place: folder.place)) == .placeUnknown)
+        #expect(try folder.contents() == before)
+    }
+
     @Test func aSavedLocationIsNeverOverwrittenByASecondFirstStart() throws {
         let folder = try TestFolder()
         let root = try ManagedLibraryRoot(location: folder.place.directory, libraryID: LibraryID())
@@ -172,13 +195,37 @@ import Testing
         #expect(await problem(LibraryAccess(place: folder.place)) == .replaced)
     }
 
-    @Test func damagedLibraryIsNotAnEmptyOne() async throws {
+    // No bytes at all is where an interrupted restore can stop.
+    @Test(arguments: [Data(repeating: 0x5A, count: 8_192), Data()])
+    func damagedLibraryIsNotAnEmptyOne(bytes: Data) async throws {
         let folder = try TestFolder(), made = try await initialize(folder)
-        let garbage = Data(repeating: 0x5A, count: 8_192)
-        try garbage.write(to: folder.database) // same file, other bytes
+        try folder.overwriteDatabase(bytes)
         #expect(await problem(LibraryAccess(place: folder.place)) == .damaged)
-        #expect(try Data(contentsOf: folder.database) == garbage)
+        #expect(try Data(contentsOf: folder.database) == bytes)
         #expect(folder.exists(made.file))
+    }
+
+    @Test func libraryMadeByANewerAppIsNotCalledDamaged() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder)
+        // SQLite keeps user_version in bytes 60 to 63, highest byte first.
+        try folder.overwriteDatabase(Data([0, 0, 0, 2]), at: 60, keepingRest: true)
+        let before = try Data(contentsOf: folder.database)
+        #expect(await problem(LibraryAccess(place: folder.place)) == .needsNewerApp)
+        #expect(try Data(contentsOf: folder.database) == before)
+        #expect(folder.exists(made.file))
+    }
+
+    @Test(arguments: ["library.sqlite", "library-id.json"])
+    func folderLackingAFileIsNotCalledMissing(name: String) async throws {
+        let folder = try TestFolder(), made = try await initialize(folder)
+        let file = folder.place.directory.appending(path: "state/" + name), away = folder.url.appending(path: name)
+        try FileManager.default.moveItem(at: file, to: away)
+        let before = try folder.contents(), access = LibraryAccess(place: folder.place)
+        #expect(await problem(access) == .incomplete)
+        #expect(try folder.contents() == before)
+        try FileManager.default.moveItem(at: away, to: file)
+        #expect(try await access.recordings().map(\.id) == [made.recording])
+        await access.close()
     }
 
     @Test func libraryOpenElsewhereIsReportedUntilItIsClosed() async throws {
@@ -211,6 +258,172 @@ import Testing
         #expect(!folder.exists(folder.place.directory))
         try FileManager.default.moveItem(at: away, to: folder.place.directory)
         #expect(try await access.recordings().map(\.id) == [made.recording])
+        await access.close()
+    }
+
+    // MARK: Failure and quitting while other calls are running
+
+    /// Stops the access at one step: by default after it closed a failed library
+    /// and before it looks for the reason. Nothing here depends on timing.
+    private struct StepWindow {
+        let place: LibraryPlace
+        private let entered: AsyncStream<Void>, enter: AsyncStream<Void>.Continuation
+        private let passed: AsyncStream<Void>, pass: AsyncStream<Void>.Continuation
+        private let noticed: AsyncStream<Void>, notice: AsyncStream<Void>.Continuation
+
+        init(_ place: LibraryPlace, holding held: LibraryStep = .closed) {
+            (entered, enter) = AsyncStream<Void>.makeStream()
+            (passed, pass) = AsyncStream<Void>.makeStream()
+            (noticed, notice) = AsyncStream<Void>.makeStream()
+            var place = place
+            place.duringStep = { [enter, passed, notice] step in
+                if step == .waiting { notice.finish() }
+                guard step == held else { return }
+                enter.finish()
+                for await _ in passed {}
+            }
+            self.place = place
+        }
+
+        func waitUntilOpen() async { for await _ in entered {} }
+        /// Runs a call during the window. Returns once the call waits for the
+        /// window to end or, when it wrongly does not wait, has finished.
+        func start<Value: Sendable>(_ call: @escaping @Sendable () async throws -> Value) async -> Task<Value, any Error> {
+            let task = Task { [notice] in
+                defer { notice.finish() }
+                return try await call()
+            }
+            for await _ in noticed {}
+            return task
+        }
+        func end() { pass.finish() }
+    }
+
+    // The check for the reason needs the library for itself. Opening it at that
+    // moment would be reported as another program using it.
+    @Test func callDuringTheCheckWaitsAndIsNotTakenForAnotherProgram() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder), window = StepWindow(folder.place)
+        let original = try Data(contentsOf: folder.database), access = LibraryAccess(place: window.place)
+        _ = try await access.library()
+        try folder.overwriteDatabase(Data(repeating: 0x5A, count: 8_192))
+        let failing = Task { await problem(access) }
+        await window.waitUntilOpen()
+        try folder.overwriteDatabase(original) // so that the second call could open it
+        let second = await window.start { try await access.recordings().map(\.id) }
+        window.end()
+        #expect(await failing.value == .noAccess) // the check finds it healthy again
+        #expect(try await second.value == [made.recording])
+        await access.close()
+    }
+
+    @Test func callStillHoldingTheReleasedLibraryContinuesWithTheNewOne() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder), access = LibraryAccess(place: folder.place)
+        let original = try Data(contentsOf: folder.database)
+        let (held, hold) = AsyncStream<Void>.makeStream(), (resumed, resume) = AsyncStream<Void>.makeStream()
+        let slow = Task {
+            try await access.use { library in
+                hold.finish()
+                for await _ in resumed {}
+                return try await library.recordings().map(\.id.rawValue.uuidString)
+            }
+        }
+        for await _ in held {}
+        try folder.overwriteDatabase(Data(repeating: 0x5A, count: 8_192))
+        #expect(await problem(access) == .damaged)
+        try folder.overwriteDatabase(original)
+        resume.finish()
+        #expect(try await slow.value == [made.recording])
+        await access.close()
+    }
+
+    @Test func quittingWaitsForTheCheck() async throws {
+        let folder = try TestFolder(), window = StepWindow(folder.place), access = LibraryAccess(place: window.place)
+        _ = try await initialize(folder)
+        _ = try await access.library()
+        try folder.overwriteDatabase(Data(repeating: 0x5A, count: 8_192))
+        let failing = Task { await problem(access) }
+        await window.waitUntilOpen()
+        let hasClosed = OSAllocatedUnfairLock(initialState: false)
+        let closing = await window.start { await access.close(); hasClosed.withLock { $0 = true } }
+        #expect(!hasClosed.withLock { $0 })
+        window.end()
+        try await closing.value
+        #expect(await failing.value == .damaged)
+        #expect(await problem(access) == .noAccess)
+    }
+
+    @Test func quittingWhileOpeningNeverHandsOutTheLibrary() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder)
+        let window = StepWindow(folder.place, holding: .opened), access = LibraryAccess(place: window.place)
+        let caller = Task { try await access.library() }
+        await window.waitUntilOpen()
+        let closing = await window.start { await access.close() }
+        window.end()
+        await #expect(throws: LibraryProblem.noAccess) { _ = try await caller.value }
+        try await closing.value
+        let next = LibraryAccess(place: folder.place) // the late library was closed too
+        #expect(try await next.recordings().map(\.id) == [made.recording])
+        await next.close()
+    }
+
+    // Two calls wait for the same opening. Before the second one goes on, the
+    // library has already failed for someone else and was closed.
+    @Test func callWaitingForTheOpeningNeverGetsAReleasedLibrary() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder)
+        let original = try Data(contentsOf: folder.database)
+        let (entered, enter) = AsyncStream<Void>.makeStream(), (joined, join) = AsyncStream<Void>.makeStream()
+        let (resumed, resume) = AsyncStream<Void>.makeStream()
+        var place = folder.place
+        place.duringStep = { step in
+            switch step {
+            case .opened:
+                enter.finish()
+                for await _ in joined {}
+            case .waiting:
+                join.finish()
+                for await _ in resumed {}
+            case .closed: break
+            }
+        }
+        let access = LibraryAccess(place: place)
+        let first = Task { try await access.library() }
+        for await _ in entered {}
+        let second = Task { try await access.library() }
+        let released = try await first.value
+        try folder.overwriteDatabase(Data(repeating: 0x5A, count: 8_192))
+        #expect(await problem(access) == .damaged)
+        try folder.overwriteDatabase(original)
+        resume.finish()
+        let current = try await second.value
+        #expect(current !== released)
+        #expect(try await current.recordings().map(\.id.rawValue.uuidString) == [made.recording])
+        await access.close()
+    }
+
+    // KoeStore reports entries of its feature list that do not match as a
+    // conflict. That concerns the whole library, not the one request.
+    @Test func conflictInsideTheLibraryIsNotTakenForAFailedRequest() async throws {
+        let folder = try TestFolder(), made = try await initialize(folder), access = LibraryAccess(place: folder.place)
+        let library = try await access.library()
+        try await RetentionObservationStore(library: library).prepare() // writes the list, as a download does
+        let original = try Data(contentsOf: folder.database)
+        let checksum = Data(SHA256.hash(data: Data("c1.initial.v1".utf8)).map { String(format: "%02x", $0) }.joined().utf8)
+        var changed = original, found = 0
+        while let range = changed.range(of: checksum) {
+            changed.replaceSubrange(range, with: Data(repeating: 0x30, count: checksum.count))
+            found += 1
+        }
+        #expect(found > 0)
+        // Bytes 24 to 27 count the changes. SQLite keeps old pages unless they differ.
+        changed[27] &+= 1
+        try folder.overwriteDatabase(changed)
+        await #expect(throws: StoreIssue.operationConflict) { _ = try await library.recordings() }
+
+        #expect(await problem(access) == .needsNewerApp)
+        #expect(try Data(contentsOf: folder.database) == changed)
+        try folder.overwriteDatabase(original)
+        #expect(try await access.recordings().map(\.id) == [made.recording])
+        #expect(try await access.library() !== library)
         await access.close()
     }
 

@@ -30,6 +30,11 @@ import Testing
         #expect(text.subtitle(recording(time: "", seconds: nil)) == "时间未知 · 9.1 MB")
     }
 
+    @Test(arguments: [(0, "0 KB"), (1, "1 KB"), (499, "1 KB"), (1_499, "1 KB"), (1_500, "2 KB")] as [(Int64, String)])
+    func onlyAnEmptyFileHasNoSize(bytes: Int64, expected: String) {
+        #expect(text.subtitle(recording(seconds: nil, bytes: bytes)) == "12月23日 17:30 · " + expected)
+    }
+
     @Test func fileStatesAreNamedInTheRowAndExplainedInTheDetail() {
         #expect(text.subtitle(recording(file: .missing)) == "12月23日 17:30 · 文件缺失")
         #expect(text.subtitle(recording(file: .needsReview)) == "12月23日 17:30 · 待核对")
