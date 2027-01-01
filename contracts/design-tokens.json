@@ -21,7 +21,7 @@
     "progress.text": {"light": "#1B62D6", "dark": "#58A6FF"}
   },
   "spacing": {"xxs": 2, "xs": 4, "tight": 6, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 32},
-  "opacity": {"badge.fill": 0.14, "pressed": 0.8},
+  "opacity": {"badge.fill": 0.14, "disabled": 0.48, "pressed": 0.8},
   "macOS": {
     "radius": {"small": 6, "control": 8, "card": 10, "row": 12, "panel": 20},
     "font": {

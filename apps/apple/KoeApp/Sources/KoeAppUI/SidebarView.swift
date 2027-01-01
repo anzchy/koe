@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SidebarView: View {
     let model: AppModel
+    let card: CardModel
 
     var body: some View {
         List(selection: page) {
@@ -14,8 +15,10 @@ struct SidebarView: View {
                     .tag(AppPage.library)
             }
             Section("录音卡") {
-                Label("未连接", systemImage: "sensor.tag.radiowaves.forward")
-                    .accessibilityLabel("录音卡，未连接")
+                Label(card.connectedCard?.name ?? card.phase.status, systemImage: "sensor.tag.radiowaves.forward")
+                    .badge(card.connectedCard == nil ? nil : Text(card.phase.status))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("录音卡，" + (card.connectedCard.map { $0.name + "，" } ?? "") + card.phase.status)
                     .tag(AppPage.card)
             }
         }
