@@ -4,7 +4,7 @@ import Testing
 @testable import KoeAppCore
 @testable import KoeAppUI
 
-@MainActor @Suite struct NetworkSwitchModelTests {
+@MainActor @Suite(.timeLimit(.minutes(1))) struct NetworkSwitchModelTests {
     // MARK: The whole way
 
     @Test func switchRunsInOrderAndReportsEachResultSeparately() async {

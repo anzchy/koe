@@ -51,10 +51,23 @@ actor Gate {
         }
     }
 
-    /// Returns once something is being held.
+    /// Returns once something is being held. If nothing ever arrives, the time limit of
+    /// the suite cancels the test, and this ends as well instead of hanging the run.
     func arrival() async {
         guard held.isEmpty else { return }
-        await withCheckedContinuation { watchers.append($0) }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { watcher in
+                if Task.isCancelled { watcher.resume() } else { watchers.append(watcher) }
+            }
+        } onCancel: {
+            Task { await self.stopWatching() }
+        }
+    }
+
+    private func stopWatching() {
+        let watching = watchers
+        watchers = []
+        for one in watching { one.resume() }
     }
 }
 

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import KoeAppCore
 
-@MainActor @Suite struct HotspotLoginTests {
+@MainActor @Suite(.timeLimit(.minutes(1))) struct HotspotLoginTests {
     private let store = MemoryCredentialStore()
     private let pasteboard = StubPasteboard()
     private let wait = Gate(closed: true)
