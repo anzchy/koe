@@ -176,6 +176,8 @@ else
   else
     shared_exit=$?
     failed=1
+    # Diagnosis only, never merged: the compiler errors, crashes and failed test names.
+    grep -nE 'error:|signal|[Cc]rash|recorded an issue|Stack dump|^[0-9]+\.' "$scratch/command.log" | sed "s#$scratch##g" | cut -c1-400 | head -40 || :
     # Snapshot this failed command before CLI reuses command.log. The helper
     # emits only existing bounded diagnostics; its failure cannot replace ours.
     # Companion closed projection, while this exact failed command.log still
