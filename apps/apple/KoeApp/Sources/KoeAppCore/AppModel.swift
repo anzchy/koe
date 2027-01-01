@@ -4,23 +4,55 @@ import Observation
 @MainActor @Observable public final class AppModel {
     public var page: AppPage
     public let library: LibraryModel
+    /// The app's only player.
+    public let player: PlayerModel
     public let isDemo: Bool
     private var settingsRequested: Bool
+    /// Demo mode only: play as soon as the chosen recording is shown.
+    private var playsFirstSelection = false
 
     /// Opens nothing yet; the library is opened when its page first loads.
     public convenience init(arguments: [String], place: LibraryPlace) {
-        self.init(.from(arguments: arguments), library: Self.library(arguments: arguments, place: place))
+        #if DEBUG
+        if let demo = DemoContent.library(arguments: arguments) {
+            let first = DemoContent.playback(arguments: arguments)
+            let player = PlayerModel(files: { DemoContent.file(of: $0) }, engine: DemoPlaybackEngine(), controls: nil,
+                                     positions: first.map { [$0.selection: $0.position] } ?? [:])
+            self.init(.from(arguments: arguments), library: demo, player: player)
+            self.library.selection = first?.selection
+            playsFirstSelection = first?.plays ?? false
+            return
+        }
+        #endif
+        self.init(.from(arguments: arguments), library: LibraryAccess(place: place), controls: SystemMediaControls())
     }
 
-    init(_ start: AppStart, library: any LibrarySource) {
+    convenience init(_ start: AppStart, library: any LibrarySource, engine: any PlaybackEngine = AudioFileEngine(),
+                     controls: (any MediaControls)? = nil) {
+        // The library names the file; the app never builds such a path itself.
+        let player = PlayerModel(files: { try await library.revealTarget(for: $0) }, engine: engine, controls: controls)
+        self.init(start, library: library, player: player)
+    }
+
+    private init(_ start: AppStart, library: any LibrarySource, player: PlayerModel) {
         page = start.page
         self.library = LibraryModel(library)
+        self.player = player
         isDemo = start.isDemo
         settingsRequested = start.opensSettings
     }
 
     public func connectCard() { page = .card }
     public func showLibrary() { page = .library }
+
+    /// Called for every change of the selected recording, also of its title or file.
+    public func selectionChanged() {
+        player.show(library.selectedRecording)
+        if playsFirstSelection, library.selectedRecording != nil {
+            playsFirstSelection = false
+            player.play()
+        }
+    }
 
     /// True once, when the app was started to show its settings.
     public func takeSettingsRequest() -> Bool {
@@ -31,13 +63,7 @@ import Observation
     /// Called once when quitting. The order matters: first end the download
     /// queue, then close the library it writes to. There is no queue yet.
     public func close() async {
+        player.close()
         await library.close()
-    }
-
-    private static func library(arguments: [String], place: LibraryPlace) -> any LibrarySource {
-        #if DEBUG
-        if let demo = DemoContent.library(arguments: arguments) { return demo }
-        #endif
-        return LibraryAccess(place: place)
     }
 }

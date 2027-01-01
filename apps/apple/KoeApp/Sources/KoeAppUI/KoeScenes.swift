@@ -19,6 +19,7 @@ public struct KoeScenes: Scene {
         .windowResizability(.contentMinSize)
         .commands {
             CommandMenu("录音库") { LibraryCommands(library: model.library) }
+            CommandMenu("播放") { PlaybackCommands(player: model.player) }
             CommandMenu("前往") {
                 Button("全部录音", action: model.showLibrary).keyboardShortcut("1")
                 Button("录音卡", action: model.connectCard).keyboardShortcut("2")
