@@ -166,10 +166,6 @@ else
   fi
   # Fresh report directories prevent accepting stale or convenient receipts.
   mkdir "$scratch/shared-xunit" "$scratch/cli-xunit"
-  bash "$ci_dir/clock_patterns.sh" 2>&1 || :
-  for again in 1 2; do
-    if run_captured "shared-macos-tests-again-$again" "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}"; then echo "AGAIN $again fine"; else python3 "$ci_dir/crash_diagnosis.py" "$scratch/command.log" 2>&1 | head -120 || :; fi
-  done
   if run_captured shared-macos-tests "${clean_env[@]}" swift test --package-path apps/apple/KoeKit "${common[@]}" --xunit-output "$scratch/shared-xunit/execution.xml"; then
     if [[ $store_required == true ]]; then
       if ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/shared-xunit/execution.xml" --domain KoeStoreTests --domain KoeKitTests; then
@@ -180,9 +176,6 @@ else
   else
     shared_exit=$?
     failed=1
-    # Diagnosis only, never merged: the compiler errors, crashes and failed test names.
-    python3 "$ci_dir/crash_diagnosis.py" "$scratch/command.log" 2>&1 | head -220 || :
-    exit 1
     # Snapshot this failed command before CLI reuses command.log. The helper
     # emits only existing bounded diagnostics; its failure cannot replace ours.
     # Companion closed projection, while this exact failed command.log still

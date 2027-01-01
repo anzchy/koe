@@ -141,6 +141,12 @@
           }
         },
         {
+          "name": "Diagnosis only",
+          "continue-on-error": true,
+          "timeout-minutes": 18,
+          "run": "bash tools/ci/repeat_shared.sh"
+        },
+        {
           "run": "bash tools/ci/apple_ci.sh check-macos"
         },
         {
