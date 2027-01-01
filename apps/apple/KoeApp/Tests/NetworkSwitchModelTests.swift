@@ -381,17 +381,18 @@ import Testing
     }
 
     // Ethernet or a VPN coming and going says nothing about the other side of the Wi-Fi.
-    @Test func otherConnectionsDoNotRepeatTheCheck() async {
-        let fixture = SwitchFixture(), hotspot = fixture.hotspot(joined: nil, answers: [.localNetworkDenied])
+    /// The Mac is on the card's hotspot while Ethernet or a VPN comes and goes every second.
+    @Test func otherConnectionsDoNotKeepTheCheckWaiting() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(joined: nil)
         await hotspot.gate(.open).close()
         await fixture.offer(hotspot)
         fixture.model.start()
         await hotspot.gate(.open).arrival()
         let busy = WiFiReading.joined("192.168.0.50", gateway: nil, other: true, vpn: true)
-        await fixture.network.alternate([.card, .card, .card, .card, busy, busy, busy, busy])
+        await fixture.network.alternate([.card, busy])
         await hotspot.gate(.open).open()
         await fixture.settle()
-        #expect(await hotspot.events == [.open, .check, .close])
+        #expect(await hotspot.events == [.open, .check, .use, .close])
     }
 
     @Test(arguments: [(WiFiReading.off, JoinStatus.wifiOff), (.noAddress, .noAddress), (.several, .cannotTell), (.unreadable, .cannotTell),
