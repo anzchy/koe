@@ -31,7 +31,8 @@ import Observation
         var isReplacement: Bool { typed != nil && saved != nil }
     }
 
-    @ObservationIgnored private let radio: any BluetoothRadio
+    /// Shared by every `access`, because it knows whether an earlier one still holds the card.
+    @ObservationIgnored private let radio: LimitedClosingRadio
     @ObservationIgnored private let vault: CardVault
     /// Tells KoeKit about the copies in the library. The same one for every connection.
     @ObservationIgnored private let candidates: any CandidateInventory
@@ -52,7 +53,7 @@ import Observation
     init(radio: any BluetoothRadio, store: any CredentialStore, library: (any CardCopySource)? = nil,
          candidates: any CandidateInventory = SuppliedCandidateInventory(), isDemo: Bool = false,
          phase: CardPhase = .idle, cards: [NearbyCard] = []) {
-        self.radio = radio
+        self.radio = radio as? LimitedClosingRadio ?? LimitedClosingRadio(radio)
         self.candidates = candidates
         vault = CardVault(store: store)
         list = CardListModel(copies: library)

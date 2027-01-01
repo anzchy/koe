@@ -439,6 +439,55 @@ import Testing
         await fixture.close()
     }
 
+    // The user has asked for another closing and then ends the batch. The answer arrives while
+    // the batch is ending, which `gate` holds, and must not end it a second time.
+    @Test(arguments: [true, false]) func lateClosingDoesNotEndTheBatchAgain(isCancelled: Bool) async throws {
+        let gate = DownloadGate()
+        let fixture = try await WiFiFixture(["one", "two"], replies: ["two": .breaks(after: 10)],
+                                            storage: DownloadStorage(allowsRetiring: { await gate.pass(); return true }), close: .seconds(1))
+        await gate.open() // for the first recording
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        #expect(fixture.downloads.phase == .paused(.hotspotNotClosed) && fixture.base.results == [.saved, .failed])
+        await gate.close()
+        let earlier = await gate.arrivals
+        await fixture.radio.update { $0.hotspot = .works }
+        await fixture.radio.hold { $0 == .hotspot(false) }
+        fixture.network.recheck()
+        #expect(await fixture.wait { await fixture.radio.isHolding })
+        if isCancelled { fixture.downloads.cancelAll() } else { fixture.downloads.perform(.end) }
+        #expect(await fixture.wait { await gate.arrivals > earlier })
+        await fixture.radio.release()
+        #expect(await fixture.wait { !fixture.network.isSwitching })
+        #expect(fixture.report?.hotspot == .closed && fixture.downloads.phase == .stopping)
+        await gate.open()
+        await fixture.settleDownloads()
+        #expect(fixture.downloads.phase == .finished(isCancelled ? .cancelled : .partial))
+        #expect(fixture.base.originals == [.unknown, .notChecked]) // nobody looked again
+        await fixture.close()
+    }
+
+    // Quitting at that moment still waits for the answer before the library is closed.
+    @Test func quittingWaitsForTheRepeatedClosing() async throws {
+        let fixture = try await WiFiFixture(close: .seconds(1))
+        await fixture.radio.update { $0.hotspot = .staysOn }
+        #expect(await fixture.run())
+        await fixture.radio.update { $0.hotspot = .works }
+        await fixture.radio.hold { $0 == .hotspot(false) }
+        fixture.network.recheck()
+        #expect(await fixture.wait { await fixture.radio.isHolding })
+        let radio = fixture.radio, quitting = Task { await fixture.endForQuit() }
+        #expect(await fixture.wait { !fixture.network.canOffer })
+        #expect(await radio.isHotspotOn)
+        await radio.release()
+        await quitting.value // the order of `AppQuitter`
+        #expect(await !radio.isHotspotOn)
+        #expect(await fixture.closeLibrary())
+        #expect(fixture.downloads.phase == .finished(.cancelled) && !fixture.downloads.holdsLibrary)
+        #expect(await radio.openLinks == 0)
+        fixture.server.stop()
+    }
+
     @Test func checkWithoutASavedRecordingSaysSo() async throws {
         let fixture = try await WiFiFixture(replies: ["one": .breaks(after: 10)], close: .seconds(1))
         await fixture.radio.update { $0.hotspot = .staysOn }

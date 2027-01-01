@@ -2,25 +2,26 @@
 
 ## 结论
 
-全部本机离线检查通过。**从未连接真实录音卡，也从未真实切换网络。**
+`5a81bd5` 及以前的版本通过了全部本机离线检查和目标 CI；之后为限时收尾改了代码，下表待重新填写。**从未连接真实录音卡，也从未真实切换网络。**
 
 首轮（`35626cc`）：共享包 753、App 410、命令行 15、Python 690 个测试通过，各平台都能编译。18 项失败对照中 17 项按预期失败，W05 让测试一直等下去，本轮已修。
 
 | 项目 | 结果 |
 |---|---|
-| 执行源码 | `f578e38`，排在 #95、#90、#71、#73 之后的合并版本；之后只改了本文档 |
-| App 测试 | 454 个通过 |
-| 共享包、命令行、Python | 410 + 356、15、690 个测试通过 |
-| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 都能编译；Release 中没有演示内容 |
-| 凭据检查 | 通过 |
-| 失败对照 | 103 项（含 #73 的 60 项），全部按预期失败 |
-| 环境 | macOS 27.0.1；目标 macOS 26 CI 尚未运行，以 PR 上的结果为准 |
+| 执行源码 | 待填（限时收尾整改后的版本） |
+| App 测试 | 待填 |
+| 共享包、命令行、Python | 待填 |
+| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 待填 |
+| 凭据检查 | 待填 |
+| 失败对照 | 120 项（原有 103 项，限时收尾新增 17 项）；结果待填 |
+| 环境 | 本机 macOS 27；目标 macOS 26 的 CI 在 `5a81bd5` 上已经通过，整改后的版本待填 |
 
 ## 方案
 
 下载沿用 `DownloadModel`，切换沿用 `NetworkSwitchModel`，热点和传输用 KoeKit 的 `HotspotController`、`WiFiDownloadSource`。规则见 `apps/apple/KoeApp/README.md` 的“Wi-Fi 快传”。
 
-KoeKit 有五处小改动：公开取得热点控制的方法；批准时要求热点与核对清单属于同一次授权；“开”之后紧接着“关”不算打开；写入和断开都有时限；热点连接已放弃或断开时，可以立即问到（`CardHotspotConnection.isGone`）。
+KoeKit 有六处改动：公开取得热点控制的方法；批准时要求热点与核对清单属于同一次授权；“开”之后紧接着“关”不算打开；写入和断开都有时限；热点连接已放弃或断开时，可以立即问到（`CardHotspotConnection.isGone`）；
+蓝牙连接迟迟关不掉时，所有等它关闭的步骤都有时限（`LimitedClosingRadio`）。
 
 ### “同一条连接”的含义
 
@@ -34,8 +35,23 @@ KoeKit 每读一次清单都新建物理连接，一条物理连接只做一件�
 | 写入一条热点命令 | 5 秒 | 按“可能已发送”（`.sendUnconfirmed`）；迟到的结果丢弃 |
 | 等录音卡回复关闭 | 每次 10 秒，最多 2 次 | 仍未确认就如实说明 |
 | 断开热点的蓝牙连接（`end()`） | 10 秒 | 返回，断开在后台继续；其间读清单会得到“忙” |
+| 关闭任何一条蓝牙连接 | 10 秒，从第一次要求关闭算起 | 等待的步骤继续，关闭自己继续；关完之前，扫描、连接、读清单和下载都得到“忙” |
+| 准备打开热点：问蓝牙是否可用、预留连接 | 30 秒、10 秒 | 按打开失败处理；取消时立即返回 |
 
 `close()` 加上 `end()` 最多约 45 秒。系统蓝牙层的断开另有 5 秒后备时限。这些数值都是估计值。
+
+### 限时收尾覆盖什么
+
+时限放在 `LimitedClosingRadio`，即所有蓝牙连接的来源，不在每个调用方各加一层。
+所以结束批次、取消、下载停止、退出、关库、断开和更换密钥，都不会因为一条关不掉的连接一直等下去。
+同一条连接无论被要求关闭几次，合计只等一个时限。连接关不掉时，还在等它回复的读取和下载请求也随之失败。
+
+- 到时只是不再等待，**不算已释放**。整个 App 共用一个 `LimitedClosingRadio`，重新扫描时新建的连接对象也看得到这条旧连接。关完之后自动恢复，用户再扫描一次即可。
+- 授权、选卡和密钥在开始等待之前就已清除。
+- 已入库的录音不受影响；读不到清单时，原件记为“无法确认”。
+- 系统一直不说连接已关闭，录音卡就一直显示为没有完成连接，直到重启 App。koe 不猜它已经断开。
+
+这不是整个退出过程的总时限。本机文件和数据库的收尾、钥匙串的询问，不在这里限制。
 
 ## 验收对应
 
@@ -52,6 +68,8 @@ KoeKit 每读一次清单都新建物理连接，一条物理连接只做一件�
 | 首次先录入热点密码，再核对；取消时什么都不发生 | `loginIsEnteredBeforeTheListIsChecked`、`cancellingTheLoginChangesNothing`、`anotherTryAlsoAsksForTheLoginFirst` |
 | 热点在用户加入之前就关了，立即说明，不再等约 5 分钟 | `hotspotThatEndsBeforeTheMacJoinsIsNotWaitedFor`、`hotspotThatTurnsOffAtOnceIsNotUsed` |
 | 写入一直不返回时，关闭和退出仍会结束 | `closingGoesOnWhenAWriteNeverReturns`；KoeKit 的 `openingWriteThatNeverReturnsCountsAsPossiblySent`、`closingWriteThatNeverReturnsIsUnknownAndCanBeAskedAgain`、`cancellingDuringAStuckWriteEndsWithinItsLimit`、`lateWriteResultDoesNotAnswerForTheNextCommand`、`givingUpTheHotspotConnectionEndsWithinItsLimit` |
+| 底层关闭一直不返回时，结束批次、下载停止、关库、断开仍会结束；旧连接不被复用，放行后可以重新连接 | `givenUpHotspotConnectionHoldsNothingUp`（3 种结束方式）、`stuckConnectionDoesNotHoldUpABluetoothDownload`（2 步）、`stuckConnectionDoesNotHoldUpTheDisconnect`（`StuckClosingTests`）；KoeKit 的 `LimitedClosingRadioTests` |
+| 结束批次时，迟到的热点回复不会再结束一次；退出仍会等它 | `lateClosingDoesNotEndTheBatchAgain`、`quittingWaitsForTheRepeatedClosing` |
 | 各种没有回应合计 3 次就停；网关晚到不重复检查 | `unansweredChecksEndByThemselves`、`lateGatewayDoesNotRepeatARefusedCheck`（`NetworkSwitchModelTests`） |
 | 批准过期单独显示，重新核对后成功，不重启 | `expiredCheckIsNotAnInterruptionAndCanBeRepeated`、`anExpiredApprovalIsReplacedByANewOneWithoutARestart`（KoeKit） |
 | 传输中断后用 Wi-Fi 重试同一条；已入库的不重传 | `interruptedRecordingIsRepeatedOverWiFi` |

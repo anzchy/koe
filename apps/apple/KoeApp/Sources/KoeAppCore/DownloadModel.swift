@@ -569,7 +569,7 @@ import Observation
                 guard self.actions.contains(.useWiFi) else { return } // the batch has ended meanwhile
                 self.run(.approving) { await self.offerWiFi() }
             }
-        case .end: run(.confirming, phase: .stopping) { await self.finish(.partial) }
+        case .end: endPaused(.partial)
         case .retry:
             guard let index else { return }
             items[index].result = .active
@@ -628,7 +628,7 @@ import Observation
         #endif
         if case .paused = phase {
             if network?.phase == .enteringLogin { network?.cancel() }
-            run(.confirming, phase: .stopping) { await self.finish(.cancelled) }
+            endPaused(.cancelled)
             return
         }
         if usesHotspot {
@@ -681,6 +681,13 @@ import Observation
     private func ended() async {
         if usesHotspot { await withCheckedContinuation { hotspotWaiters.append($0) } }
         await work?.value
+    }
+
+    /// Nothing is running. The hotspot may still be asked to close once more, but its answer
+    /// must not go on with a batch that has ended.
+    private func endPaused(_ ending: DownloadEnding) {
+        wifi = nil
+        run(.confirming, phase: .stopping) { await self.finish(ending) }
     }
 
     private func finish(_ ending: DownloadEnding) async {
