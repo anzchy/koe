@@ -12,18 +12,24 @@ import AppKit
 /// and is marked as secret and passing, which clipboard histories are asked to respect
 /// (nspasteboard.org). An app that ignores the mark can still read it.
 @MainActor struct SystemPasteboard: SecretPasteboard {
+    private let board: NSPasteboard
+
+    init(_ board: NSPasteboard = .general) { self.board = board }
+
     func put(_ text: String) -> Int {
-        let board = NSPasteboard.general
-        let count = board.prepareForNewContents(with: .currentHostOnly)
-        board.setString(text, forType: .string)
+        // All at once, so that the password is never there without its marks.
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
         for mark in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
-            board.setString("", forType: NSPasteboard.PasteboardType(mark))
+            item.setString("", forType: NSPasteboard.PasteboardType(mark))
         }
+        let count = board.prepareForNewContents(with: .currentHostOnly)
+        board.writeObjects([item])
         return count
     }
 
     func clear(ifStill count: Int) {
-        guard NSPasteboard.general.changeCount == count else { return }
-        NSPasteboard.general.clearContents()
+        guard board.changeCount == count else { return }
+        board.clearContents()
     }
 }

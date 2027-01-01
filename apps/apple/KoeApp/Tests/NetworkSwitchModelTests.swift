@@ -505,6 +505,35 @@ import Testing
 
     // MARK: The marker
 
+    // The network is as before, but the card's hotspot may still be open.
+    @Test(arguments: [WiFiReading.off, .notJoined], [HotspotClosure.stillOpen, .unknown(.noReply)])
+    func unconfirmedClosingKeepsTheMarker(before: WiFiReading, closure: HotspotClosure) async {
+        let fixture = SwitchFixture(before), hotspot = fixture.hotspot(returned: before, closures: [closure, closure, .closed])
+        await fixture.run(hotspot)
+        #expect(fixture.report?.original == .confirmed && fixture.report?.needsAttention == true)
+        #expect(await fixture.marker.read() != nil && !fixture.model.canQuit)
+        fixture.model.recheck()
+        await fixture.settle()
+        #expect(await fixture.marker.read() != nil && !fixture.model.canQuit)
+        fixture.model.recheck() // now the card confirms
+        await fixture.settle()
+        #expect(fixture.report?.needsAttention == false)
+        #expect(await fixture.marker.read() == nil && fixture.model.canQuit)
+    }
+
+    // After a restart nobody knows about the hotspot, whatever Wi-Fi looks like.
+    @Test(arguments: [(OriginalKind.off, WiFiReading.off), (.notJoined, .notJoined)])
+    func restartKeepsTheMarkerUntilTheUserFinishes(kind: OriginalKind, now: WiFiReading) async {
+        let fixture = SwitchFixture(now, marker: MemorySwitchMarker(kind))
+        fixture.model.load()
+        await fixture.settle()
+        #expect(fixture.report?.original == .confirmed && fixture.report?.hotspot == nil)
+        #expect(await fixture.marker.read() == kind && !fixture.model.canQuit)
+        fixture.model.finish()
+        await fixture.settle()
+        #expect(await fixture.marker.read() == nil && fixture.model.canQuit)
+    }
+
     // Wi-Fi was off, and a failed reading must not pass for "off again".
     @Test func failedReadingKeepsTheMarker() async {
         let fixture = SwitchFixture(.unreadable, marker: MemorySwitchMarker(.off))
@@ -614,6 +643,19 @@ import Testing
         await fixture.endForQuit()
         #expect(await hotspot.count(.close) == 2)
         #expect(await fixture.marker.read() == .joined)
+    }
+
+    @Test func quittingDuringARepeatedClosingDoesNotAskOnceMore() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(closures: [.stillOpen])
+        await fixture.run(hotspot)
+        await hotspot.gate(.close).close()
+        fixture.model.recheck()
+        await hotspot.gate(.close).arrival()
+        async let end: Void = fixture.endForQuit()
+        while !fixture.model.isQuitting, !Task.isCancelled { await Task.yield() }
+        await hotspot.gate(.close).open()
+        await end
+        #expect(await hotspot.count(.close) == 2)
     }
 
     @Test func quittingLeavesAClosedHotspotAlone() async {

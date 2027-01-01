@@ -8,7 +8,7 @@ import Network
 actor SystemNetworkReader: NetworkReader {
     private let wifiPath = NWPathMonitor(requiredInterfaceType: .wifi)
     private let anyPath = NWPathMonitor()
-    private var isStarted = false
+    private var startup: Task<Void, Never>?
 
     deinit {
         wifiPath.cancel()
@@ -35,17 +35,21 @@ actor SystemNetworkReader: NetworkReader {
 
     /// A monitor knows nothing until its first report, which always comes.
     private func start() async {
-        guard !isStarted else { return }
-        isStarted = true
-        for monitor in [wifiPath, anyPath] {
-            let (reports, first) = AsyncStream<Void>.makeStream()
-            monitor.pathUpdateHandler = { _ in
-                first.yield()
-                first.finish()
+        // A task of its own: a cancelled caller must not leave the next one without a report.
+        let monitors = [wifiPath, anyPath]
+        let started = startup ?? Task {
+            for monitor in monitors {
+                let (reports, first) = AsyncStream<Void>.makeStream()
+                monitor.pathUpdateHandler = { _ in
+                    first.yield()
+                    first.finish()
+                }
+                monitor.start(queue: DispatchQueue(label: "koe.network-path"))
+                for await _ in reports { break }
             }
-            monitor.start(queue: DispatchQueue(label: "koe.network-path"))
-            for await _ in reports { break }
         }
+        startup = started
+        await started.value
     }
 
     private static func gateways(of interface: String, in path: NWPath) -> Set<IPv4> {
@@ -71,13 +75,28 @@ actor SystemNetworkReader: NetworkReader {
             next = entry.ifa_next
             let flags = entry.ifa_flags
             guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_LOOPBACK) == 0,
-                  let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET), let address = ipv4(raw) else { continue }
-            found.append(InterfaceAddress(interface: String(cString: entry.ifa_name), address: address, mask: ipv4(entry.ifa_netmask)))
+                  let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET), let address = address(raw) else { continue }
+            found.append(InterfaceAddress(interface: String(cString: entry.ifa_name), address: address, mask: entry.ifa_netmask.map { mask(bytes(of: $0)) }))
         }
         return found
     }
 
-    private static func ipv4(_ pointer: UnsafeMutablePointer<sockaddr>?) -> IPv4? {
-        pointer?.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { IPv4(raw: UInt32(bigEndian: $0.pointee.sin_addr.s_addr)) }
+    /// As many bytes as the structure itself says it has. The length is its first byte.
+    private static func bytes(of pointer: UnsafeMutablePointer<sockaddr>) -> UnsafeRawBufferPointer {
+        let raw = UnsafeRawPointer(pointer)
+        return UnsafeRawBufferPointer(start: raw, count: Int(raw.load(as: UInt8.self)))
+    }
+
+    private static func address(_ pointer: UnsafeMutablePointer<sockaddr>) -> IPv4? {
+        let bytes = bytes(of: pointer)
+        return bytes.count >= MemoryLayout<sockaddr_in>.size ? mask(bytes) : nil
+    }
+
+    /// The four bytes after length, family and port. macOS cuts the zeros at the end off a
+    /// mask, so what is missing is zero.
+    static func mask(_ bytes: some Sequence<UInt8>) -> IPv4 {
+        let given = bytes.dropFirst(4).prefix(4)
+        let all = Array(given) + [0, 0, 0, 0]
+        return IPv4(raw: all.prefix(4).reduce(0) { $0 << 8 | UInt32($1) })
     }
 }
