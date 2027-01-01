@@ -135,10 +135,11 @@ struct CardListPanel: View {
 
     /// Wi-Fi first, where it can be used. It asks before anything changes.
     @ViewBuilder private func start(_ count: Int) -> some View {
-        if downloads.canStart(from: card, switching: network) {
+        if downloads.offersWiFi(from: card, switching: network) {
             Button("用 Wi-Fi 快传 \(count) 条…") { downloads.start(from: card, switching: network) }
                 .buttonStyle(KoePrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
+                .disabled(!downloads.canStart(from: card, switching: network))
             Text("需要让 Mac 临时加入卡热点。适合较长或较多的录音。").font(KoeFont.listSubtitle).foregroundStyle(.secondary)
             Button("用蓝牙下载 \(count) 条") { downloads.start(from: card) }
         } else {

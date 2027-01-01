@@ -123,6 +123,9 @@ protocol CardHotspot: Sendable {
     func use(onCard: @escaping @MainActor @Sendable () -> Void) async
     /// Must return within a limited time, with `unknown` if nothing was confirmed.
     func close() async -> HotspotClosure
+    /// Follows each `close`, with its result. Gives up the connection if nothing more can be
+    /// asked of it, under the same limits as `close`.
+    func closed(_ closure: HotspotClosure) async
     /// Whether `close` can still reach the card. Answered at once, for the question before
     /// quitting.
     @MainActor var canClose: Bool { get }
@@ -132,6 +135,7 @@ protocol CardHotspot: Sendable {
 
 extension CardHotspot {
     func lost() async -> SwitchEnding? { nil }
+    func closed(_ closure: HotspotClosure) async {}
     @MainActor var canClose: Bool { true }
     @MainActor func unused() {}
 }

@@ -311,7 +311,8 @@ private final class Patience: Sendable {
         let pause: Pause = { _ in if !patience.isOver { try? await Task.sleep(for: .milliseconds(1)) } }
         let logins = HotspotLoginModel(store: store, pasteboard: StubPasteboard()) { try? await Task.sleep(for: $0) }
         // Longer than any test waits. Without pauses, as after `letGo`, it is over soon.
-        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000)
+        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000,
+                                     downloads: base.downloads)
     }
 
     // The time limit of the suite cancels only the test. The steps of the models run in tasks
@@ -332,6 +333,7 @@ private final class Patience: Sendable {
         patience.end()
         await radio.hold { _ in false }
         await radio.release()
+        await store.release()
         network.cancel()
         downloads.cancelAll()
     }
@@ -350,6 +352,13 @@ private final class Patience: Sendable {
     func choose() {
         base.card.model.list.selectAllNew()
         downloads.start(from: base.card.model, switching: network)
+    }
+
+    /// Does what asks for the login, and stops where the keychain would ask the user.
+    func startUntilReadingLogin(_ ask: () -> Void) async -> Bool {
+        await store.hold(.read)
+        ask()
+        return await wait { await store.waiting == 1 }
     }
 
     /// The same, up to the question whether to switch.

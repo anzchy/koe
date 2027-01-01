@@ -111,6 +111,117 @@ import Testing
         #expect(login.state == .missing)
     }
 
+    // MARK: Entering it again
+
+    private func stored(_ account: String = SyntheticHotspot.account) async throws -> HotspotLogin? {
+        try await store.read(.hotspot, account: account).flatMap(HotspotLogin.from)
+    }
+    private func enterNew(_ login: HotspotLoginModel) -> HotspotLoginProblem? {
+        login.save(name: SyntheticHotspot.newName, phrase: SyntheticHotspot.newPhrase)
+    }
+
+    @Test func newLoginReplacesOnlyThatOfThisCard() async throws {
+        let other = try HotspotLogin.make(name: "Synthetic-Other", phrase: "synthetic other").get()
+        let transport = CredentialValue(Data("synthetic transport".utf8))
+        try await store.write(other.stored, .hotspot, account: "SYNTHETIC-02")
+        try await store.write(transport, .transport, account: CardVault.transportAccount)
+        try await store.write(transport, .cardKey, account: SyntheticHotspot.account)
+        let login = await imported()
+        login.toggleReveal()
+        login.copyPhrase()
+        login.edit()
+        #expect(login.isEditing && !login.isUsable && !login.isRevealed)
+        #expect(enterNew(login) == nil)
+        await login.settle()
+        #expect(login.isUsable && login.name == SyntheticHotspot.newName && login.notice == .replaced)
+        #expect(pasteboard.text == nil) // the earlier password would only fail again
+        #expect(try await stored()?.phrase == SyntheticHotspot.newPhrase)
+        #expect(try await stored("SYNTHETIC-02") == other)
+        #expect(try await store.read(.transport, account: CardVault.transportAccount) == transport)
+        #expect(try await store.read(.cardKey, account: SyntheticHotspot.account) == transport)
+    }
+
+    @Test func cancelledEntryKeepsTheStoredLogin() async throws {
+        let login = await imported(), writes = await store.writes
+        login.edit()
+        #expect(login.save(name: SyntheticHotspot.newName, phrase: "short") == .phrase)
+        #expect(login.isEditing)
+        login.cancelEditing()
+        await login.settle()
+        #expect(login.isUsable && login.notice == .kept && login.name == SyntheticHotspot.name)
+        #expect(await store.writes == writes)
+        #expect(enterNew(login) == nil) // nobody asks any more
+        await login.settle()
+        #expect(try await stored()?.phrase == SyntheticHotspot.phrase)
+    }
+
+    @Test func refusedReplacementKeepsTheStoredLogin() async throws {
+        let login = await imported()
+        await store.set(failsWrites: true)
+        login.edit()
+        #expect(enterNew(login) == nil)
+        await login.settle()
+        #expect(login.notice == .notReplaced && login.isEditing && login.name == SyntheticHotspot.name)
+        login.cancelEditing()
+        #expect(login.isUsable)
+        login.copyPhrase()
+        #expect(pasteboard.text == SyntheticHotspot.phrase)
+        #expect(try await stored()?.phrase == SyntheticHotspot.phrase)
+    }
+
+    // The system may ask the user, and nothing is known before the answer.
+    @Test func nothingIsReplacedBeforeTheKeychainAnswers() async {
+        let login = await imported(), writes = await store.writes
+        await store.hold(.write)
+        login.edit()
+        #expect(enterNew(login) == nil)
+        await arrival()
+        #expect(login.isSaving && !login.isUsable && login.name == SyntheticHotspot.name)
+        login.cancelEditing() // too late
+        #expect(login.isEditing && login.notice == nil)
+        #expect(enterNew(login) == nil) // not a second time
+        // Reading now would find the earlier login. A slow Mac can only make this easier to pass.
+        let reads = await store.reads
+        let loading = Task { await login.load(for: SyntheticHotspot.account) }
+        for _ in 0..<50 where await store.reads == reads { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(await store.reads == reads && login.state == .unknown)
+        await store.release()
+        await loading.value
+        #expect(login.isUsable && login.name == SyntheticHotspot.newName)
+        #expect(await store.writes == writes + 1)
+    }
+
+    /// Ends by itself if nothing is ever written.
+    private func arrival() async {
+        for _ in 0..<1_000 where await store.waiting == 0 { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(await store.waiting == 1)
+    }
+
+    @Test(arguments: HotspotLoginLock.allCases) func lockedLoginIsNotReplaced(lock: HotspotLoginLock) async {
+        let login = await imported(), writes = await store.writes
+        login.findLock = { lock }
+        login.edit()
+        #expect(!login.isEditing)
+        login.findLock = { nil }
+        login.edit()
+        login.findLock = { lock } // while the form is open
+        #expect(enterNew(login) == nil)
+        await login.settle()
+        #expect(await store.writes == writes)
+        #expect(login.name == SyntheticHotspot.name && login.isEditing)
+    }
+
+    @Test func stateNeverNamesThePassword() async {
+        let login = await imported()
+        login.edit()
+        _ = enterNew(login)
+        await login.settle()
+        var dumped = ""
+        dump(login, to: &dumped)
+        #expect(!dumped.contains(SyntheticHotspot.phrase)) // also part of the new one
+        for notice in HotspotLoginNotice.allCases { #expect(!notice.text.contains(SyntheticHotspot.phrase)) }
+    }
+
     @Test func loginNeverPrintsItself() async throws {
         let login = try HotspotLogin.make(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase).get()
         var dumped = ""

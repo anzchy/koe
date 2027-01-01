@@ -18,7 +18,7 @@ import SwiftUI
         let model = AppModel(arguments: ProcessInfo.processInfo.arguments, place: .standard)
         _model = State(initialValue: model)
         _card = State(initialValue: CardModel.from(arguments: ProcessInfo.processInfo.arguments, app: model))
-        let network = NetworkSwitchModel.from(arguments: ProcessInfo.processInfo.arguments)
+        let network = NetworkSwitchModel.from(arguments: ProcessInfo.processInfo.arguments, app: model)
         _network = State(initialValue: network)
         quitter.model = model
         quitter.network = network

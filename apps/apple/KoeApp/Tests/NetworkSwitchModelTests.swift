@@ -98,6 +98,160 @@ import Testing
         #expect(await new.network.reads == 0)
     }
 
+    // MARK: Entering the login again
+
+    private func enterNew(_ login: HotspotLoginModel) {
+        login.edit()
+        #expect(login.save(name: SyntheticHotspot.newName, phrase: SyntheticHotspot.newPhrase) == nil)
+    }
+
+    @Test func loginCanBeReplacedBeforeTheSwitch() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(), login = fixture.model.login
+        await fixture.offer(hotspot)
+        login.edit()
+        fixture.model.start() // the form is open
+        #expect(fixture.model.phase == .confirming([]))
+        await fixture.store.hold(.write)
+        enterNew(login)
+        fixture.model.start() // the keychain has not answered
+        #expect(fixture.model.phase == .confirming([]))
+        await fixture.store.release()
+        await login.settle()
+        #expect(login.name == SyntheticHotspot.newName && fixture.model.phase == .confirming([]))
+        #expect(await hotspot.events.isEmpty)
+        fixture.model.start()
+        await fixture.settle()
+        #expect(fixture.report?.ending == .done && !fixture.model.mayLoginBeWrong)
+    }
+
+    @Test(arguments: [StubHotspot.Event.open, .check, .use, .close])
+    func loginIsLockedDuringTheSwitch(step: StubHotspot.Event) async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(), login = fixture.model.login
+        await hotspot.gate(step).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.gate(step).arrival()
+        #expect(login.lock == .switching)
+        login.edit()
+        #expect(!login.isEditing)
+        await hotspot.gate(step).open()
+        await fixture.settle()
+        #expect(login.lock == nil)
+    }
+
+    // A wrong password shows only in the Wi-Fi menu. All koe sees is that the Mac never came.
+    @Test func failedJoiningLeadsToTheLogin() async {
+        let fixture = SwitchFixture(joinLimit: 3), login = fixture.model.login
+        await fixture.run(fixture.hotspot(joined: nil))
+        #expect(fixture.report?.ending == .notJoined && fixture.model.mayLoginBeWrong)
+        #expect(login.isUsable && login.name == SyntheticHotspot.name) // nothing was cleared
+        enterNew(login)
+        await login.settle()
+        #expect(login.name == SyntheticHotspot.newName && fixture.model.mayLoginBeWrong)
+        fixture.model.finish()
+        await fixture.settle()
+        #expect(!fixture.model.mayLoginBeWrong && login.notice == nil)
+    }
+
+    @Test func cancelledJoiningLeadsToTheLogin() async {
+        let fixture = SwitchFixture(), login = fixture.model.login
+        await fixture.join(fixture.hotspot(joined: nil))
+        #expect(login.lock == .switching && !fixture.model.mayLoginBeWrong)
+        fixture.model.cancel()
+        await fixture.ticks.open()
+        await fixture.settle()
+        #expect(fixture.report?.ending == .cancelled && fixture.model.mayLoginBeWrong)
+        login.edit()
+        #expect(login.isEditing)
+    }
+
+    @Test func loginIsNotBlamedForOtherFailures() async {
+        for hotspot in [{ $0.hotspot(refusal: StubHotspot.Refused()) }, { $0.hotspot(answers: [.over(.expired)]) },
+                        { $0.hotspot(answers: [.over(.hotspotLost)]) }]
+            as [@MainActor (SwitchFixture) -> StubHotspot] {
+            let fixture = SwitchFixture()
+            await fixture.run(hotspot(fixture))
+            #expect(fixture.report != nil && !fixture.model.mayLoginBeWrong)
+        }
+        let earlier = SwitchFixture(marker: MemorySwitchMarker(.joined))
+        earlier.model.load()
+        await earlier.settle()
+        #expect(earlier.report?.ending == .lastTime && !earlier.model.mayLoginBeWrong)
+    }
+
+    /// The Mac had reached the card, so the login was right.
+    @Test func loginIsNotBlamedWhenTheTransferIsCancelled() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot()
+        await hotspot.gate(.use).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.gate(.use).arrival()
+        fixture.model.cancel()
+        await hotspot.gate(.use).open()
+        await fixture.settle()
+        #expect(fixture.report?.ending == .cancelled && !fixture.model.mayLoginBeWrong)
+    }
+
+    // The settings and the switch share one login, and the switch goes first.
+    @Test func settingsShowOnlyTheLoginOfTheConnectedCard() async {
+        let fixture = SwitchFixture(joinLimit: 3), model = fixture.model
+        let other = await CardFixture(cards: [Synthetic.second])
+        #expect(!model.canLoadLogin(of: other.model) && !model.hasLogin(of: other.model)) // not connected
+        await other.pair(key: Synthetic.otherKey)
+        await fixture.offer(fixture.hotspot(joined: nil))
+        #expect(!model.canLoadLogin(of: other.model))
+        model.loadLogin(of: other.model)
+        await fixture.settle()
+        #expect(model.login.name == SyntheticHotspot.name)
+        model.start()
+        await fixture.settle()
+        #expect(model.mayLoginBeWrong && model.canLoadLogin(of: other.model))
+        model.loadLogin(of: other.model)
+        await fixture.settle()
+        #expect(model.hasLogin(of: other.model) && model.login.state == .missing)
+        #expect(!model.mayLoginBeWrong) // that was about the other card
+        enterNew(model.login)
+        await model.login.settle()
+        #expect(model.login.name == SyntheticHotspot.newName)
+        let first = try? await fixture.store.read(.hotspot, account: SyntheticHotspot.account).flatMap(HotspotLogin.from)
+        #expect(first?.name == SyntheticHotspot.name)
+    }
+
+    @Test func leavingTheSettingsKeepsTheFormOfTheSwitch() async {
+        let fixture = SwitchFixture(), model = fixture.model
+        await fixture.offer(fixture.hotspot())
+        model.login.edit()
+        model.leaveLogin()
+        #expect(model.login.isEditing)
+        model.cancel()
+        #expect(!model.login.isEditing)
+        model.login.edit()
+        model.leaveLogin()
+        #expect(!model.login.isEditing && model.login.notice == nil)
+    }
+
+    @Test(arguments: [("receiving", HotspotLoginLock.transferring), ("stopping", .transferring), ("wifi-approving", .transferring),
+                      ("wifi-switching", nil), ("failed", nil), ("completed", nil)] as [(String, HotspotLoginLock?)])
+    func downloadLocksTheLoginWhileItRuns(name: String, lock: HotspotLoginLock?) throws {
+        let arguments = ["koe", "--demo=connect", "--download=" + name]
+        let app = AppModel(arguments: arguments, place: try TestFolder().place)
+        let network = NetworkSwitchModel.from(arguments: arguments, app: app)
+        #expect(network.login.lock == lock && network.isDemo)
+    }
+
+    // Ending the connection takes time, and the card has already answered.
+    @Test func quittingWhileTheConnectionEndsSaysThatTheHotspotIsClosed() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(canClose: false)
+        await hotspot.ending.close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.ending.arrival()
+        #expect(!fixture.model.canQuit && fixture.model.quitNotice == .alreadyClosed)
+        await hotspot.ending.open()
+        await fixture.settle()
+        #expect(fixture.report?.hotspot == .closed)
+    }
+
     @Test func loginThatIsNotEnteredBeginsNothing() async {
         let begun = Beginnings()
         let fixture = SwitchFixture(hasLogin: false)
@@ -481,6 +635,44 @@ import Testing
         #expect(fixture.model.phase == .idle)
         await fixture.run(hotspot) // and does not stop the next one
         #expect(fixture.report?.ending == .done)
+    }
+
+    @Test func withdrawnLoginDoesNotTakeTheNextOneAlong() async {
+        let fixture = SwitchFixture(hasLogin: false), first = Beginnings(), second = Beginnings()
+        await fixture.store.hold(.read)
+        fixture.model.prepareLogin(for: SyntheticHotspot.account) { first.count += 1 }
+        #expect(fixture.model.isPreparingLogin)
+        while await fixture.store.waiting == 0, !Task.isCancelled { await Task.yield() } // being read
+        fixture.model.withdrawLogin()
+        #expect(!fixture.model.isPreparingLogin && fixture.model.canOffer)
+        fixture.model.prepareLogin(for: SyntheticHotspot.account) { second.count += 1 }
+        await fixture.store.release()
+        await fixture.settle()
+        #expect(fixture.model.phase == .enteringLogin && fixture.model.isPreparingLogin)
+        #expect(fixture.model.login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) == nil)
+        await fixture.model.login.settle()
+        fixture.model.useLogin()
+        #expect(first.count == 0 && second.count == 1 && !fixture.model.isPreparingLogin)
+    }
+
+    @Test func withdrawingTheLoginLeavesASwitchAlone() async {
+        let fixture = SwitchFixture(), hotspot = UnusedHotspot()
+        fixture.model.offer(hotspot, account: SyntheticHotspot.account)
+        fixture.model.withdrawLogin() // offered, and nothing is shown yet
+        await fixture.settle()
+        fixture.model.withdrawLogin()
+        #expect(fixture.model.phase == .confirming([]) && hotspot.count == 0)
+
+        // An earlier switch is found before the login is read.
+        let earlier = SwitchFixture(marker: MemorySwitchMarker(.joined)), begun = Beginnings()
+        await earlier.ticks.close()
+        earlier.model.prepareLogin(for: SyntheticHotspot.account) { begun.count += 1 }
+        await earlier.ticks.arrival()
+        earlier.model.withdrawLogin()
+        #expect(earlier.model.phase == .restoring)
+        await earlier.ticks.open()
+        await earlier.settle()
+        #expect(earlier.report?.ending == .lastTime && earlier.report?.left == .yes && begun.count == 0)
     }
 
     // The user is gone already, so there is nobody to read why it was not begun.
@@ -883,6 +1075,21 @@ import Testing
         #expect(questions == 1)
         #expect(openings == 1) // the window may have been closed
         #expect(!quitter.applicationShouldTerminateAfterLastWindowClosed(.shared))
+    }
+
+    /// The other tests give their own pause. This is the one the app uses: cancelled, it has to
+    /// end at once, every time.
+    @Test func realPauseEndsWhenItIsCancelled() async {
+        let pause = NetworkSwitchModel.realPause
+        for round in 0..<100 {
+            let waits = (0..<8).map { _ in Task { await pause(.seconds(3_600)) } }
+            if round % 2 == 0 { await Task.yield() }
+            for wait in waits { wait.cancel() }
+            for wait in waits { await wait.value }
+        }
+        let start = ContinuousClock.now
+        await pause(.milliseconds(20))
+        #expect(ContinuousClock.now - start >= .milliseconds(20))
     }
 }
 
