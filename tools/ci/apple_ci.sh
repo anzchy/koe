@@ -27,6 +27,14 @@ commit=$(git rev-parse HEAD 2>/dev/null) || fail COMMIT_UNAVAILABLE
 printf 'schema=koe-apple-ci-v1\ncommit=%s\nmacOS=%s\nXcode=%s\nmacOS_SDK=%s\nSwift=%s\nmode=%s\n' "$commit" "$os_version" "$xcode_number" "$mac_sdk" "$swift_number" "$mode"
 [[ $mode != check-macos ]] || exit 0
 [[ -f apps/apple/KoeKit/Package.swift ]] || fail KOEKIT_NOT_INTEGRATED
+# Same rule as production_packages in verify_package_locks.py: KoeApp is
+# optional only while its directory is absent.
+packages=(KoeKit KoeCLI KoeProbe)
+koe_app=apps/apple/KoeApp
+if [[ -e $koe_app || -L $koe_app ]]; then
+  [[ ! -L $koe_app && -f $koe_app/Package.swift && ! -L $koe_app/Package.swift ]] || fail KOE_APP_SOURCE_INCOMPLETE_OR_UNSAFE
+  packages+=(KoeApp)
+fi
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/koe-apple-ci.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 clean_env=(env -i "PATH=$PATH" "TMPDIR=$scratch" "MACOSX_DEPLOYMENT_TARGET=26.0" "CLANG_MODULE_CACHE_PATH=$scratch/modules" "SWIFTPM_MODULECACHE_OVERRIDE=$scratch/modules")
@@ -65,7 +73,7 @@ fi
 # builds. Existing locks are verified before and after; never seeded/copied.
 if [[ $store_required == true ]]; then
   python3 "$ci_dir/verify_package_locks.py" --repo . || fail PRODUCTION_PACKAGE_PIN_VERIFICATION_FAILED
-  for package in KoeKit KoeCLI KoeProbe; do
+  for package in "${packages[@]}"; do
     resolution=(swift package --package-path "apps/apple/$package" --cache-path "$scratch/cache" --config-path "$scratch/config" --security-path "$scratch/security")
     if [[ $mode == ios && $package == KoeKit ]]; then resolution+=(--scratch-path "$scratch/ios"); fi
     resolution+=(resolve)
@@ -196,6 +204,15 @@ else
   elif [[ $store_required == true ]] && ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/cli-xunit/execution.xml" --domain KoeCLITests; then
     printf 'FAIL: cli-macos-test-domain (raw output withheld)\n'
     failed=1
+  fi
+  if [[ -d $koe_app ]]; then
+    mkdir "$scratch/app-xunit"
+    if ! run_captured koe-app-tests "${clean_env[@]}" swift test --package-path "$koe_app" "${common[@]}" --xunit-output "$scratch/app-xunit/execution.xml"; then
+      failed=1
+    elif ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/app-xunit/execution.xml" --domain KoeAppTests; then
+      printf 'FAIL: koe-app-test-domain (raw output withheld)\n'
+      failed=1
+    fi
   fi
   exit "$failed"
 fi

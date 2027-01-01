@@ -285,7 +285,7 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 | 权限被拒 | koe 需要蓝牙权限才能连接录音卡。 | 打开设置 |
 | 扫不到卡 | 没找到录音卡。请关闭“得到”App，等卡上白灯闪烁后再试。 | 重新扫描 |
 | 认证失败 | 密钥与这张卡不匹配。 | 修改密钥 |
-| 固件未验证 | 这个固件版本尚未验证，可能无法下载。 | 仍然尝试 |
+| 固件未验证 | 这个固件版本尚未验证，koe 暂时不能连接。 | 选择其他录音卡 |
 | 下载中断 | 连接断开，这条录音没有下载完整。 | 重新下载 |
 | 空间不足 | 本机空间不足，还需要 120 MB。 | 管理录音 |
 | 未配置转录 | 还没有可用的转录方式。 | 设置转录 |
@@ -313,11 +313,11 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 
 ```text
 contracts/design-tokens.json          数值唯一来源
-   ├─► apps/apple/Shared/KoeTokens.swift
+   ├─► apps/apple/KoeApp/Sources/KoeAppUI/Design/KoeTokens.swift
    └─► apps/android/app/.../KoeTokens.kt
 ```
 
-- 由脚本从 JSON 生成两端代码，不手改生成文件。CI 检查生成结果是否最新。
+- 由脚本从 JSON 生成两端代码，不手改生成文件。CI 检查生成结果是否最新。Mac 端用 `python3 tools/ci/design_tokens.py write` 生成，用 `check` 检查；Android 端尚未建立。
 - 参照 claviger 的 `StyleTokenGateTests`，扫描视图代码：`padding`、`frame`、`cornerRadius`、`font(size:)`、`opacity` 中出现裸数字即失败。
 - 每端为以下页面保存浅色、深色、大字号截图：录音列表、录音详情、录音卡、设置、空状态。
 - 若复制 claviger 代码而不只是参考数值，须在第三方许可中保留其 ISC 版权声明。

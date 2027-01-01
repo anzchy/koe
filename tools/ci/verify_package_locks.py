@@ -57,9 +57,14 @@ def verify_lock(path):
     except PackageLockFailure:raise
     except (ValueError,TypeError,AttributeError,KeyError):raise PackageLockFailure('PACKAGE_LOCK_INVALID') from None
 
+def production_packages(repo):
+    """KoeApp joins once its directory exists; older checkouts stay valid."""
+    app=Path(repo)/'apps/apple/KoeApp'
+    return PACKAGES+(('KoeApp',) if app.exists() or app.is_symlink() else ())
+
 def verify_production_locks(repo):
     if not uses_store(repo):return False # P1-only fixtures/older checkouts have no Store dependency
-    for package in PACKAGES:verify_lock(Path(repo)/'apps/apple'/package/'Package.resolved')
+    for package in production_packages(repo):verify_lock(Path(repo)/'apps/apple'/package/'Package.resolved')
     return True
 
 _ANSI=re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
@@ -103,7 +108,7 @@ def main():
         if args.requires_store:return 0 if uses_store(args.repo) else 3
         required=verify_production_locks(args.repo)
         if args.project_lock:verify_lock(args.project_lock)
-        print(json.dumps(dict(check='production-package-locks',status='PASS',locks=3 if required else 0,project=bool(args.project_lock)),sort_keys=True))
+        print(json.dumps(dict(check='production-package-locks',status='PASS',locks=len(production_packages(args.repo)) if required else 0,project=bool(args.project_lock)),sort_keys=True))
         return 0
     except PackageLockFailure as error:
         print(json.dumps(dict(check='production-package-locks',status='FAIL',reason=str(error)),sort_keys=True));return 1
