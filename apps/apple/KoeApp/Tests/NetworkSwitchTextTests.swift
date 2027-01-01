@@ -49,7 +49,25 @@ import Testing
         #expect(SwitchEnding.expired.title != SwitchEnding.hotspotLost.title && SwitchEnding.hotspotLost.note != nil)
     }
 
+    @Test func quitNoticePromisesOnlyWhatHappens() {
+        #expect(QuitNotice.stopsAndCloses.text.contains("请录音卡关闭热点"))
+        #expect(QuitNotice.closesAgain.text.contains("再请") && QuitNotice.closesAgain.text.contains("不一定"))
+        #expect(QuitNotice.cannotClose.text.contains("无法关闭") && QuitNotice.cannotClose.text.contains("请自己确认"))
+        for notice in [QuitNotice.alreadyClosed, .cannotClose] { #expect(!notice.text.contains("请录音卡")) }
+        for notice in QuitNotice.allCases { #expect(notice.text.contains("下次启动")) }
+    }
+
+    // What is not known is not stated as a fact, and nothing is promised that may not follow.
+    @Test func wordsDoNotClaimMoreThanIsKnown() {
+        #expect(OriginalNetwork.noAddress.text.contains("无法判断") && OriginalNetwork.noAddress.text.contains("IPv4"))
+        #expect(SwitchEnding.notOpened.title.contains("没能确认")) // the card may just not have answered
+        for status in JoinStatus.allCases { #expect(!status.text.contains("正在重试")) } // not when the user has to ask
+        #expect(!SwitchPhase.connected.note.contains("热点上的")) // the port may be another device's
+        #expect(!SwitchPhase.joining(.waiting).note.contains("自动"))
+    }
+
     @Test func everyStateHasItsOwnWords() {
+        #expect(Set(QuitNotice.allCases.map(\.text)).count == QuitNotice.allCases.count)
         #expect(Set(JoinStatus.allCases.map(\.text)).count == JoinStatus.allCases.count)
         #expect(Set(SwitchRefusal.allCases.map(\.note)).count == SwitchRefusal.allCases.count)
         #expect(Set(SwitchNote.allCases.map(\.text)).count == SwitchNote.allCases.count)

@@ -1,7 +1,7 @@
 import Testing
 @testable import KoeAppCore
 
-@MainActor @Suite struct NetworkDemoTests {
+@MainActor @Suite(.timeLimit(.minutes(1))) struct NetworkDemoTests {
     /// Plays one demo without real waiting and returns it once `isShown`.
     private func play(_ name: String, until isShown: (SwitchPhase) -> Bool) async -> NetworkSwitchModel? {
         guard let demo = DemoSwitches.steps[name] ?? DemoSwitches.results[name] else { return nil }
@@ -16,7 +16,7 @@ import Testing
 
     @Test func everyStepCanBeLookedAt() async {
         let expected: [String: SwitchPhase] = [
-            "looking": .looking, "confirm": .confirming([]), "notes": .confirming([.wifiOff, .otherNetwork, .vpn]),
+            "login": .enteringLogin, "looking": .looking, "confirm": .confirming([]), "notes": .confirming([.wifiOff, .otherNetwork, .vpn]),
             "similar-confirm": .confirming([.similarRange]),
             "no-adapter": .refused(.noAdapter), "several": .refused(.severalAdapters), "unsettled": .refused(.unsettled),
             "not-recorded": .refused(.notRecorded), "preparing": .preparing,
@@ -66,6 +66,8 @@ import Testing
     @Test func loginStatesCanBeLookedAt() async {
         let missing = await play("import") { $0 == .confirming([]) }
         #expect(missing?.login.state == .missing)
+        let asked = await play("login") { $0 == .enteringLogin }
+        #expect(asked?.login.state == .missing)
         let unreadable = await play("unreadable") { $0 == .confirming([]) }
         #expect(unreadable?.login.state == .unreadable)
     }

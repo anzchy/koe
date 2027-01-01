@@ -33,10 +33,11 @@ private actor AccessPhysical: BluetoothConnection {
     private var replies: [Data]
     private var used = false
     private var hotspot: HotspotLinkStub?
+    private let closing: CloseGate?
     private let notice = AsyncStream<BluetoothNotice>.makeStream()
 
-    init(generation: UUID, ledger: AccessLedger, serial: String, payload: [Data]) throws {
-        self.generation = generation; self.ledger = ledger; self.payload = payload
+    init(generation: UUID, ledger: AccessLedger, serial: String, payload: [Data], closing: CloseGate?) throws {
+        self.generation = generation; self.ledger = ledger; self.payload = payload; self.closing = closing
         let information = Data([0x81, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0, 0, 2, 5, 3, 0, 0, 0])
         let identity = Data([0x82]) + Data(serial.utf8) + Data(repeating: 0, count: 15 - serial.utf8.count)
         let challenge = Data([0xc2, 1, 0]) + Data(0..<12) + Data([0])
@@ -73,7 +74,21 @@ private actor AccessPhysical: BluetoothConnection {
         return link
     }
     func notices() -> AsyncStream<BluetoothNotice> { notice.stream }
-    func close() async { notice.continuation.finish(); await hotspot?.disconnect(); await ledger.didClose(generation) }
+    func close() async {
+        if hotspot != nil { await closing?.pass() }
+        notice.continuation.finish(); await hotspot?.disconnect(); await ledger.didClose(generation)
+    }
+}
+
+// Bluetooth that does not let go of a hotspot's connection until the test says so, or after
+// 10 s, so that a missing limit fails the test instead of holding up the run.
+private actor CloseGate {
+    private var isOpen = false
+    func open() { isOpen = true }
+    func pass() async {
+        let end = ContinuousClock.now.advanced(by: .seconds(10))
+        while !isOpen, ContinuousClock.now < end { try? await ContinuousClock().sleep(for: .milliseconds(5)) }
+    }
 }
 
 private actor AccessRadio: BluetoothRadio {
@@ -82,7 +97,8 @@ private actor AccessRadio: BluetoothRadio {
     private var serial = "SYNTHETIC-01"
     private let card = BluetoothAdvertisement(id: UUID(), name: "Get-Synthetic", companyID: 0x544a,
         manufacturerData: Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0, 0, 2, 5]))
-    init(payload: [Data] = []) { self.payload = payload }
+    private let closing: CloseGate?
+    init(payload: [Data] = [], closing: CloseGate? = nil) { self.payload = payload; self.closing = closing }
     func replaceCard() { serial = "SYNTHETIC-02" }
     func availability() -> BluetoothAvailability { .available }
     func waitForAuthorization() -> BluetoothAvailability { .available }
@@ -91,7 +107,7 @@ private actor AccessRadio: BluetoothRadio {
     }
     func connect(id: UUID, generation: UUID) async throws -> any BluetoothConnection {
         guard id == card.id else { throw BluetoothFailure.unavailable }
-        let link = try AccessPhysical(generation: generation, ledger: ledger, serial: serial, payload: payload)
+        let link = try AccessPhysical(generation: generation, ledger: ledger, serial: serial, payload: payload, closing: closing)
         await ledger.didOpen(generation)
         return link
     }
@@ -232,6 +248,23 @@ private func whenIdle<T: Sendable>(_ body: @Sendable () async throws -> T) async
         #expect(await radio.ledger.open.isEmpty)
         #expect(try await access.snapshot().entries.count == 1)
         #expect(await radio.ledger.downloads.isEmpty)
+        await access.disconnect()
+    }
+
+    @Test func givingUpTheHotspotConnectionEndsWithinItsLimit() async throws {
+        let gate = CloseGate(), radio = AccessRadio(closing: gate), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        _ = try await access.makeDownloadSource(grant)
+        let timing = HotspotTiming(open: .seconds(5), close: .seconds(5), end: .milliseconds(200))
+        let hotspot = try await access.makeHotspot(grant, timing: timing)
+        try await hotspot.controller.open()
+        #expect(await hotspot.controller.close() == .closed)
+        await hotspot.end()
+        #expect(await radio.ledger.open.count == 1) // Bluetooth still holds it, so nothing else may connect
+        await #expect(throws: CardDownloadFailure.busy) { try await access.snapshot() }
+        await gate.open()
+        try await downloadEventually { await radio.ledger.open.isEmpty }
+        try await downloadEventually { (try? await access.snapshot())?.entries.count == 1 } // usable again
         await access.disconnect()
     }
 

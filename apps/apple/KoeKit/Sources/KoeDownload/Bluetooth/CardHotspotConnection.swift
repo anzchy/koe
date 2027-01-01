@@ -1,5 +1,5 @@
 import Foundation
-import KoeSession
+@_spi(CardAccess) import KoeSession
 import KoeTransport
 
 /// The hotspot of the card that was authorized, for one opening.
@@ -13,13 +13,16 @@ public struct CardHotspotConnection: Sendable {
     private let link: GrantedHotspotLink
 
     init(access: BluetoothCardAccess, authorization: CardDownloadAuthorization, timing: HotspotTiming) {
-        link = GrantedHotspotLink(access: access, authorization: authorization)
+        link = GrantedHotspotLink(access: access, authorization: authorization, limit: timing.end)
         controller = HotspotController(link: link, timing: timing)
         session = authorization.snapshot.session
     }
 
     /// Closes the Bluetooth connection, so that the list can be read again. Close the
     /// controller first: afterwards nothing can switch this hotspot off.
+    ///
+    /// Returns within `HotspotTiming.end`. If Bluetooth has not let go by then, closing goes
+    /// on by itself, and until it is done reading the list is refused as busy.
     public func end() async { await link.end() }
 }
 
@@ -27,14 +30,16 @@ public struct CardHotspotConnection: Sendable {
 private actor GrantedHotspotLink: HotspotLink {
     private let access: BluetoothCardAccess
     private let authorization: CardDownloadAuthorization
+    private let limit: Duration
     private var isUsed = false
     private var isEnded = false
     private var connection: (any BluetoothConnection)?
     private var native: (any HotspotLink)?
 
-    init(access: BluetoothCardAccess, authorization: CardDownloadAuthorization) {
+    init(access: BluetoothCardAccess, authorization: CardDownloadAuthorization, limit: Duration) {
         self.access = access
         self.authorization = authorization
+        self.limit = limit
     }
 
     func replies() async throws -> AsyncThrowingStream<HotspotReply, any Error> {
@@ -67,7 +72,12 @@ private actor GrantedHotspotLink: HotspotLink {
     }
 
     private func close(_ connection: any BluetoothConnection) async {
-        await connection.close()
-        await access.release(authorization, generation: connection.generation)
+        let access = access, authorization = authorization, limit = limit
+        let closing = Task {
+            await connection.close()
+            await access.release(authorization, generation: connection.generation)
+        }
+        // In a task of its own: a cancelled caller waits as well.
+        _ = await Task { try await cardDeadline(limit) { await closing.value } }.result
     }
 }

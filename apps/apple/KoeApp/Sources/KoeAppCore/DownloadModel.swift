@@ -65,6 +65,8 @@ import Observation
     @ObservationIgnored private var recoversLater = false
     /// Guides the user to the card's hotspot. Only for a batch over Wi-Fi.
     private var network: NetworkSwitchModel?
+    /// The card's serial number, for its hotspot login. Never shown.
+    @ObservationIgnored private var account: String?
     /// The approved transfer, from its offer until its hotspot is over.
     @ObservationIgnored private var wifi: WiFiRun?
     /// From the offer until the hotspot was asked to close, or was not needed.
@@ -153,10 +155,18 @@ import Observation
     }
 
     /// Downloads what is chosen on the connected card, over its hotspot. The user is asked
-    /// before the network changes.
+    /// for the hotspot's login if it is not stored yet, and before the network changes. Until
+    /// the login is there nothing has begun.
     public func start(from card: CardModel, switching network: NetworkSwitchModel) {
         guard canStart(from: card, switching: network) else { return }
-        launch(from: card, over: network)
+        #if DEBUG
+        if isDemo { launch(from: card, over: network); return }
+        #endif
+        guard case .verifiedSerial(let account)? = card.list.choice?.snapshot.session.identity else { return }
+        network.prepareLogin(for: account) {
+            self.account = account
+            self.launch(from: card, over: network)
+        }
     }
 
     /// Downloads what is chosen on the connected card.
@@ -549,7 +559,12 @@ import Observation
         let index = items.firstIndex { $0.id == current }
         switch action {
         case .showFolder, .useBluetooth: break
-        case .useWiFi: run(.approving) { await self.offerWiFi() }
+        case .useWiFi:
+            guard let network, let account else { return }
+            network.prepareLogin(for: account) {
+                guard self.actions.contains(.useWiFi) else { return } // the batch has ended meanwhile
+                self.run(.approving) { await self.offerWiFi() }
+            }
         case .end: run(.confirming, phase: .stopping) { await self.finish(.partial) }
         case .retry:
             guard let index else { return }
@@ -608,6 +623,7 @@ import Observation
         if isDemo { show(.finished(.cancelled)); return }
         #endif
         if case .paused = phase {
+            if network?.phase == .enteringLogin { network?.cancel() }
             run(.confirming, phase: .stopping) { await self.finish(.cancelled) }
             return
         }
@@ -691,6 +707,7 @@ import Observation
         current = nil
         usesLibrary = false
         network = nil
+        account = nil
         wifi = nil
         wifiProblem = nil
         isOverWiFi = false

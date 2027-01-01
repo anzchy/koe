@@ -60,12 +60,19 @@ public struct HotspotRun<Value: Sendable>: Sendable {
     public let closure: HotspotClosure
 }
 public struct HotspotTiming: Sendable {
+    // For the card's answer, counted from the end of the write.
     public let open: Duration
     public let close: Duration
     public let closeAttempts: Int
+    // For the link to take one command. Afterwards it counts as possibly sent.
+    public let write: Duration
+    // For giving up the Bluetooth connection, see `CardHotspotConnection.end()`.
+    public let end: Duration
     // Opening takes about 8 s on the verified card.
-    public init(open: Duration = .seconds(30), close: Duration = .seconds(10), closeAttempts: Int = 2) {
+    public init(open: Duration = .seconds(30), close: Duration = .seconds(10), closeAttempts: Int = 2,
+                write: Duration = .seconds(5), end: Duration = .seconds(10)) {
         self.open = open; self.close = close; self.closeAttempts = max(1, closeAttempts)
+        self.write = write; self.end = end
     }
 }
 
@@ -83,6 +90,7 @@ public actor HotspotController {
     private let timing: HotspotTiming
     private var pump: Task<Void, Never>?
     private var pending: Pending?
+    private var writing: (id: UUID, waiter: CheckedContinuation<SendOutcome, Never>)?
     private var opening: Task<Verdict, Never>?
     private var closing: Task<HotspotClosure, Never>?
     private var mayBeOn = false
@@ -124,7 +132,8 @@ public actor HotspotController {
     }
 
     // Safe to call at any time and more than once. Runs to its own end even if the
-    // caller is cancelled. An unconfirmed result may be retried by calling again.
+    // caller is cancelled, and within the limits of `timing` even if the link never
+    // returns from a write. An unconfirmed result may be retried by calling again.
     public func close() async -> HotspotClosure {
         if let closing { return await closing.value }
         let task = Task { await self.performClose() }
@@ -162,11 +171,8 @@ public actor HotspotController {
         let id = UUID()
         pending = Pending(id: id, wanted: wanted)
         defer { pending = nil }
-        let outcome: SendOutcome
         if wanted { mayBeOn = true }
-        do { outcome = try await sender.send(command: HotspotCommandPolicy.command, body: Data([wanted ? 1 : 0]), submission: id) }
-        catch { outcome = .unknown }
-        switch outcome {
+        switch await write(wanted, submission: id) {
         case .notSent:
             if wanted { mayBeOn = false }
             else { try? await ContinuousClock().sleep(for: .milliseconds(200)) }
@@ -187,6 +193,32 @@ public actor HotspotController {
                 else { pending?.waiter = continuation }
             }
         } onCancel: { Task { await self.settle(id, .failed(.cancelled)) } }
+    }
+    // Not ended by cancellation: the next command may not overtake this one. A write that
+    // takes too long may still reach the card, so it is `unknown` and never `notSent`.
+    private func write(_ wanted: Bool, submission id: UUID) async -> SendOutcome {
+        let sender = sender, limit = timing.write
+        let timer = Task { [weak self] in
+            do { try await ContinuousClock().sleep(for: limit) } catch { return }
+            await self?.written(id, .unknown)
+        }
+        defer { timer.cancel() }
+        return await withCheckedContinuation { waiter in
+            writing = (id: id, waiter: waiter)
+            Task { [weak self] in
+                let outcome: SendOutcome
+                do { outcome = try await sender.send(command: HotspotCommandPolicy.command, body: Data([wanted ? 1 : 0]), submission: id) }
+                catch { outcome = .unknown }
+                await self?.written(id, outcome)
+            }
+        }
+    }
+    // Only the first result of the current write counts. A late one belongs to an earlier
+    // command and must not answer for this one.
+    private func written(_ id: UUID, _ outcome: SendOutcome) {
+        guard let current = writing, current.id == id else { return }
+        writing = nil
+        current.waiter.resume(returning: outcome)
     }
     private func settle(_ id: UUID, _ verdict: Verdict) {
         guard var current = pending, current.id == id, current.verdict == nil else { return }

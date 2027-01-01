@@ -257,6 +257,13 @@ actor JoiningNetwork: NetworkReader {
     func systemReportsNetwork() -> Bool { true }
 }
 
+/// Whether the switch still waits between its readings.
+private final class Patience: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    var isOver: Bool { state.withLock { $0 } }
+    func end() { state.withLock { $0 = true } }
+}
+
 /// The simulated card with its hotspot and a real file service, the real library in an
 /// isolated folder, and the switch with invented network states.
 @MainActor struct WiFiFixture {
@@ -266,44 +273,81 @@ actor JoiningNetwork: NetworkReader {
     let reader: JoiningNetwork
     let marker: MemorySwitchMarker
     let network: NetworkSwitchModel
+    let store: MemoryCredentialStore
+    private let patience = Patience()
     var downloads: DownloadModel { base.downloads }
     var radio: DemoRadio { base.radio }
 
     init(_ names: [String] = ["one"], replies: [String: LoopbackCard.Reply] = [:], in folder: TestFolder? = nil,
          storage: DownloadStorage = DownloadStorage(), marker: MemorySwitchMarker = MemorySwitchMarker(),
-         approvalLifetime: Duration = .seconds(120)) async throws {
+         approvalLifetime: Duration = .seconds(120), write: Duration = .seconds(5), hasLogin: Bool = true) async throws {
         let files = names.map { ($0, DownloadFixture.audio($0)) }
         server = try LoopbackCard(files: Dictionary(uniqueKeysWithValues: files), replies: replies)
         sockets = LoopbackNetwork(port: try await server.start())
         let route = WiFiRoute(network: sockets, endpoint: { try WiFiEndpoint(address: "127.0.0.1", port: 1) },
-                              hotspot: HotspotTiming(open: .seconds(10), close: .milliseconds(500)),
+                              hotspot: HotspotTiming(open: .seconds(10), close: .milliseconds(500), write: write),
                               transfer: WiFiDownloadTiming(connect: .seconds(10), trailingQuiet: .milliseconds(50),
                                                            approvalLifetime: approvalLifetime))
         base = try await DownloadFixture(names, in: folder, storage: storage, wifi: route)
         reader = JoiningNetwork(base.radio)
         self.marker = marker
         let login = try HotspotLogin.make(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase).get()
-        let store = MemoryCredentialStore([.hotspot: [Synthetic.card.serial: login.stored]])
-        let pause: Pause = { _ in try? await Task.sleep(for: .milliseconds(1)) }
+        store = MemoryCredentialStore(hasLogin ? [.hotspot: [Synthetic.card.serial: login.stored]] : [:])
+        let patience = patience
+        let pause: Pause = { _ in if !patience.isOver { try? await Task.sleep(for: .milliseconds(1)) } }
         let logins = HotspotLoginModel(store: store, pasteboard: StubPasteboard()) { try? await Task.sleep(for: $0) }
-        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 1_000_000)
+        // Longer than any test waits. Without pauses, as after `letGo`, it is over soon.
+        network = NetworkSwitchModel(reader: reader, marker: marker, login: logins, pause: pause, joinLimit: 20_000)
     }
+
+    // The time limit of the suite cancels only the test. The steps of the models run in tasks
+    // of their own, so if a broken rule keeps them waiting, a test that waits for them would
+    // never end. Every wait without an end of its own goes through here.
+    func lettingGoIfCancelled<Value: Sendable>(_ wait: @MainActor () async -> Value) async -> Value {
+        await withTaskCancellationHandler {
+            await wait()
+        } onCancel: {
+            Task { await self.letGo() }
+        }
+    }
+
+    /// Opens whatever holds a step, and ends the download and the switch.
+    private func letGo() async {
+        server.release()
+        server.stop()
+        patience.end()
+        await radio.hold { _ in false }
+        await radio.release()
+        network.cancel()
+        downloads.cancelAll()
+    }
+
+    func settle() async { await lettingGoIfCancelled { await network.settle() } }
+    func settleDownloads() async { await lettingGoIfCancelled { await downloads.settle() } }
+    func perform(_ action: DownloadAction) async { await lettingGoIfCancelled { await base.perform(action) } }
+    func endForQuit() async { await lettingGoIfCancelled { await network.endForQuit() } }
+    func stopDownloads() async -> Bool { await lettingGoIfCancelled { await downloads.stop() } }
+    func closeLibrary() async -> Bool { await lettingGoIfCancelled { await base.app.close() } }
 
     /// Ends within its own time, so that a broken rule is reported and holds nothing up.
     func wait(until condition: () async -> Bool) async -> Bool { await base.card.wait(tries: 1_000, until: condition) }
 
-    /// Chooses everything and waits for the question whether to switch.
-    func offer() async -> Bool {
+    /// Chooses everything and asks for a transfer over Wi-Fi.
+    func choose() {
         base.card.model.list.selectAllNew()
         downloads.start(from: base.card.model, switching: network)
+    }
+
+    /// The same, up to the question whether to switch.
+    func offer() async -> Bool {
+        choose()
         return await isAsked()
     }
 
     /// Starts and stops at the first request of the check for the whole batch.
     func startUntilApproving() async -> Bool {
         await radio.hold { $0 == .list }
-        base.card.model.list.selectAllNew()
-        downloads.start(from: base.card.model, switching: network)
+        choose()
         while true {
             guard await wait(until: { await radio.isHolding }) else { return false }
             if downloads.phase == .running(.approving) { return true }
@@ -335,7 +379,7 @@ actor JoiningNetwork: NetworkReader {
     /// The user has read the result of the switch.
     func finishSwitch() async {
         network.finish()
-        await network.settle()
+        await settle()
     }
 
     var report: SwitchReport? {
@@ -343,7 +387,7 @@ actor JoiningNetwork: NetworkReader {
     }
 
     func close() async {
-        #expect(await base.app.close())
+        #expect(await closeLibrary())
         server.stop()
     }
 }

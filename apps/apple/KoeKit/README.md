@@ -41,6 +41,8 @@ the stubs are synthetic descriptors; no recording files are opened.
 - `HotspotController` switches the card hotspot over one reserved, authenticated
   Bluetooth connection. `HotspotCommandPolicy` allows only on, off and status; the
   close result is `closed`, `stillOpen`, `unknown` or `notOpened`, never assumed.
+  `HotspotTiming` limits every step, also a write that never returns: that command counts
+  as possibly sent (`sendUnconfirmed`), and its late result is dropped.
 - `BluetoothCardAccess.makeHotspot(_:)` gives the App that controller under a download
   authorization (#74). It connects only when the controller opens, and holds the card's
   only connection until `end()`. `approve` refuses it unless the selection comes from the

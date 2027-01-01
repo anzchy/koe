@@ -27,9 +27,13 @@ struct DemoSwitch: Sendable {
     var unfinished: OriginalKind?
     var hasLogin = true
     var readsLogin = true
+    /// Starts with the question for the login, as before a transfer.
+    var asksLogin = false
     /// Whether the simulated user agrees, and later stops the transfer.
     var agrees = true
     var cancels = false
+    /// Whether the simulated user says to have joined, where koe does not check by itself.
+    var saysJoined = false
     /// By default many more readings than anyone would watch.
     var joinLimit = 1_000_000
 
@@ -58,14 +62,31 @@ struct DemoSwitch: Sendable {
         model.load()
         await model.settle()
         guard model.phase == .idle else { return } // an unfinished switch is shown instead
-        model.offer(DemoHotspot(demo: demo, network: network), account: DemoSwitches.account)
+        let hotspot = DemoHotspot(demo: demo, network: network)
+        if demo.asksLogin {
+            model.prepareLogin(for: DemoSwitches.account) { model.offer(hotspot, account: DemoSwitches.account) }
+            return
+        }
+        model.offer(hotspot, account: DemoSwitches.account)
         guard demo.hold != .looking else { return }
         await model.settle()
         guard demo.agrees else { return }
         model.start()
-        guard demo.cancels else { return }
-        while model.phase != .confirmed, !Task.isCancelled { await pause(.milliseconds(100)) }
-        model.cancel()
+        if demo.saysJoined, await reaches({ $0 == .joining(.similarRange) }) { model.checkNow() }
+        if demo.cancels, await reaches({ $0 == .confirmed }) { model.cancel() }
+    }
+
+    /// Waits for a phase. Gives up when the switch ends without it.
+    private func reaches(_ isWanted: (SwitchPhase) -> Bool) async -> Bool {
+        while !Task.isCancelled {
+            let phase = model.phase
+            if isWanted(phase) { return true }
+            switch phase {
+            case .idle, .enteringLogin, .confirming, .refused, .finished: return false
+            case .looking, .preparing, .joining, .connected, .confirmed, .closing, .restoring: await pause(.milliseconds(100))
+            }
+        }
+        return false
     }
 }
 
@@ -81,6 +102,7 @@ struct DemoSwitch: Sendable {
         "confirm": DemoSwitch(agrees: false),
         "notes": DemoSwitch(before: WiFiReading(radio: .off, hasOtherNetwork: true, hasVPN: true), agrees: false),
         "similar-confirm": DemoSwitch(before: card, agrees: false),
+        "login": DemoSwitch(hasLogin: false, asksLogin: true),
         "import": DemoSwitch(hasLogin: false, agrees: false),
         "unreadable": DemoSwitch(readsLogin: false, agrees: false),
         "no-adapter": DemoSwitch(before: WiFiReading(radio: .missing)),
@@ -107,15 +129,16 @@ struct DemoSwitch: Sendable {
 
     static let results: [String: DemoSwitch] = [
         "likely": DemoSwitch(),
-        "confirmed": DemoSwitch(before: off, after: off),
+        "confirmed": DemoSwitch(before: off, after: off, saysJoined: true),
         "different": DemoSwitch(after: office),
         "on-card": DemoSwitch(after: card),
         "not-connected": DemoSwitch(after: WiFiReading(radio: .on)),
+        "no-ipv4": DemoSwitch(after: WiFiReading(radio: .on, isJoined: true)),
         "wifi-still-off": DemoSwitch(after: off),
-        "wifi-still-on": DemoSwitch(before: off, after: home),
+        "wifi-still-on": DemoSwitch(before: off, after: home, saysJoined: true),
         "unknown": DemoSwitch(changesConstantly: true),
         "offline": DemoSwitch(reportsNetwork: false),
-        "cancelled": DemoSwitch(hold: .using, cancels: true),
+        "cancelled": DemoSwitch(hold: .using, cancels: true, joinLimit: 300),
         "not-opened": DemoSwitch(closure: .notOpened, opens: false),
         "expired": DemoSwitch(stopped: .expired),
         "hotspot-lost": DemoSwitch(check: .over(.hotspotLost)),

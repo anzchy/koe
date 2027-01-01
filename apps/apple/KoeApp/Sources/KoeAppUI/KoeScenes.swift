@@ -3,20 +3,22 @@ import SwiftUI
 
 /// The main window, the settings window and the menu commands.
 public struct KoeScenes: Scene {
-    fileprivate static let mainWindow = "main"
+    static let mainWindow = "main"
     private let model: AppModel
     private let card: CardModel
     private let network: NetworkSwitchModel
+    private let quitter: AppQuitter?
 
-    public init(model: AppModel, card: CardModel, network: NetworkSwitchModel) {
+    public init(model: AppModel, card: CardModel, network: NetworkSwitchModel, quitter: AppQuitter? = nil) {
         self.model = model
         self.card = card
         self.network = network
+        self.quitter = quitter
     }
 
     public var body: some Scene {
         Window("koe", id: Self.mainWindow) {
-            MainView(model: model, card: card, network: network)
+            MainView(model: model, card: card, network: network, quitter: quitter)
         }
         .defaultSize(width: KoeTokens.Size.windowWidth, height: KoeTokens.Size.windowHeight)
         .windowResizability(.contentMinSize)

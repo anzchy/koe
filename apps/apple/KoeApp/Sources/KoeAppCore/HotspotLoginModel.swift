@@ -54,6 +54,8 @@ public enum HotspotLoginNotice: Sendable { case copied, notSaved }
         }
     }
 
+    func isReady(for account: String) -> Bool { state == .ready && self.account == account }
+
     public func reload() {
         guard let account, state == .unreadable else { return }
         start { await self.load(for: account) }

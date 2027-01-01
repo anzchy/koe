@@ -54,12 +54,13 @@ struct NetworkSwitchView: View {
     private var isBusy: Bool {
         switch network.phase {
         case .looking, .preparing, .joining, .connected, .confirmed, .closing, .restoring: true
-        case .idle, .confirming, .refused, .finished: false
+        case .idle, .enteringLogin, .confirming, .refused, .finished: false
         }
     }
 
     @ViewBuilder private var content: some View {
         switch network.phase {
+        case .enteringLogin: HotspotLoginView(login: network.login)
         case .confirming(let notes):
             ForEach(notes, id: \.self) { NetworkNote(text: $0.text, isWarning: true) }
             HotspotLoginView(login: network.login)
@@ -115,6 +116,9 @@ struct NetworkSwitchView: View {
     @ViewBuilder private var buttons: some View {
         switch network.phase {
         case .idle, .closing: EmptyView()
+        case .enteringLogin:
+            cancel("取消")
+            if network.login.state == .ready { primary("继续", action: network.useLogin) }
         case .looking, .preparing: cancel("取消")
         case .confirming:
             cancel("取消")
