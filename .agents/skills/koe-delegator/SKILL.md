@@ -52,5 +52,7 @@ P1 的 #15 关闭需全部基础验收及当次完整清单；父票六条以上
 - 预检、派工与统一检查使用 scripts/preflight.py、scripts/dispatch.py、scripts/check.py。
 - 固定提交门禁、后继动作与脱敏报告使用 scripts/advance.py、scripts/reports.py。
 - 通知与消费使用 scripts/listen.py。运行检查方式见各命令 --help。
+- 审核队列与实施派工使用 scripts/agent_session.py，失败对照使用 scripts/red_controls.py。
+- 本机完整检查排队使用 scripts/full_check.py，逐票合入默认分支使用 scripts/merge_chain.py（默认只检查）。用法见[调度工具](references/operations.md#调度工具)。
 
 调度思想参考 Mado Delegator，执行不依赖 Mado 的目录或配置。
