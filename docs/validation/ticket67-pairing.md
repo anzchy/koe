@@ -2,17 +2,17 @@
 
 ## 结论
 
-离线验收已通过本机测试。执行源码 `9f802a5`，叠在待合入的 #66、#78 上。之后又改了断开连接的做法和相关测试，下面的结果不包含这些改动。
+离线验收已通过本机测试。执行源码 `671b0db`，叠在待合入的 #72、#78、#66 上。此后的提交只修改本文。
 
-- App 67 个测试方法全部通过，其中新增的连接测试使用模拟录音卡和内存存储，不碰真实蓝牙或钥匙串。
+- App 70 个测试方法全部通过，其中新增的连接测试使用模拟录音卡和内存存储，不碰真实蓝牙或钥匙串。
 - Koe Release、Koe Debug、KoeProbe 构建通过；Release 包中没有演示内容，也没有钥匙串实测入口。
-- Python 688 项、设计值检查和 Swift 凭据检查通过。
+- Python 689 项、设计值检查和 Swift 凭据检查通过。
 - Faber 静态检查有 1 条提示，逐条核实后判定为误报，运行时未测。这条 `macos.layout.tokens` 指向自动生成的 `KoeTokens.swift`，是已知误报。
 - 环境是 macOS 27.0.1、Swift 6.4.4，不代替目标 macOS 26 CI。
 
 ## 失败对照
 
-逐个改坏实现后运行连接测试，24 项全部按预期失败：
+逐个改坏实现后运行连接测试，29 项全部按预期失败：
 
 | 改坏的规则 | 失败的测试 |
 |---|---|
@@ -37,11 +37,14 @@
 | 取消后导入或读取仍改状态（2 项） | `importThatEndsAfterDisconnectingDoesNotReplaceTheNotice`、`readThatEndsAfterCancellingDoesNotChangeThePhase` |
 | 读完已保存的内容前就接受导入 | `transportIsNotImportedBeforeTheSavedValuesWereRead` |
 | 钥匙串恢复后回到起始页 | `keychainThatFailsWhileConnectingCanBeReadAgain` |
+| 断开时等钥匙串写完才关连接（改动前的做法） | `disconnectingClosesTheLinkWhileTheKeychainStillWaits`、`stepAfterDisconnectingWaitsAndUsesANewConnection` |
+| 断开后不重新扫描就连接，或下一步不等上一步结束（2 项） | `stepAfterDisconnectingWaitsAndUsesANewConnection` 等 |
+| 蓝牙关闭或权限被收回说成普通断开，或“重新扫描”没有开始扫描（2 项） | `losingBluetoothWhileConnectedIsReportedAndCanBeScannedAgain` 等 |
 
 ## 已知限制
 
 - 密钥写入默认钥匙串，查询走搜索列表，多数电脑上都是登录钥匙串。没有描述文件时不能设置“仅解锁时可读”，锁屏后钥匙串不一定上锁。
-- 更换密钥会先断开当前连接。失败或取消后保持断开，旧密钥不变。
+- 更换密钥会先断开当前连接；若钥匙串还在等待用户回应，要等它结束才断开。失败或取消后保持断开，旧密钥不变。
 - 固件未验证时不能继续连接，因为 KoeKit 会拒绝；设计规范 §9 已按此修改。
 
 ## 未验证
