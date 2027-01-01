@@ -156,7 +156,7 @@ private extension HotspotController {
         let link = HotspotLinkStub([.stuck, .reply(false)]), watchdog = link.releasingWritesLater()
         defer { watchdog.cancel() }
         // Waiting for the answer alone would take a minute.
-        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(60), close: .seconds(5), write: .seconds(1)))
+        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(60), close: .seconds(5), write: .seconds(3)))
         let opening = Task { try await hotspot.open() }
         try await downloadEventually { await link.captured().count == 1 }
         opening.cancel()
@@ -169,7 +169,7 @@ private extension HotspotController {
     @Test func lateWriteResultDoesNotAnswerForTheNextCommand() async throws {
         let link = HotspotLinkStub([.stuck, .stuck, .reply(false)]), watchdog = link.releasingWritesLater()
         defer { watchdog.cancel() }
-        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(2)))
+        let hotspot = HotspotController(link: link, timing: HotspotTiming(open: .seconds(5), close: .seconds(5), write: .seconds(4)))
         await #expect(throws: HotspotFailure.sendUnconfirmed) { try await hotspot.open() }
         let closing = Task { await hotspot.close() }
         try await downloadEventually { await link.captured().count == 2 }

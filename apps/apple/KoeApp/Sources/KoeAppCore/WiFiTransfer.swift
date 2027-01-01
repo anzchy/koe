@@ -8,7 +8,8 @@ struct WiFiRoute: Sendable {
     var network: any WiFiByteConnecting = LocalNetworkConnector()
     var endpoint: @Sendable () async throws -> WiFiEndpoint = { try WiFiEndpoint(cardAddress: CardRange.address) }
     var hotspot = HotspotTiming()
-    var transfer = WiFiDownloadTiming()
+    /// Asked for each check of the list, so that tests can let only one of them expire.
+    var transfer: @Sendable () -> WiFiDownloadTiming = { WiFiDownloadTiming() }
 }
 
 /// Whether a real reply has shown that the other side is the card.
@@ -88,11 +89,13 @@ struct ApprovedTransfer: Sendable {
         case .closed, .notOpened, .unknown(.connectionLost):
             // Nothing more can be asked of this connection, and the list needs a new one.
             await transfer.connection.end()
-            downloads?.hotspotClosed(self, isOver: true)
-        case .stillOpen, .unknown: downloads?.hotspotClosed(self, isOver: false)
+            downloads?.hotspotClosed(self, HotspotEnd(closure), isOver: true)
+        case .stillOpen, .unknown: downloads?.hotspotClosed(self, HotspotEnd(closure), isOver: false)
         }
         return closure
     }
+
+    var canClose: Bool { !transfer.connection.isGone }
 
     func unused() { downloads?.hotspotUnused(self) }
 

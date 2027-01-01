@@ -33,6 +33,8 @@ import Observation
     public private(set) var isOverWiFi = false
     /// The user is asked whether the rest may be downloaded over Bluetooth.
     public private(set) var isConfirmingBluetooth = false
+    /// The card did not confirm that its hotspot was closed.
+    public private(set) var mayHotspotBeOpen = false
 
     /// Given to KoeKit when a card is connected.
     let candidates = CardCandidates()
@@ -474,8 +476,10 @@ import Observation
 
     /// Called after each attempt to close the hotspot. Until it `isOver`, the card's only
     /// connection is kept for another attempt, and its list cannot be read.
-    func hotspotClosed(_ run: WiFiRun, isOver: Bool) {
+    func hotspotClosed(_ run: WiFiRun, _ end: HotspotEnd, isOver: Bool) {
         guard wifi === run else { return }
+        // One that was not opened says nothing about an earlier one.
+        if end != .notOpened { mayHotspotBeOpen = end != .closed }
         if isOver || skipsOriginals {
             wifi = nil
             self.run(.confirmingAll, phase: skipsOriginals ? .stopping : nil) { await self.goOnAfterWiFi() }

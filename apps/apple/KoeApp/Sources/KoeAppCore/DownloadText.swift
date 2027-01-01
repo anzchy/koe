@@ -31,7 +31,7 @@ public struct DownloadText: Sendable {
         }
     }
 
-    public func note(_ phase: DownloadPhase, saved: Int, unregistered: Int, total: Int) -> String {
+    public func note(_ phase: DownloadPhase, saved: Int, unregistered: Int, total: Int, mayHotspotBeOpen: Bool = false) -> String {
         switch phase {
         case .idle: ""
         case .running(.recovering): "koe 正在检查上次保存在本机的录音，完成后会自动开始这次下载。"
@@ -44,13 +44,20 @@ public struct DownloadText: Sendable {
         case .running(.switching): "请按弹出的窗口操作。还没有开始传输。"
         case .running(.requesting): "热点开着时读不到卡上清单，原件要等热点关闭后统一核对。"
         case .running(.closing): "已入库的录音不受影响。关闭后会用蓝牙核对卡上原件。"
-        case .running(.confirmingAll): "录音已入库，热点已不再使用。正在用蓝牙读取清单，确认原件是否仍在卡上。"
+        case .running(.confirmingAll): confirmingAll(saved: saved, mayHotspotBeOpen: mayHotspotBeOpen)
         case .paused(let problem): problem.note
         case .finished(.failed(let problem)): problem.noteBeforeStart
         case .stopping: "已入库的录音不受影响。"
         case .finished(.completed): "\(total) 条录音都在录音库中。"
         case .finished(.partial), .finished(.cancelled): summary(saved: saved, unregistered: unregistered, total: total)
         }
+    }
+
+    /// Also shown when nothing was saved, or when the card did not confirm the closing.
+    private func confirmingAll(saved: Int, mayHotspotBeOpen: Bool) -> String {
+        (saved > 0 ? "已入库的录音不受影响。" : "还没有录音入库。")
+            + (mayHotspotBeOpen ? "koe 已不再使用热点连接，但卡热点可能还开着。" : "koe 已不再使用热点连接。")
+            + (saved > 0 ? "正在用蓝牙读取清单，确认原件是否仍在卡上。" : "正在用蓝牙重新读取卡上清单。")
     }
 
     /// A complete file without its registration is neither in the library nor to be downloaded again.

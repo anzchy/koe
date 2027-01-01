@@ -15,7 +15,7 @@ struct DownloadPanel: View {
                 VStack(spacing: KoeTokens.Spacing.tight) {
                     Text(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
                     Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
-                                   total: downloads.items.count))
+                                   total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen))
                         .font(KoeFont.body)
                         .foregroundStyle(.secondary)
                 }

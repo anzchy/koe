@@ -121,6 +121,7 @@ actor StubHotspot: CardHotspot {
     private var answers: [CardCheck]
     private var closures: [HotspotClosure]
     private let refusal: (any Error)?
+    nonisolated let canClose: Bool
     private(set) var events: [Event] = []
     /// What the marker said when the hotspot was about to open.
     private(set) var markerAtOpening: OriginalKind?
@@ -128,7 +129,8 @@ actor StubHotspot: CardHotspot {
 
     /// The last of `answers` and `closures` is repeated.
     init(_ network: StubNetwork, marker: MemorySwitchMarker, joined: WiFiReading? = .card, returned: WiFiReading? = .home,
-         answers: [CardCheck] = [.reachable], closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil, gates: [Gate]) {
+         answers: [CardCheck] = [.reachable], closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil,
+         canClose: Bool = true, gates: [Gate]) {
         self.network = network
         self.marker = marker
         self.joined = joined
@@ -136,6 +138,7 @@ actor StubHotspot: CardHotspot {
         self.answers = answers
         self.closures = closures
         self.refusal = refusal
+        self.canClose = canClose
         self.gates = gates
     }
 
@@ -259,9 +262,9 @@ enum SyntheticHotspot {
     }
 
     func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.reachable],
-                 closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil) -> StubHotspot {
+                 closures: [HotspotClosure] = [.closed], refusal: (any Error)? = nil, canClose: Bool = true) -> StubHotspot {
         StubHotspot(network, marker: marker, joined: joined, returned: returned, answers: answers, closures: closures,
-                    refusal: refusal, gates: steps)
+                    refusal: refusal, canClose: canClose, gates: steps)
     }
 
     /// Waits until the steps asked for so far have ended. To be used instead of waiting for

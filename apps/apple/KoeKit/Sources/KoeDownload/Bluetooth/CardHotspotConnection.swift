@@ -1,6 +1,7 @@
 import Foundation
 @_spi(CardAccess) import KoeSession
 import KoeTransport
+import os
 
 /// The hotspot of the card that was authorized, for one opening.
 ///
@@ -11,6 +12,7 @@ public struct CardHotspotConnection: Sendable {
     /// The session that `WiFiDownloadSource` needs as `hotspotSession`.
     public let session: SessionContext
     private let link: GrantedHotspotLink
+    private let isGivenUp = OSAllocatedUnfairLock(initialState: false)
 
     init(access: BluetoothCardAccess, authorization: CardDownloadAuthorization, timing: HotspotTiming) {
         link = GrantedHotspotLink(access: access, authorization: authorization, limit: timing.end)
@@ -18,12 +20,19 @@ public struct CardHotspotConnection: Sendable {
         session = authorization.snapshot.session
     }
 
+    /// Whether this connection was given up with `end()` or has ended by itself. No command
+    /// can reach the card over it any more. Answered at once.
+    public var isGone: Bool { isGivenUp.withLock { $0 } || controller.isLinkLost }
+
     /// Closes the Bluetooth connection, so that the list can be read again. Close the
     /// controller first: afterwards nothing can switch this hotspot off.
     ///
     /// Returns within `HotspotTiming.end`. If Bluetooth has not let go by then, closing goes
     /// on by itself, and until it is done reading the list is refused as busy.
-    public func end() async { await link.end() }
+    public func end() async {
+        isGivenUp.withLock { $0 = true }
+        await link.end()
+    }
 }
 
 /// Connects and authenticates when the controller first listens, which is when it opens.

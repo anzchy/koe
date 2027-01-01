@@ -260,6 +260,7 @@ private func whenIdle<T: Sendable>(_ body: @Sendable () async throws -> T) async
         try await hotspot.controller.open()
         #expect(await hotspot.controller.close() == .closed)
         await hotspot.end()
+        #expect(hotspot.isGone) // for koe, whatever Bluetooth does
         #expect(await radio.ledger.open.count == 1) // Bluetooth still holds it, so nothing else may connect
         await #expect(throws: CardDownloadFailure.busy) { try await access.snapshot() }
         await gate.open()
@@ -306,7 +307,9 @@ private func whenIdle<T: Sendable>(_ body: @Sendable () async throws -> T) async
         _ = try await access.makeDownloadSource(grant)
         let hotspot = try await access.makeHotspot(grant, timing: steadyHotspot)
         try await hotspot.controller.open()
+        #expect(!hotspot.isGone)
         await access.disconnect()
+        try await downloadEventually { hotspot.isGone }
         #expect(await radio.ledger.open.isEmpty)
         #expect(await hotspot.controller.close() == .unknown(.connectionLost))
     }
