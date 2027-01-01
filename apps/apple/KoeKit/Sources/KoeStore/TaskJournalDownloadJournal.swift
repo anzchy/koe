@@ -382,6 +382,9 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal, DownloadLifec
         retiring = true
         defer { retiring = false }
         if reservation != nil { try await cancelUnusedReservation(); retiredIdentity = proof.identity; return }
+        // Approval failed before it took the library, for example because that was
+        // closed. Entries and calls exist only with an activity: nothing to give back.
+        if activity == nil, unresolved.isEmpty, entries.isEmpty { retiredIdentity = proof.identity; return }
         guard let owner, let activity else { throw StoreIssue.writerBusy }
         if !unresolved.isEmpty { try await resolveCalls() }
         guard unresolved.isEmpty else { throw StoreIssue.writerBusy }

@@ -7,6 +7,7 @@ actor MemoryCredentialStore: CredentialStore {
     private var failsReads = false
     private var failsWrites = false
     private(set) var writes = 0
+    private(set) var reads = 0
     private var held: Operation?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// How many calls are being held.
@@ -37,12 +38,14 @@ actor MemoryCredentialStore: CredentialStore {
     }
 
     func accounts(_ kind: CredentialKind) async throws -> [String] {
+        reads += 1
         await pass(.read)
         if failsReads { throw CredentialFailure(status: -1) }
         return Array((values[kind] ?? [:]).keys)
     }
 
     func read(_ kind: CredentialKind, account: String) async throws -> CredentialValue? {
+        reads += 1
         await pass(.read)
         if failsReads { throw CredentialFailure(status: -1) }
         return values[kind]?[account]
