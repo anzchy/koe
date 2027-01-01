@@ -1,18 +1,18 @@
 # Ticket 114 · 键盘与 VoiceOver：验证摘要
 
-**没有用 VoiceOver 实听，也没有在真实窗口里按过键。** 下面的“会读”，指 App 在该读的时候把正确的文字交给系统，且只交一次。系统怎样读、是否打断，要由人工确认。
+**没有用 VoiceOver 实听。** 按键和焦点在真实窗口里用演示版验收过，见 `ticket115-display.md` 的“前台验收”。 下面的“会读”，指 App 在该读的时候把正确的文字交给系统，且只交一次。系统怎样读、是否打断，要由人工确认。
 
 本机是 macOS 27.0.1、Swift 6.4.4，不代替目标 CI。没有连接录音卡，没有读写真实钥匙串，没有切换网络。
 
 | 项目 | 结果 |
 |---|---|
-| 执行源码 | 待填 |
-| App 测试 | 待填 |
-| 共享包、命令行、Python | 待填 |
-| Koe Release、Koe Debug 编译 | 待填 |
-| 凭据检查 | 待填 |
-| 失败对照 | 待填 |
-| 目标 macOS 26 CI | 以 PR #116 的检查为准 |
+| 执行源码 | `8b77bf5`（#114 与 #115 合在一起）；之后只改了验证文档 |
+| App 测试 | 556 项通过 |
+| 共享包、命令行、Python | 773、15、782 项通过；KoeProbe 204 项通过 |
+| Koe Release、Koe Debug 编译 | 通过；Release 中没有演示代码 |
+| 凭据检查 | 通过 |
+| 失败对照 | 两张票共 79 项，全部按预期失败 |
+| 目标 macOS 26 CI | 以 PR #117 的检查为准 |
 
 规则见 `apps/apple/KoeApp/README.md` 的“快捷键”和“朗读（VoiceOver）”。
 
@@ -34,10 +34,10 @@
 | 热点名称和密码第一次存好、钥匙串读不到会读 | `firstStoredLoginIsRead`、`firstStoredLoginIsReadOnce`、`unreadableLoginIsReadWithTheStep`、`loginThatCannotBeReadIsReadInTheSettings`、`onlyOneWindowReadsTheLogin`；再次失败：`sameFailureOfTheLoginOnceMoreIsNews` |
 | 录音库打不开、上次下载中断各读一次，中断提示读过不再重读 | `libraryAndPlaybackProblemsAreReadOnce`、`interruptedDownloadIsReadOnce`、`interruptedDownloadIsReadWhenItCanBeReached` |
 | ⌘⇧A 之后读选了几条 | `selectingAllNewSaysHowMany`（测文字；菜单和按钮的调用靠代码检查） |
-| 停用的“更换密钥…”“更换…”写明原因 | `lockedValuesSayWhy`（测原因；设置页的显示靠代码检查） |
+| 停用的“更换密钥…”“更换…”写明原因 | `lockedValuesSayWhy`；前台验收看过下载中的设置页 |
 | 热点名称里按回车移到密码 | `returnInTheNameGoesOnToThePassword` |
 | 播放条有描边，增强对比度时更明显 | `playbackBarHasAnEdgeThatStandsOutWithMoreContrast` |
-| 切换窗口开着时 ⌘. 不结束整批 | `menuDoesNotEndTheBatchBehindTheWindow`（测停用条件；菜单的按键没有实测） |
+| 切换窗口开着时 ⌘. 不结束整批 | `menuDoesNotEndTheBatchBehindTheWindow`；前台验收确认菜单项停用，Esc 和 ⌘. 都不停止传输 |
 | 安装说明写明停止传输的后果 | `docs/install-0.0.1.md` 的“Wi-Fi 快传” |
 | 失败用高优先级 | `whatHasFailedIsImportant`、`failuresAreNotCutOff` |
 | 朗读内容不含密钥、密码和设备标识 | `nothingReadContainsASecret` |
@@ -52,6 +52,6 @@
 ## 未验证
 
 - VoiceOver 的实际朗读、连续两句是否打断、高优先级是否有效。
-- 真实窗口中的焦点位置、焦点框，以及切换步骤后焦点落在哪里（#114 之外，等人工查看）。
-- 切换窗口开着时，⌘. 会不会被系统当作 Esc 交给窗口里的“取消”。
+- 焦点框，以及用 Tab 操作播放按钮和进度条：验收时系统的“键盘导航”没有打开。切换步骤后 VoiceOver 光标落在哪里（#114 之外，等人工查看）。
+- 系统会把 ⌘. 当作 Esc 交给窗口：在传输前的步骤里，⌘. 等于窗口里的“取消”；传输中没有作用。
 - 系统设置打开“增强对比度”后的实际画面：测试里直接指定了这个状态。
