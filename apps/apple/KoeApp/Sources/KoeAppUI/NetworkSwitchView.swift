@@ -74,7 +74,7 @@ struct NetworkSwitchView: View {
             if report.ending == .lastTime, let note = earlierDownload { NetworkNote(text: note, isWarning: true) }
             SwitchReportView(report: report, recordings: recordings)
             if network.markerRemains {
-                NetworkNote(text: "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“完成”。", isWarning: true)
+                NetworkNote(text: "没能清除这次切换的记录，下次启动时还会提示。可以再点一次“\(Self.finishTitle(report))”。", isWarning: true)
             }
         case .preparing, .connected, .confirmed, .closing, .restoring: states
         case .idle, .looking, .refused: EmptyView()
@@ -124,22 +124,24 @@ struct NetworkSwitchView: View {
             cancel("取消")
             if network.login.state == .ready { primary("打开热点并切换", action: network.start) }
         case .refused: primary("好", action: network.cancel)
-        case .joining:
+        case .joining(let status):
             cancel("取消")
-            primary("我已加入", action: network.checkNow)
+            primary("我已加入", action: network.checkNow).disabled(status == .checking)
         case .connected, .confirmed: cancel("停止传输")
         case .restoring: cancel("不再等待")
         case .finished(let report):
             if report.needsAttention {
                 Button("稍后处理", action: network.later).keyboardShortcut(.cancelAction)
-                Button("已处理好，结束", action: network.finish)
+                Button(Self.finishTitle(report), action: network.finish)
                 primary("重新检查", action: network.recheck)
             } else {
                 Button("重新检查", action: network.recheck)
-                primary("完成", action: network.finish)
+                primary(Self.finishTitle(report), action: network.finish)
             }
         }
     }
+
+    private static func finishTitle(_ report: SwitchReport) -> String { report.needsAttention ? "已处理好，结束" : "完成" }
 
     private func cancel(_ title: String) -> some View {
         Button(title, action: network.cancel).keyboardShortcut(.cancelAction)
