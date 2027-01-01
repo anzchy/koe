@@ -105,6 +105,8 @@ import KoeStore
         #expect(await next.source.counts().1.isEmpty)
         #expect(try await store.history(for: old.batch)?.items.first(where: { $0.id == old.stable })?.currentAttemptID == pointer)
         #expect(try Data(contentsOf: held) == f.bytes)
+        try await next.queue.retireLifecycle() // shutdown() alone would hide a refused retirement
+        #expect(await c4Occupancy(f.library) == nil)
         await next.queue.shutdown(); await old.cleanup()
     }
 
@@ -313,6 +315,8 @@ import KoeStore
         let counts = await third.source.counts(), item = try await old.item()
         #expect(counts.0 == 0 && counts.1.isEmpty)
         #expect(item.currentAttemptID == previous && item.attempts.count == 2)
+        try await third.queue.retireLifecycle(); try await second.queue.retireLifecycle()
+        #expect(await c4Occupancy(old.fixture.library) == nil)
         await third.queue.shutdown(); await second.queue.shutdown(); await old.cleanup()
     }
 
