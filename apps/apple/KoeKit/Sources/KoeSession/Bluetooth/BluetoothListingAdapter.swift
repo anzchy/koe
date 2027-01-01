@@ -3,21 +3,29 @@ import KoeProtocol
 import KoeTransport
 
 // Builds and checks the two bounded list reads. The caller supplies one verified
-// read-only window per request.
+// read-only window per request. Only a request that may end early gets a check. It accepts
+// exactly the replies that the same strict decoding accepts afterwards; anything else,
+// including unreadable content, waits for the whole window and fails there as before.
 @_spi(CardAccess) public struct BluetoothListingAdapter: ListingAdapter {
-    private let read: @Sendable (ListingRequest, UInt16, Data) async throws -> [Data]
-    public init(read: @escaping @Sendable (ListingRequest, UInt16, Data) async throws -> [Data]) { self.read = read }
+    public typealias Read = @Sendable (ListingRequest, UInt16, Data, BluetoothWindowCheck?) async throws -> [Data]
+    private let read: Read
+    public init(read: @escaping Read) { self.read = read }
     public init(sessions: SessionCoordinator, connections: BluetoothConnectionAdapter) {
-        self.init { request, command, body in
+        self.init { request, command, body, isComplete in
             try await sessions.verify(request.session)
             let link = try await connections.link(for: request.session)
-            let data = try await link.read(session: request.session, command: command, body: body)
+            let data = try await link.read(session: request.session, command: command, body: body, until: isComplete)
             try await sessions.verify(request.session)
             return data
         }
     }
     public func independentCount(_ request: ListingRequest) async throws -> ListingCountReply {
-        let packets = try await read(request, 0x42, Data())
+        var isComplete: BluetoothWindowCheck?
+        if request.mayEndEarly { isComplete = { (try? Self.storageCount($0)) != nil } }
+        let packets = try await read(request, 0x42, Data(), isComplete)
+        return ListingCountReply(request: request, count: try Self.storageCount(packets))
+    }
+    private static func storageCount(_ packets: [Data]) throws -> Int {
         var decoder = FrameDecoder(), count: Int?, free: UInt32?
         for packet in packets {
             for frame in try decoder.append(packet) {
@@ -34,7 +42,7 @@ import KoeTransport
         }
         try decoder.finish()
         guard let count else { throw ListingFailure.unknownCount }
-        return ListingCountReply(request: request, count: count)
+        return count
     }
     public func window(_ request: ListingWindowRequest) async throws -> ListingWindowReply {
         var body = Data()
@@ -42,7 +50,12 @@ import KoeTransport
             guard (1...ReceiveLimits.maximumListCount).contains(number) else { throw TransportFailure.invalidRequest }
             for offset in 0..<4 { body.append(UInt8(truncatingIfNeeded: UInt32(number) >> (offset * 8))) }
         }
-        let data = try await read(request.binding, 0x43, body)
+        var isComplete: BluetoothWindowCheck?
+        if request.binding.mayEndEarly, let previous = request.previous {
+            let range = request.range
+            isComplete = { (try? ListResponse.decodeWindow(notifications: $0, range: range, previous: previous)) != nil }
+        }
+        let data = try await read(request.binding, 0x43, body, isComplete)
         return ListingWindowReply(request: request, notifications: data, windowEnded: true)
     }
 }
