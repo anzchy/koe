@@ -40,9 +40,15 @@ public enum CardProblem: String, CaseIterable, Sendable {
     case unverifiedFirmware, differentCard, keychainUnreadable, unknown
 
     /// Names a cause only where KoeKit or the keychain reported that cause.
-    init(_ error: any Error) {
+    init(_ error: any Error, whileScanning: Bool = false) {
         if error is CredentialFailure { self = .keychainUnreadable; return }
-        switch error as? ConnectionIssue {
+        let issue = error as? ConnectionIssue
+        // While scanning there is no connection that could be lost or repeated.
+        if whileScanning, let issue, [.interrupted, .invalidReply, .staleReply].contains(issue) {
+            self = .scanNotStarted
+            return
+        }
+        switch issue {
         case .bluetoothOff: self = .bluetoothOff
         case .permissionDenied: self = .permissionDenied
         case .noDevice, .invalidSelection: self = .notFound
@@ -52,7 +58,9 @@ public enum CardProblem: String, CaseIterable, Sendable {
         case .connectionFailed: self = .notConnected
         case .interrupted: self = .interrupted
         case .unverifiedFirmware, .firmwareConflict: self = .unverifiedFirmware
-        case .identityChanged, .identityConflict: self = .differentCard
+        // `identityConflict` is left out: the card contradicts itself, and nothing was
+        // compared with a saved serial number.
+        case .identityChanged: self = .differentCard
         case .invalidReply, .staleReply, .missingSerial, .invalidSerial, .authenticationNotSent, .sendUnknown,
              .weakIdentityNotPermitted: self = .notVerified
         default: self = .unknown

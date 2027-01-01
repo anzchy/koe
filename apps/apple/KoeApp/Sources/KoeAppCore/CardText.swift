@@ -49,7 +49,7 @@ extension CardProblem {
         case .bluetoothOff: "打开蓝牙后，回到这里重新扫描。"
         case .permissionDenied: "在系统设置中允许 koe 使用蓝牙，再回到这里重新扫描。"
         case .notFound: "请关闭“得到”App，等卡上白灯闪烁后再试。"
-        case .scanNotStarted: "蓝牙没有及时响应，还不能确定附近有没有录音卡。请重新扫描。"
+        case .scanNotStarted: "蓝牙没有正常响应，还不能确定附近有没有录音卡。请重新扫描。"
         case .wrongKey: "录音卡拒绝了这个密钥。请核对后重新输入。"
         case .timeout: "录音卡没有及时回应，原因还不能确定。请把卡靠近 Mac 再试；如果一直这样，请在设置中核对传输层配置。"
         case .notVerified: "收到的回应无法确认，原因还不能确定。请重新连接；如果一直这样，请在设置中核对传输层配置。"
@@ -101,6 +101,4 @@ extension CardNotice {
     }
 
     public var isWarning: Bool { [.transportNotSaved, .keyNotSaved, .newKeyNotSaved].contains(self) }
-    /// The verified key is still in memory and can be written again.
-    public var canRetrySave: Bool { [.keyNotSaved, .newKeyNotSaved].contains(self) }
 }

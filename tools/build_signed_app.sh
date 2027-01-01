@@ -7,15 +7,18 @@
 # Without the variable, the first line of apps/apple/KoeApp/.signing.local is used.
 # That file is ignored by git. The identity is never printed.
 set -euo pipefail
+usage() { echo "Usage: build_signed_app.sh [Release|Debug]" >&2; exit 64; }
+[[ $# -le 1 ]] || usage
 configuration=${1:-Release}
-case "$configuration" in Release|Debug) ;; *) echo "Usage: build_signed_app.sh [Release|Debug]" >&2; exit 64;; esac
+case "$configuration" in Release|Debug) ;; *) usage;; esac
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 app_source="$root/apps/apple/KoeApp"
 identity=${KOE_SIGN_IDENTITY:-}
 if [[ -z $identity && -f "$app_source/.signing.local" ]]; then
   IFS= read -r identity < "$app_source/.signing.local" || true
 fi
-if [[ -z $identity || $identity == - ]]; then
+identity=${identity%$'\r'} # the file may have been saved with Windows line ends
+if [[ -z ${identity//[[:space:]]/} || $identity == - ]]; then
   echo "BLOCKED: no signing identity. Set KOE_SIGN_IDENTITY, or write the identity" >&2
   echo "on the first line of apps/apple/KoeApp/.signing.local (not tracked by git)." >&2
   exit 78

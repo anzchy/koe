@@ -1,16 +1,20 @@
 import Foundation
 import Security
 
-/// Keeps secrets in the login keychain of this Mac.
+/// Keeps secrets in the file-based keychain of this Mac, normally the login keychain.
 ///
-/// This is the file-based keychain, chosen explicitly. The data protection keychain
+/// No keychain file is named: a new item goes into the user's default keychain, while
+/// reading and updating look through the keychain search list. On most Macs both mean
+/// the login keychain, but the user can change either.
+///
+/// The file-based keychain is chosen explicitly. The data protection keychain
 /// takes its access group from an entitlement (SecItem.h, kSecAttrAccessGroup), and
 /// the locally signed App has no provisioning profile that could grant one. Here the
 /// system trusts the App that created the item, recognised by its signature.
 ///
 /// kSecAttrSynchronizable is left out, which SecItem.h defines as "not synchronized".
 /// kSecAttrAccessible does not apply to this keychain: an item can be read while the
-/// login keychain is unlocked.
+/// keychain that holds it is unlocked.
 final class KeychainCredentialStore: CredentialStore {
     private let prefix: String
     // The system may ask the user something; that must not hold up other tasks.

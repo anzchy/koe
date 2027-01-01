@@ -60,7 +60,8 @@ class SignedBuildTests(unittest.TestCase):
             return result.returncode, result.stdout + result.stderr, log.read_text()
 
     def test_a_missing_or_ad_hoc_identity_stops_before_any_build(self):
-        for options in ({}, {'identity': ''}, {'local': '\n'}, {'identity': '-'}, {'local': '-\n'}):
+        for options in ({}, {'identity': ''}, {'local': '\n'}, {'identity': '-'}, {'local': '-\n'},
+                        {'local': '\r\n'}, {'local': ' \t \n'}, {'local': '-\r\n'}, {'identity': '  '}):
             code, output, log = self.run_script(**options)
             self.assertEqual(code, 78)
             self.assertIn('KOE_SIGN_IDENTITY', output)
@@ -68,12 +69,12 @@ class SignedBuildTests(unittest.TestCase):
             self.assertEqual(log, '')
 
     def test_the_identity_is_used_for_signing_and_never_printed(self):
-        for options in ({'identity': IDENTITY}, {'local': IDENTITY + '\n'}, {'identity': IDENTITY, 'local': 'Other\n'}):
+        for options in ({'identity': IDENTITY}, {'local': IDENTITY + '\n'}, {'local': IDENTITY + '\r\n'}, {'identity': IDENTITY, 'local': 'Other\n'}):
             code, output, log = self.run_script(**options)
             self.assertEqual(code, 0, output)
             self.assertNotIn(IDENTITY, output)
             self.assertNotIn('SYNTHETIC0', output)
-            self.assertIn('--sign ' + IDENTITY, log)
+            self.assertIn('--sign ' + IDENTITY + ' /', log) # nothing is left behind the name
             build = log.splitlines()[0]
             self.assertIn('-configuration Release', build)
             self.assertIn('CODE_SIGNING_ALLOWED=NO', build)
@@ -84,6 +85,8 @@ class SignedBuildTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('-configuration Debug', log)
         code, _, log = self.run_script('Other', identity=IDENTITY)
+        self.assertEqual((code, log), (64, ''))
+        code, _, log = self.run_script('Debug', 'Release', identity=IDENTITY)
         self.assertEqual((code, log), (64, ''))
 
     def test_a_failed_or_unstable_signature_is_an_error(self):

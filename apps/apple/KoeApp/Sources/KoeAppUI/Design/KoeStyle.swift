@@ -30,6 +30,8 @@ enum KoeFont {
 /// The one filled button a page may have. The system's filled style puts white
 /// text on the lighter dark-mode blue, which the design rules out as unreadable.
 struct KoePrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(KoeFont.listTitle)
@@ -37,6 +39,6 @@ struct KoePrimaryButtonStyle: ButtonStyle {
             .padding(.horizontal, KoeTokens.Spacing.lg)
             .padding(.vertical, KoeTokens.Spacing.sm)
             .background(KoeTokens.Palette.accent.color, in: .rect(cornerRadius: KoeTokens.Radius.control))
-            .opacity(configuration.isPressed ? KoeTokens.Opacity.pressed : 1)
+            .opacity(isEnabled ? (configuration.isPressed ? KoeTokens.Opacity.pressed : 1) : KoeTokens.Opacity.disabled)
     }
 }

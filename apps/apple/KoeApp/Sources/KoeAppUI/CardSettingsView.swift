@@ -24,7 +24,7 @@ struct CardSettingsView: View {
                     }
                     if editing == .key(saved.id) {
                         hint("请让录音卡在附近并亮起白灯。koe 会先断开当前连接，再用新密钥验证；通过后才替换原来的密钥。")
-                        SecretForm(label: "新的录音卡密钥", button: "验证并替换", isDemo: card.isDemo, cancel: stopEditing) { text in
+                        SecretForm(label: "新的录音卡密钥", button: "验证并替换", isDemo: card.isDemo, isBusy: card.isBusy, cancel: stopEditing) { text in
                             accepted(card.replaceKey(of: saved, with: text))
                         }
                     }
@@ -38,7 +38,7 @@ struct CardSettingsView: View {
                 }
                 if editing == .transport {
                     hint("连接录音卡需要的 32 位十六进制配置，只存入本机钥匙串。导入时只检查格式，下次连接时才会用到。")
-                    SecretForm(label: "传输层配置", button: "导入", isDemo: card.isDemo, cancel: stopEditing) { text in
+                    SecretForm(label: "传输层配置", button: "导入", isDemo: card.isDemo, isBusy: card.isBusy, cancel: stopEditing) { text in
                         accepted(card.importTransport(text))
                     }
                 }

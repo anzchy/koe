@@ -11,8 +11,8 @@ struct DemoCard: Sendable, Concealed {
     let key: Data
     let transport: Data
 
-    init(name: String, prefix: UInt8, serial: String, key: String, transport: String, firmware: [UInt8] = [2, 5]) {
-        advertisement = BluetoothAdvertisement(id: UUID(), name: name, companyID: 0x544a,
+    init(id: UUID = UUID(), name: String, prefix: UInt8, serial: String, key: String, transport: String, firmware: [UInt8] = [2, 5]) {
+        advertisement = BluetoothAdvertisement(id: id, name: name, companyID: 0x544a,
             manufacturerData: Data(repeating: prefix, count: 6) + Data([0, 0, 0]) + Data(firmware))
         self.serial = serial
         self.key = Self.bytes(key)
@@ -33,6 +33,7 @@ struct DemoCard: Sendable, Concealed {
 struct DemoRadioBehavior: Sendable {
     var cards: [DemoCard]
     var availability = BluetoothAvailability.available
+    var scanFailure: BluetoothFailure?
     var connectFailure: ConnectionIssue?
     var delay = Duration.zero
 }
@@ -64,6 +65,7 @@ actor DemoRadio: BluetoothRadio {
 
     func scan(generation: UUID, report: @escaping @Sendable (BluetoothScanEvent) -> Void) async throws {
         scans += 1
+        if let failure = behavior.scanFailure { throw failure }
         report(.started(generation))
         for card in behavior.cards { report(.discovered(generation, card.advertisement)) }
         try await Task.sleep(for: behavior.delay)

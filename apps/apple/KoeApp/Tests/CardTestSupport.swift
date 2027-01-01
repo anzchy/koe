@@ -50,8 +50,8 @@ enum Synthetic {
     }
 
     /// Waits for something that the model or radio does on its own time.
-    func wait(until condition: () async -> Bool) async -> Bool {
-        for _ in 0..<500 {
+    func wait(tries: Int = 500, until condition: () async -> Bool) async -> Bool {
+        for _ in 0..<tries {
             if await condition() { return true }
             try? await Task.sleep(for: .milliseconds(10))
         }

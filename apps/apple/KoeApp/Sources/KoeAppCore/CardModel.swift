@@ -29,12 +29,16 @@ import Observation
 
     @ObservationIgnored private let radio: any BluetoothRadio
     @ObservationIgnored private let vault: CardVault
-    /// One for each scan, because a session keeps to the first card it has verified.
+    /// One for each scan.
     @ObservationIgnored private var access: BluetoothCardAccess?
+    /// The card `access` was used for. KoeKit keeps to the first card it has verified and
+    /// refuses every other one, so another card needs a new `access`.
+    @ObservationIgnored private var boundCard: NearbyCard.ID?
     /// Whether `access` can still connect to `cards` without another scan.
     @ObservationIgnored private var canConnect = false
     @ObservationIgnored private var attempt: Attempt?
-    @ObservationIgnored private var unsaved: CardRecord?
+    /// Accepted by the connected card, but refused by the keychain.
+    private var unsaved: CardRecord?
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var watcher: Task<Void, Never>?
 
@@ -60,6 +64,9 @@ import Observation
     public var connectedCard: ConnectedCard? {
         if case .connected(let card) = phase { card } else { nil }
     }
+    /// Whether a verified key is still in memory and can be written again.
+    public var canRetrySave: Bool { unsaved != nil }
+    private var restingPhase: CardPhase { cards.isEmpty ? .idle : .choosing }
 
     // MARK: Stored values
 
@@ -72,22 +79,32 @@ import Observation
     private func readSaved() async {
         do {
             let isImported = try await vault.transport() != nil
-            savedCards = try await vault.cards()
+            let found = try await vault.cards()
+            guard !Task.isCancelled else { return }
+            savedCards = found
             transport = isImported ? .ready : .missing
-            if phase == .problem(.keychainUnreadable) { phase = .idle }
-        } catch { phase = .problem(.keychainUnreadable) }
+            if phase == .problem(.keychainUnreadable) { phase = restingPhase }
+        } catch {
+            guard !Task.isCancelled else { return }
+            phase = .problem(.keychainUnreadable)
+        }
     }
 
-    /// Returns false, and does nothing, if the format is wrong.
+    /// Returns false, and does nothing, if the format is wrong. Waits for `load`, which
+    /// it would otherwise cancel before the saved cards were read.
     @discardableResult public func importTransport(_ input: String) -> Bool {
-        guard !isBusy, let secret = CardSecret(input) else { return false }
+        guard !isBusy, transport != .unknown, let secret = CardSecret(input) else { return false }
         notice = nil
         start {
             do {
                 try await self.vault.save(transport: secret)
+                guard !Task.isCancelled else { return }
                 self.transport = .ready
                 self.notice = .transportSaved
-            } catch { self.notice = .transportNotSaved }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.notice = .transportNotSaved
+            }
         }
         return true
     }
@@ -163,26 +180,40 @@ import Observation
     }
 
     private func connect(_ attempt: Attempt) {
+        endConnection()
         self.attempt = attempt
         notice = nil
-        phase = attempt.card == nil ? .scanning : .connecting
+        phase = needsScan(attempt) ? .scanning : .connecting
         start { await self.run(attempt) }
+    }
+
+    private func needsScan(_ attempt: Attempt) -> Bool {
+        guard canConnect, let card = attempt.card else { return true }
+        return boundCard != nil && boundCard != card.id
+    }
+
+    /// The card to connect to, taken from the latest scan only.
+    private func target(of attempt: Attempt) -> NearbyCard? {
+        if let id = attempt.card?.id { return cards.first { $0.id == id } }
+        guard let marker = attempt.saved?.marker else { return nil }
+        return cards.first { $0.marker == marker }
     }
 
     private func run(_ attempt: Attempt) async {
         var attempt = attempt
         await closeSession()
         guard !Task.isCancelled else { return }
-        if attempt.card == nil || !canConnect {
+        if needsScan(attempt) {
             phase = .scanning
             guard await findCards() else { return }
+            attempt.card = target(of: attempt)
+            guard attempt.card != nil else {
+                selected = nil
+                fail(ConnectionIssue.noDevice)
+                return
+            }
         }
-        guard !Task.isCancelled, let access else { return }
-        guard let card = attempt.card ?? cards.first(where: { $0.marker != nil && $0.marker == attempt.saved?.marker }) else {
-            fail(ConnectionIssue.noDevice)
-            return
-        }
-        attempt.card = card
+        guard let access, let card = attempt.card else { return }
         self.attempt = attempt
         selected = card
         phase = .connecting
@@ -199,6 +230,7 @@ import Observation
             if key == nil, let saved = attempt.saved { key = try await vault.key(for: saved) }
             guard !Task.isCancelled else { return }
             guard let key else { phase = .enteringKey; return }
+            boundCard = card.id // before trying: KoeKit may verify the card and still report a failure
             let session = try await open(access, card, key: key, transport: transport)
             guard !Task.isCancelled else { await closeAccess(); return }
             guard case .verifiedSerial(let serial) = session.identity, attempt.saved == nil || attempt.saved?.serial == serial else {
@@ -225,7 +257,15 @@ import Observation
             cards = found.map(NearbyCard.init)
             canConnect = true
             return true
-        } catch { fail(error); return false }
+        } catch {
+            guard !Task.isCancelled else { return false }
+            if error as? ConnectionIssue == .noDevice {
+                cards = []
+                selected = nil
+            }
+            fail(error, whileScanning: true)
+            return false
+        }
     }
 
     // After a lost connection KoeKit clears the old keys in the background and
@@ -238,14 +278,17 @@ import Observation
         throw ConnectionIssue.busy
     }
 
-    private func fail(_ error: any Error) {
+    private func fail(_ error: any Error, whileScanning: Bool = false) {
         guard !Task.isCancelled else { return } // `cancel` has already set the phase
-        let problem = CardProblem(error)
+        let problem = CardProblem(error, whileScanning: whileScanning)
         if attempt?.isReplacement == true { notice = .oldKeyKept }
         switch problem.action {
         case .reconnect: break // the same try can be repeated
         case .scanAgain, .openBluetoothSettings, .openPrivacySettings: canConnect = false
-        default: attempt = nil
+        case .chooseAnother:
+            canConnect = false
+            attempt = nil
+        case .editKey, .readAgain: attempt = nil
         }
         phase = .problem(problem)
     }
@@ -255,13 +298,25 @@ import Observation
             for await state in await access.sessions.states() {
                 guard !Task.isCancelled else { return }
                 if case .failed(let issue) = state {
-                    self?.unsaved = nil
-                    self?.notice = nil
-                    self?.fail(issue)
+                    self?.connectionLost(issue, of: access)
                     return
                 }
             }
         }
+    }
+
+    /// Called at once when leaving the connected state, before the link is closed.
+    private func endConnection() {
+        unsaved = nil
+        watcher?.cancel()
+        watcher = nil
+    }
+
+    private func connectionLost(_ issue: ConnectionIssue, of ended: BluetoothCardAccess) {
+        guard ended === access, connectedCard != nil else { return }
+        unsaved = nil
+        notice = nil
+        fail(issue)
     }
 
     // MARK: Ending and recovering
@@ -272,15 +327,15 @@ import Observation
         let wasBusy = isBusy
         notice = attempt?.isReplacement == true ? .oldKeyKept : nil
         attempt = nil
-        phase = cards.isEmpty ? .idle : .choosing
+        phase = restingPhase
         if wasBusy { start { await self.closeSession() } }
     }
 
     public func disconnect() {
         guard connectedCard != nil else { return }
-        unsaved = nil
+        endConnection()
         notice = .disconnected
-        phase = cards.isEmpty ? .idle : .choosing
+        phase = restingPhase
         start { await self.closeAccess() }
     }
 
@@ -299,7 +354,7 @@ import Observation
         case .chooseAnother:
             notice = nil
             selected = nil
-            phase = cards.isEmpty ? .idle : .choosing
+            phase = restingPhase
         case .readAgain:
             start { await self.readSaved() }
         }
@@ -311,9 +366,9 @@ import Observation
     }
 
     private func closeAccess() async {
-        watcher?.cancel()
-        watcher = nil
+        endConnection()
         canConnect = false
+        boundCard = nil
         let access = access
         self.access = nil
         await access?.disconnect()
