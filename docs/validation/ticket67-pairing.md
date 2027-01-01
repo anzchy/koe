@@ -7,7 +7,7 @@
 - App 67 个测试方法全部通过，其中新增的连接测试使用模拟录音卡和内存存储，不碰真实蓝牙或钥匙串。
 - Koe Release、Koe Debug、KoeProbe 构建通过；Release 包中没有演示内容，也没有钥匙串实测入口。
 - Python 688 项、设计值检查和 Swift 凭据检查通过。
-- Faber 静态检查通过，运行时未测。唯一一条 `macos.layout.tokens` 指向自动生成的 `KoeTokens.swift`，是已知误报。
+- Faber 静态检查有 1 条提示，逐条核实后判定为误报，运行时未测。这条 `macos.layout.tokens` 指向自动生成的 `KoeTokens.swift`，是已知误报。
 - 环境是 macOS 27.0.1、Swift 6.4.4，不代替目标 macOS 26 CI。
 
 ## 失败对照
@@ -20,8 +20,8 @@
 | 不核对录音卡编号 | `savedKeyIsNotAcceptedForAnotherSerial` |
 | 不检查密钥格式 | `wrongFormatSendsNothing` 等 4 个 |
 | 写入失败不提示 | `authenticatedKeyThatCannotBeSavedStaysConnectedAndCanBeRetried` 等 2 个 |
-| 取消后仍改状态 | `cancellingAConnectionReturnsToTheCardsAndSavesNothing` 等 3 个 |
-| 忽略意外断开 | `unexpectedDisconnectIsReportedAndCanBeReconnected` |
+| 取消后仍改状态 | `cancellingAConnectionReturnsToTheCardsAndSavesNothing` |
+| 忽略意外断开 | `unexpectedDisconnectIsReportedAndCanBeReconnected` 等 3 个 |
 | 认证超时说成密钥错误 | `otherFailuresAreNotCalledAWrongKey` 等 3 个 |
 | 镜像泄露内容 | `secretsNeverPrintThemselves` |
 | 密钥类型不脱敏 | `secretsNeverPrintThemselves` 等 2 个 |
