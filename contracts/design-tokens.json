@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "color": {
+    "bg.canvas": {"light": "#F6F7F9", "dark": "#0E1116"},
+    "bg.surface": {"light": "#FFFFFF", "dark": "#161B22"},
+    "bg.elevated": {"light": "#F0F2F6", "dark": "#21262D"},
+    "bg.sidebar": {"light": "#ECEFF4", "dark": "#12161C"},
+    "bg.chip": {"light": "#E7EAF0", "dark": "#262C36"},
+    "track": {"light": "#D8DEE9", "dark": "#30363D"},
+    "text.primary": {"light": "#111827", "dark": "#F3F4F6"},
+    "text.secondary": {"light": "#57606A", "dark": "#9DA7B3"},
+    "accent": {"light": "#1F6FEB", "dark": "#58A6FF"},
+    "accent.on": {"light": "#FFFFFF", "dark": "#0E1116"},
+    "success.graphic": {"light": "#16A34A", "dark": "#4ADE80"},
+    "success.text": {"light": "#15803D", "dark": "#4ADE80"},
+    "warning.graphic": {"light": "#D97706", "dark": "#F59E0B"},
+    "warning.text": {"light": "#B45309", "dark": "#F59E0B"},
+    "error.graphic": {"light": "#DC2626", "dark": "#F87171"},
+    "error.text": {"light": "#DC2626", "dark": "#F87171"},
+    "progress.graphic": {"light": "#1F6FEB", "dark": "#58A6FF"},
+    "progress.text": {"light": "#1B62D6", "dark": "#58A6FF"}
+  },
+  "spacing": {"xxs": 2, "xs": 4, "tight": 6, "sm": 8, "md": 12, "lg": 16, "xl": 24, "xxl": 32},
+  "opacity": {"badge.fill": 0.14, "pressed": 0.8},
+  "macOS": {
+    "radius": {"small": 6, "control": 8, "card": 10, "row": 12, "panel": 20},
+    "font": {
+      "symbol": 32,
+      "list.title": 13.5,
+      "list.subtitle": 11.5,
+      "group.title": 11,
+      "timestamp": 11
+    },
+    "size": {
+      "window.width": 1120,
+      "window.height": 720,
+      "window.min.width": 1020,
+      "window.min.height": 560,
+      "sidebar.min": 200,
+      "sidebar.ideal": 220,
+      "sidebar.max": 260,
+      "list.min": 280,
+      "list.ideal": 320,
+      "list.max": 360,
+      "detail.min": 480,
+      "detail.ideal": 560,
+      "settings.width": 600,
+      "settings.height": 560,
+      "guide.width": 360,
+      "row.min.height": 52,
+      "badge.list": 32,
+      "badge.radius.ratio": 0.24,
+      "badge.symbol.ratio": 0.45
+    }
+  }
+}

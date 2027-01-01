@@ -379,6 +379,60 @@ class Checks(unittest.TestCase):
                 self.assertEqual(resolves[0][resolves[0].index(flag)+1],builds[0][builds[0].index(flag)+1])
             self.assertIn("-disableAutomaticPackageResolution",builds[0]);self.assertIn("-skipPackageUpdates",builds[0])
 
+    def koe_app_fixture(self,repo):
+        self.production_fixture(repo)
+        package=repo/"apps/apple/KoeApp";package.mkdir()
+        (package/"Package.swift").write_text("// synthetic")
+
+    def koe_app_run(self,repo,logs,calls,*,binary=b"synthetic",identifier="com.anzchy.koe",failure=False):
+        import plistlib
+        base=self.strict_native_run(repo,logs,calls)
+        def run(argv,**kwargs):
+            if argv[0]=="xcodebuild" and "build" in argv and argv[argv.index("-scheme")+1]=="Koe":
+                calls.append(list(argv))
+                if not self.supported_xcode_argv(argv) or failure:return subprocess.CompletedProcess(argv,65,"","")
+                contents=logs/"derived/Build/Products/Release/koe.app/Contents";(contents/"MacOS").mkdir(parents=True)
+                (contents/"Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=identifier)))
+                (contents/"MacOS/koe").write_bytes(binary)
+                return subprocess.CompletedProcess(argv,0,"","")
+            return base(argv,**kwargs)
+        return run
+
+    def test_koe_app_is_built_for_release_after_the_unchanged_probe_build(self):
+        from check import build_native
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.koe_app_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True);calls=[]
+            recorded,evidence=build_native(repo,logs,self.koe_app_run(repo,logs,calls))
+            builds=[a for a in calls if a[0]=="xcodebuild" and "build" in a]
+            self.assertEqual([(a[a.index("-scheme")+1],a[a.index("-configuration")+1]) for a in builds],[("KoeProbe","Debug"),("Koe","Release")])
+            self.assertEqual((recorded,evidence),(builds[0],logs/"app-1.log"))
+            self.assertIn("-disableAutomaticPackageResolution",builds[1])
+            self.assertTrue((logs/"project/KoeApp").is_symlink())
+
+    def test_koe_app_failure_wrong_identity_or_demo_content_fails_the_native_build(self):
+        from check import build_native,DEMO_MARKER
+        for case in (dict(failure=True),dict(identifier="synthetic.other"),dict(binary=b"x"+DEMO_MARKER+b"y")):
+            with self.subTest(case=sorted(case)),tempfile.TemporaryDirectory() as temp:
+                repo=Path(temp);self.koe_app_fixture(repo);logs=repo/".koe-evidence/native";logs.mkdir(parents=True)
+                with self.assertRaises(ValueError):build_native(repo,logs,self.koe_app_run(repo,logs,[],**case))
+
+    def test_release_check_looks_for_the_marker_the_demo_really_carries(self):
+        from check import DEMO_MARKER
+        source=Path(__file__).resolve().parents[4]/"apps/apple/KoeApp/Sources/KoeAppCore/DemoContent.swift"
+        self.assertIn('static let marker = "'+DEMO_MARKER.decode()+'"',source.read_text())
+
+    def test_koe_app_tests_are_planned_and_an_incomplete_app_blocks(self):
+        tools={n:n for n in ("swift","xcrun","xcodegen","xcodebuild")}
+        with tempfile.TemporaryDirectory() as temp:
+            repo=Path(temp);self.production_fixture(repo)
+            self.assertNotIn("koe-app-tests",[c["name"] for c in plan_checks(repo,"apple",tools=tools)["checks"]])
+            (repo/"apps/apple/KoeApp").mkdir()
+            self.assertEqual(plan_checks(repo,"apple",tools=tools)["status"],"blocked")
+            (repo/"apps/apple/KoeApp/Package.swift").write_text("// synthetic")
+            plan=plan_checks(repo,"apple",tools=tools)
+            self.assertEqual(plan["status"],"ready")
+            self.assertEqual([c["required_domains"] for c in plan["checks"] if c["name"]=="koe-app-tests"],[["KoeAppTests"]])
+
     def test_missing_or_drifted_project_pin_never_reaches_native_build(self):
         from check import build_native
         for drift in (None,"7.12.2"):

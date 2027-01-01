@@ -102,6 +102,10 @@ if [[ $mode == ios ]]; then
   fi
 else
   [[ -f apps/apple/KoeCLI/Package.swift ]] || fail KOECLI_NOT_INTEGRATED
+  koe_app=apps/apple/KoeApp
+  if [[ -e $koe_app || -L $koe_app ]]; then
+    [[ ! -L $koe_app && -f $koe_app/Package.swift && ! -L $koe_app/Package.swift ]] || fail KOE_APP_SOURCE_INCOMPLETE_OR_UNSAFE
+  fi
   # The retention query imports the bootstrap first. Once it has completed,
   # reject unsafe host inputs before a timed command fingerprints CI modules;
   # otherwise that generic fingerprint error would hide the exact host guard.
@@ -196,6 +200,15 @@ else
   elif [[ $store_required == true ]] && ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/cli-xunit/execution.xml" --domain KoeCLITests; then
     printf 'FAIL: cli-macos-test-domain (raw output withheld)\n'
     failed=1
+  fi
+  if [[ -d $koe_app ]]; then
+    mkdir "$scratch/app-xunit"
+    if ! run_captured koe-app-tests "${clean_env[@]}" swift test --package-path "$koe_app" "${common[@]}" --xunit-output "$scratch/app-xunit/execution.xml"; then
+      failed=1
+    elif ! python3 "$ci_dir/verify_swift_execution.py" --log "$scratch/command.log" --xunit "$scratch/app-xunit/execution.xml" --domain KoeAppTests; then
+      printf 'FAIL: koe-app-test-domain (raw output withheld)\n'
+      failed=1
+    fi
   fi
   exit "$failed"
 fi

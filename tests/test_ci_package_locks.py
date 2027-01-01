@@ -90,7 +90,7 @@ class PackageLockTests(unittest.TestCase):
 
 
 class AppleC1MockOrchestrationTests(unittest.TestCase):
-    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2',domain_layout=None,domain_ids=('KoeStoreTests','KoeKitTests'),domain_disposition='passed'):
+    def run_fixture(self,root,mode,*,report=None,drift=False,missing=False,ios='26.2',domain_layout=None,domain_ids=('KoeStoreTests','KoeKitTests'),domain_disposition='passed',app_domain=None):
         # Reuse the existing explicitly mocked tool fixture. These executables
         # never run a Store Swift test and are never offered as helper evidence.
         from test_ci_workflow import AppleScriptOrchestrationTests
@@ -102,6 +102,8 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
         with tool.open('a') as stream:
             if drift:
                 stream.write('if sys.argv[1]=="package":\n p=Path('+repr(str(root/'apps/apple/KoeKit/Package.resolved'))+'); d=json.loads(p.read_text());d["pins"][0]["state"]["version"]="7.12.2";p.write_text(json.dumps(d))\n')
+            if app_domain:
+                stream.write('if sys.argv[1]=="test" and "apps/apple/KoeApp" in sys.argv:\n Path(sys.argv[sys.argv.index("--xunit-output")+1]).write_text(\'<testsuite tests="1"><testcase classname="'+app_domain+'.One" name="one"/></testsuite>\'); print("✔ Test run with 1 test in 1 suite passed"); raise SystemExit(0)\n')
             output=report or '◇ Test run started.\n✔ Test run with 18 tests in 2 suites passed\n◇ Test run started.\n✔ Test run with 215 tests in 64 suites passed'
             if domain_layout is not None:
                 stream.write('if sys.argv[1]=="test":\n sys.dont_write_bytecode=True; sys.path.insert(0,'+repr(str(ROOT/'tests'))+'); from test_ci_environment import synthetic_domain_report; print(synthetic_domain_report(sys.argv[1:],layout='+repr(domain_layout)+',domains='+repr(domain_ids)+',disposition='+repr(domain_disposition)+'))\n')
@@ -133,6 +135,17 @@ class AppleC1MockOrchestrationTests(unittest.TestCase):
             result,calls=self.run_fixture(Path(temp),'macos')
             self.assertEqual(result.returncode,0)
             self.assertTrue(any(a[0]=='test' and '--package-path' in a and a[a.index('--package-path')+1].endswith('KoeCLI') for a in calls),'CLI test domain never run')
+
+    def test_koe_app_tests_run_with_their_own_domain_when_the_app_exists(self):
+        for manifest,domain,code in ((True,'KoeAppTests',0),(True,'OtherTests',1),(False,'KoeAppTests',78)):
+            with self.subTest(manifest=manifest,domain=domain),tempfile.TemporaryDirectory() as temp:
+                root=Path(temp);app=root/'apps/apple/KoeApp';app.mkdir(parents=True)
+                if manifest:(app/'Package.swift').write_text('// synthetic')
+                result,calls=self.run_fixture(root,'macos',app_domain=domain)
+                self.assertEqual(result.returncode,code,result.stdout)
+                tests=[c for c in calls if c[0]=='test' and 'apps/apple/KoeApp' in c]
+                self.assertEqual(len(tests),1 if manifest else 0)
+                if manifest:self.assertIn('-strict-concurrency=complete',tests[0])
 
     def test_real_preparation_is_ordered_before_default_helper_and_tests(self):
         with tempfile.TemporaryDirectory() as temp:

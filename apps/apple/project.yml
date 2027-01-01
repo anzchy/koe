@@ -6,6 +6,8 @@ options:
 packages:
   KoeProbe:
     path: KoeProbe
+  KoeApp:
+    path: KoeApp
 settings:
   base:
     SWIFT_VERSION: '6.0'
@@ -35,10 +37,39 @@ targets:
     dependencies:
       - package: KoeProbe
         product: KoeProbeCore
+  Koe:
+    type: application
+    platform: macOS
+    sources:
+      - path: KoeApp/App
+    info:
+      path: KoeApp/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleDisplayName: koe
+        CFBundleShortVersionString: '0.0.1'
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSPrincipalClass: NSApplication
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anzchy.koe
+        PRODUCT_NAME: koe
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_APP_SANDBOX: NO
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - package: KoeApp
+        product: KoeAppUI
 schemes:
   KoeProbe:
     build:
       targets:
         KoeProbe: all
+    run:
+      config: Debug
+  Koe:
+    build:
+      targets:
+        Koe: all
     run:
       config: Debug

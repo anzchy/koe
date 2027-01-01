@@ -313,11 +313,11 @@ Apple 用 SF Symbols，Android 用 Material Symbols（Rounded）。以下名称�
 
 ```text
 contracts/design-tokens.json          数值唯一来源
-   ├─► apps/apple/Shared/KoeTokens.swift
+   ├─► apps/apple/KoeApp/Sources/KoeAppUI/Design/KoeTokens.swift
    └─► apps/android/app/.../KoeTokens.kt
 ```
 
-- 由脚本从 JSON 生成两端代码，不手改生成文件。CI 检查生成结果是否最新。
+- 由脚本从 JSON 生成两端代码，不手改生成文件。CI 检查生成结果是否最新。Mac 端用 `python3 tools/ci/design_tokens.py write` 生成，用 `check` 检查；Android 端尚未建立。
 - 参照 claviger 的 `StyleTokenGateTests`，扫描视图代码：`padding`、`frame`、`cornerRadius`、`font(size:)`、`opacity` 中出现裸数字即失败。
 - 每端为以下页面保存浅色、深色、大字号截图：录音列表、录音详情、录音卡、设置、空状态。
 - 若复制 claviger 代码而不只是参考数值，须在第三方许可中保留其 ISC 版权声明。

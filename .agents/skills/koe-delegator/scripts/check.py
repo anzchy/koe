@@ -9,6 +9,9 @@ from verify_swift_execution import verify_execution
 from native_package_graph import native_requires_grdb,verify_native_lock
 from verify_package_locks import verify_production_locks,verify_lock,uses_store,swift_summary,PackageLockFailure
 
+# Text carried by every demo recording; a Release app must not contain it.
+DEMO_MARKER=b"koe-demo-content-synthetic-only"
+
 def command(name,argv,count=None):return dict(name=name,argv=argv,count=count)
 
 def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
@@ -24,6 +27,9 @@ def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
         for path in ("apps/apple/KoeKit/Package.swift","apps/apple/KoeProbe/Package.swift","apps/apple/KoeCLI/Package.swift","apps/apple/project.yml","contracts/p0/v1/receive.json"):
             if not (repo/path).is_file():out["issues"].append("required_source_missing:"+path)
             elif (repo/path).is_symlink():out["issues"].append("source_symlink_not_allowed:"+path)
+        koe_app=(repo/"apps/apple/KoeApp").exists()
+        manifest=repo/"apps/apple/KoeApp/Package.swift"
+        if koe_app and (manifest.is_symlink() or not manifest.is_file()):out["issues"].append("required_source_missing:apps/apple/KoeApp/Package.swift")
         for tool in ("swift","xcrun","xcodegen","xcodebuild"):
             if not tools.get(tool):out["issues"].append("missing_tool:"+tool)
         for item in package_requirements(repo):
@@ -35,6 +41,8 @@ def plan_checks(repo,profile="auto",python=sys.executable,tools=None):
             dict(command("cli-tests",["swift","test","--package-path","apps/apple/KoeCLI","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeCLITests"]),
             command("probe-tests",["swift","test","--package-path","apps/apple/KoeProbe","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),
             command("ios-shared-build",["INTERNAL_IOS_BUILD"]),command("native-app-build",["INTERNAL_APP_BUILD"])])
+        if koe_app:
+            out["checks"].append(dict(command("koe-app-tests",["swift","test","--package-path","apps/apple/KoeApp","--disable-automatic-resolution","-Xswiftc","-strict-concurrency=complete"],"swift"),required_domains=["KoeAppTests"]))
         for name,file in (("contracts","check_contracts.py"),("command-safety","command_guard.py"),("credentials","credential_guard.py"),("swift-credentials","swift_credential_guard.py")):
             if (repo/"tools/ci"/file).is_file():out["checks"].append(command(name,[python,"-B",str(repo/"tools/ci"/file)]))
         if (repo/"tests").is_dir():out["checks"].append(command("python-regressions",[python,"-B","-m","unittest","discover","-s","tests"],"python"))
@@ -108,7 +116,8 @@ def build_native(repo,logs,run):
     generation=["xcodegen","generate","--spec",str(repo/"apps/apple/project.yml"),"--project",str(project)]
     process=run(generation,cwd=repo);private_log(logs/"app-0.log",process)
     if process.returncode:raise ValueError("native_app_generation_failed")
-    for name in ("KoeKit","KoeProbe"):
+    koe_app=(repo/"apps/apple/KoeApp").exists()
+    for name in ("KoeKit","KoeProbe",*(["KoeApp"] if koe_app else [])):
         target=project/name
         if target.exists() and not target.is_symlink():target.rename(project/(name+"-generated"))
         if not target.exists():target.symlink_to(repo/"apps/apple"/name,target_is_directory=True)
@@ -131,7 +140,19 @@ def build_native(repo,logs,run):
     if not isinstance(value,str) or not value.strip() or not info.get("CFBundleIdentifier"):raise ValueError("bundle_declaration_missing")
     with (repo/"apps/apple/KoeProbe/Info.plist").open("rb") as stream:expected=plistlib.load(stream)
     if value!=expected.get("NSBluetoothAlwaysUsageDescription"):raise ValueError("bundle_declaration_differs_from_source")
+    if koe_app:build_koe_app(repo,logs,run,build)
     return build,logs/"app-1.log"
+
+def build_koe_app(repo,logs,run,probe_build):
+    """Release is what users get; KoeAppTests already compile the package for Debug."""
+    build=list(probe_build)
+    build[build.index("-scheme")+1]="Koe";build[build.index("-configuration")+1]="Release"
+    process=run(build,cwd=repo);private_log(logs/"app-koe.log",process)
+    if process.returncode:raise ValueError("koe_app_build_failed")
+    contents=logs/"derived/Build/Products/Release/koe.app/Contents"
+    with (contents/"Info.plist").open("rb") as stream:info=plistlib.load(stream)
+    if info.get("CFBundleIdentifier")!="com.anzchy.koe":raise ValueError("koe_app_identity_differs")
+    if DEMO_MARKER in (contents/"MacOS/koe").read_bytes():raise ValueError("koe_app_contains_demo_content")
 
 def real_run(plan,*,strict_26=False,run=invoke,log_root=None):
     repo=Path(plan["repo"]);out={k:v for k,v in plan.items() if k!="checks"};out["checks"]=[]
