@@ -6,7 +6,7 @@ import Testing
 // A database can be physically sound while its migration records are wrong.
 // Expectations come from the C1 registration contract and from what open()
 // already refuses, not from the classifier under test.
-@Suite struct C7MetadataClassificationTests {
+@Suite(.storeExecutor) struct C7MetadataClassificationTests {
     private func expectUnrecognizedAndUntouched(_ fixture: C5RetentionFixture, openIssue: StoreIssue) async throws {
         let before = try C7Untouched(fixture)
         let report = await LibraryRecovery.inspect(fixture.root)

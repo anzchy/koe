@@ -21,6 +21,7 @@ import time
 from typing import NamedTuple, Optional
 
 from apple_environment import EnvironmentFailure, tool_environment
+import realclock_observation as realclock
 from verify_package_locks import PackageLockFailure, _read, swift_summary, verify_lock, verify_production_locks
 from verify_swift_execution import verify_execution
 
@@ -137,7 +138,7 @@ VERSION = pattern(r'[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}')
 SHA = pattern(r'[a-f0-9]{40}')
 
 
-def reporter(methods=None, files=None):
+def reporter(methods=None, files=None, version=3):
     """`methods`/`files` bind names to the checked-out source. Without them only
     the identifier grammar is checked, and `validate` always supplies them."""
     def name(known, grammar):
@@ -155,7 +156,7 @@ def reporter(methods=None, files=None):
     summary = record(dict(available=boolean, truncated=boolean, records=rows(record(dict(
         reason=one_of(*SUMMARY_REASONS), method=method, kind=one_of(*SUMMARY_KINDS), caught=one_of(*CAUGHT)),
         missing=('method', 'kind', 'caught')), 64)))
-    row = record(dict(round=integer(1, ROUNDS), started=boolean, passed=boolean, reason=one_of(*ROUND_REASONS),
+    row_fields = dict(round=integer(1, ROUNDS), started=boolean, passed=boolean, reason=one_of(*ROUND_REASONS),
         exitCode=optional(integer(-255, 255)), seconds=integer(0, 7200), outputTruncated=boolean,
         processesToClean=optional(COUNT), processesSurviving=optional(COUNT), cleanupVerified=boolean,
         products=integer(0, 1000), executed=COUNT, failedMethods=rows(method, MAX_METHODS), failedMethodCount=COUNT,
@@ -163,8 +164,11 @@ def reporter(methods=None, files=None):
         issues=rows(issue, MAX_ISSUES), issuesReported=optional(COUNT), issuesUnparsed=COUNT, issuesComplete=boolean,
         summary=summary, probeState=one_of(*DIAGNOSTIC_STATES), probe=optional(PROBE),
         controlState=one_of(*DIAGNOSTIC_STATES), control=rows(CONTROL, 16),
-        originalState=one_of(*DIAGNOSTIC_STATES), original=optional(ORIGINAL), executorView=one_of(*EXECUTOR_VIEWS)))
-    return record(dict(schema=integer(3, 3), issue=integer(60, 60), environment=one_of('target', 'local'),
+        originalState=one_of(*DIAGNOSTIC_STATES), original=optional(ORIGINAL), executorView=one_of(*EXECUTOR_VIEWS))
+    if version == 4:
+        row_fields['realclock'] = optional(realclock.validate_envelope)
+    row = record(row_fields)
+    return record(dict(schema=integer(version, version), issue=integer(60, 60), environment=one_of('target', 'local'),
         rootCause=one_of('UNKNOWN'), status=one_of(*STATUSES), setupReason=one_of(*SETUP_REASONS),
         checkoutHead=optional(SHA), sourceHead=optional(SHA), macOS=optional(VERSION), xcode=optional(VERSION), swift=optional(VERSION),
         buildSystem=one_of('default', 'native'), plannedRounds=integer(ROUNDS, ROUNDS), probeSeconds=integer(SECONDS, SECONDS),
@@ -192,7 +196,31 @@ def strict_json(data, limit):
 
 
 def check_report(report, methods, files):
-    reporter(methods, files)(report)
+    # Validate the root before using dict methods. Normalize every malformed
+    # report rejection to the bounded public exception, never its raw value.
+    if type(report) is not dict:
+        raise Unsafe()
+    try:
+        return _check_report(report, methods, files)
+    except (Unsafe, realclock.Invalid, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        raise Unsafe() from None
+
+
+def _check_report(report, methods, files):
+    if type(report.get('schema')) is not int or report['schema'] not in (3, 4):
+        raise Unsafe()
+    try:
+        reporter(methods, files, report['schema'])(report)
+        if report['schema'] == 4:
+            for row in report['rounds']:
+                if not row['started'] and row['realclock'] is not None:
+                    raise Unsafe()
+                if row['started'] and row['realclock'] is None:
+                    raise Unsafe()
+                if row['realclock'] is not None and (row['realclock']['checkoutHead'] != report['checkoutHead'] or row['realclock']['sourceHead'] != report['sourceHead']):
+                    raise Unsafe()
+    except (realclock.Invalid, TypeError, KeyError, RecursionError):
+        raise Unsafe() from None
     if [row['round'] for row in report['rounds']] != list(range(1, ROUNDS + 1)):
         raise Unsafe()
     if report['status'] == 'ALL_ROUNDS_PASSED' and conclude(report) != 'ALL_ROUNDS_PASSED':
@@ -243,6 +271,16 @@ def check_heads(report, expected_head, source_head):
 
 def row_passed(row):
     """One definition of a pass, recomputed when the file is validated."""
+    if 'realclock' in row:
+        observation = row['realclock']
+        if observation is None:
+            return False
+        try:
+            realclock.validate_envelope(observation)
+        except (realclock.Invalid, TypeError, KeyError):
+            return False
+        if observation['status'] != 'available' or observation['window']['outcome'] != 'passed':
+            return False
     return (row['started'] and row['reason'] == 'NONE' and row['exitCode'] == 0 and row['canonicalVerified']
             and row['products'] == 1 and row['inventoryMatches'] and row['requiredSuitesPresent'] and row['executed'] > 0
             and not row['failedMethodCount'] and not row['issues'] and not row['issuesUnparsed'] and row['issuesComplete']
@@ -393,11 +431,13 @@ def blank_round(number):
         originalState='NOT_RUN', original=None, executorView='NOT_APPLICABLE')
 
 
-def read_round(row, repo, directory, xunit, head, inventory, methods, files, summarise=read_summary):
+def read_round(row, repo, directory, xunit, head, inventory, methods, files, summarise=read_summary, source_head=None):
     stdout, stderr = (directory / 'stdout').read_bytes(), (directory / 'stderr').read_bytes()
     log = directory / 'command.log'  # name and private 0700 parent required by the shared summary
     log.write_bytes(stdout + b'\n' + stderr)
     log.chmod(0o600)
+    if 'realclock' in row:
+        row['realclock'] = realclock.collect(repo, stdout + b'\n' + stderr, head, source_head)
     row['outputTruncated'] = len(stdout) + len(stderr) > 1024 * 1024 - 1  # the shared readers' limit
     try:
         text = log.read_bytes().decode('utf-8', errors='strict')
@@ -616,17 +656,53 @@ def swift_options(swift):
 
 
 class Session:
-    def __init__(self, repo, output, *, target, expected_head, source_head):
+    def __init__(self, repo, output, *, target, expected_head, source_head, report_version=3):
+        if type(report_version) is not int or report_version not in (3, 4):
+            raise Unsafe()
         self.repo, self.output, self.target, self.expected_head = repo, output, target, expected_head
         self.methods, self.files = source_index(repo)
-        self.report = dict(schema=3, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
+        self.report = dict(schema=report_version, issue=60, environment='target' if target else 'local', rootCause='UNKNOWN', status='RUNNING',
             setupReason='NONE', checkoutHead=None, sourceHead=source_head, macOS=None, xcode=None, swift=None, buildSystem='default',
             plannedRounds=ROUNDS, probeSeconds=SECONDS,
             prepareSteps=0, prepareStepsCleaned=0, prepareProcessesToClean=0, inventory=0, rounds=[blank_round(n + 1) for n in range(ROUNDS)])
+        if report_version == 4:
+            for row in self.report['rounds']:
+                row['realclock'] = None
         self.save()
+
+    def _preserve_observations(self):
+        # Only internal v4 collection has this field. Legacy schema3 fixtures,
+        # direct Sessions and historical validation remain exactly schema3.
+        report = self.report
+        if report['schema'] != 4:
+            return
+        for row in report['rounds']:
+            if not row['started']:
+                continue
+            value = row.get('realclock')
+            try:
+                if value is None:
+                    raise realclock.Invalid()
+                realclock.validate_envelope(value)
+                if value['checkoutHead'] != report['checkoutHead'] or value['sourceHead'] != report['sourceHead']:
+                    raise realclock.Invalid()
+            except (realclock.Invalid, TypeError, KeyError, AttributeError, RecursionError):
+                row['realclock'] = realclock.unavailable(report['checkoutHead'], report['sourceHead'],
+                                                        'MISSING' if value is None else 'INVALID')
+            value = row['realclock']
+            if value['status'] != 'available' or value['window']['outcome'] != 'passed':
+                row['passed'] = False
+                if row['reason'] == 'NONE':
+                    row['reason'] = ('CLEANUP_UNVERIFIED' if not row['cleanupVerified'] else
+                                     'PROCESSES_LEFT_RUNNING' if row['processesToClean'] else 'NOT_VERIFIED')
+                elif row['reason'] == 'NOT_RUN' and report['setupReason'] in ('INTERRUPTED', 'INTERNAL'):
+                    row['reason'] = 'INTERRUPTED' if report['setupReason'] == 'INTERRUPTED' else 'NOT_VERIFIED'
+        if report['status'] == 'ALL_ROUNDS_PASSED' and not all(row_passed(row) for row in report['rounds']):
+            report['status'] = conclude(report)
 
     def save(self):
         """Validated on every write, so a cancelled job keeps earlier rounds."""
+        self._preserve_observations()
         data = check_report(self.report, self.methods, self.files)
         part = self.output / ('.' + REPORT_NAME)
         part.write_bytes(data)
@@ -656,6 +732,11 @@ class Session:
         report['checkoutHead'] = version(text_of(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], env), r'\A([a-f0-9]{40})\n\Z')
         if report['checkoutHead'] is None or self.expected_head not in (None, report['checkoutHead']):
             raise SetupFailure('CHECKOUT')
+        if report['schema'] == 4:
+            try:
+                realclock.sha(report['sourceHead'])
+            except realclock.Invalid:
+                raise SetupFailure('CHECKOUT') from None
         report['macOS'] = version(text_of(['sw_vers', '-productVersion'], env), r'\A([0-9]+\.[0-9]+(?:\.[0-9]+)?)\n\Z')
         report['xcode'] = version(text_of(['xcodebuild', '-version'], env), r'Xcode\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)')
         report['swift'] = version(text_of(['swift', '--version'], env), r'Swift\s+version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)')
@@ -713,7 +794,7 @@ class Session:
             [*self.test, '--xunit-output', str(xunit / 'execution.xml')], cwd=self.repo,
             env=round_environment(self.env, temporary), directory=directory, deadline=ROUND_DEADLINE)
         row.update(exitCode=code, processesToClean=cleanup.needed, processesSurviving=cleanup.surviving, cleanupVerified=cleanup.verified)
-        read_round(row, self.repo, directory, xunit, self.report['checkoutHead'], self.inventory, self.methods, self.files)
+        read_round(row, self.repo, directory, xunit, self.report['checkoutHead'], self.inventory, self.methods, self.files, source_head=self.report['sourceHead'])
 
     def run(self):
         report = self.report
@@ -731,6 +812,7 @@ class Session:
             report['setupReason'] = 'INTERRUPTED'
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, EnvironmentFailure):
             report['setupReason'] = 'INTERNAL'
+        self._preserve_observations()
         report['status'] = conclude(report)
         self.save()
         return 0 if report['status'] == 'ALL_ROUNDS_PASSED' else 78 if report['status'] == 'SETUP_FAILED' else 1
@@ -761,7 +843,7 @@ def conclude(report):
     return 'EVIDENCE_INCOMPLETE'
 
 
-def validate(repo, output, expected_head=None, source_head=None):
+def validate(repo, output, expected_head=None, source_head=None, require_version=None):
     """Upload gate: exactly one regular file, and it satisfies the closed schema."""
     if [path.name for path in output.iterdir()] != [REPORT_NAME]:
         raise Unsafe()
@@ -770,10 +852,19 @@ def validate(repo, output, expected_head=None, source_head=None):
         raise Unsafe()
     data = (output / REPORT_NAME).read_bytes()
     value = strict_json(data, REPORT_LIMIT)
-    if check_report(value, *source_index(repo)) != data:
+    checked = check_report(value, *source_index(repo))
+    if require_version is not None and (type(require_version) is not int or require_version not in (3, 4) or value['schema'] != require_version):
+        raise Unsafe()
+    if checked != data:
         raise Unsafe()
     check_heads(value, expected_head, source_head)
     return value
+
+
+def schema_version(value):
+    if value not in ('3', '4'):
+        raise argparse.ArgumentTypeError('schema required')
+    return int(value)
 
 
 def commit(value):
@@ -789,19 +880,22 @@ def main(argv=None):
     parser.add_argument('--local', action='store_true', help='allow a Mac other than the target; labelled local in the report')
     parser.add_argument('--expected-head', type=commit)
     parser.add_argument('--source-head', type=commit)
+    parser.add_argument('--require-version', type=schema_version, choices=(3, 4), help='explicit validation/publication schema gate')
     args = parser.parse_args(argv)
     repo, output = Path.cwd().resolve(), Path(os.path.abspath(args.output))
     try:
         if args.action == 'validate':
-            value = validate(repo, output, args.expected_head, args.source_head)
+            value = validate(repo, output, args.expected_head, args.source_head, require_version=args.require_version)
             print(json.dumps(dict(check='timer-diagnostics-report', safe=True, status=value['status'], rootCause='UNKNOWN')))
             return 0
+        if args.require_version is not None:
+            raise Unsafe()  # Collection always uses current schema4, never a requested downgrade.
         if not (repo / KIT / 'Package.swift').is_file():
             raise Unsafe()
         output.parent.mkdir(mode=0o700, exist_ok=True)
         output.mkdir(mode=0o700)  # exclusive: an old report can never be uploaded as new
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        session = Session(repo, output, target=not args.local, expected_head=args.expected_head, source_head=args.source_head)
+        session = Session(repo, output, target=not args.local, expected_head=args.expected_head, source_head=args.source_head, report_version=4)
         code = session.run()
         print(json.dumps(dict(check='timer-diagnostics', status=session.report['status'], setupReason=session.report['setupReason'],
                               rootCause='UNKNOWN')))

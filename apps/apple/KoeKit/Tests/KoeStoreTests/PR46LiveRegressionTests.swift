@@ -60,7 +60,7 @@ private struct PR46FinalizeFaultPolicy: ManagedDownloadPolicy {
     func commit(_ c:ManagedDownloadContext,permit:ManagedDownloadPermit,plan:ManagedPublicationPlan,copy:LocalCopy) async throws -> ManagedRegistrationAcknowledgement { try await base.commit(c,permit:permit,plan:plan,copy:copy) }
     func lookup(_ c:ManagedDownloadContext,permit:ManagedDownloadPermit,plan:ManagedPublicationPlan) async throws -> ManagedRegistrationAcknowledgement { try await base.lookup(c,permit:permit,plan:plan) }
 }
-@Suite struct PR46LiveRegressionTests {
+@Suite(.storeExecutor) struct PR46LiveRegressionTests {
     @Test func F2NoSessionOrListTrafficAfterBeginAndDisconnectAfterCompleteBytesDoesNotBlockLocalPublication() async throws {
         let fixture=try await PR46Fixture.make(),policy=fixture.policy(),source=fixture.source(automatic:false)
         let queue=DownloadQueue(source:source,directory:try DownloadDirectory(root:fixture.audio),managedPolicy:policy)

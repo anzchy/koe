@@ -147,7 +147,7 @@ private final class FsyncSeamCounter: @unchecked Sendable {
     func count() -> Int { lock.lock(); defer { lock.unlock() }; return value }
 }
 
-@Suite struct ManagedDirectoryFsyncReturnSeamTests {
+@Suite(.storeExecutor) struct ManagedDirectoryFsyncReturnSeamTests {
     @Test func injectedPostUnlinkFsyncFailureAllowsLocalFinalizeRetryWithoutAnotherRequest() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let fault = FsyncSeamFailure(), source = try FsyncSeamSource(fixture.bytes)

@@ -129,7 +129,7 @@ final class C5RetentionFixture {
     }
 }
 
-@Suite struct RetentionObservationProcessTests {
+@Suite(.storeExecutor) struct RetentionObservationProcessTests {
     @Test func markedFixtureHelperUsesPublicPrepareAndCreatesGenuineSQLite() async throws {
         let fixture = try C5RetentionFixture()
         let prepared = try await fixture.run("prepareNew", attemptID: AttemptID())

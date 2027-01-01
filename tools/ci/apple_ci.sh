@@ -170,6 +170,17 @@ else
     failed=1
     # Snapshot this failed command before CLI reuses command.log. The helper
     # emits only existing bounded diagnostics; its failure cannot replace ours.
+    # Companion closed projection, while this exact failed command.log still
+    # exists. It cannot alter shared_exit, failed, the original summary or CLI.
+    realclock_diagnostics=
+    if [[ -f "$ci_dir/shared_failure_summary.py" && ! -L "$ci_dir/shared_failure_summary.py" && -f "$ci_dir/realclock_observation.py" && ! -L "$ci_dir/realclock_observation.py" ]]; then
+      realclock_diagnostics=$(python3 -B "$ci_dir/shared_failure_summary.py" --realclock --repo . --log "$(cd "$scratch" 2>/dev/null && pwd -P)/command.log" --head "$commit" --exit-code "$shared_exit" 2>/dev/null) || :
+    fi
+    if [[ -n $realclock_diagnostics ]]; then
+      printf '%s\n' "$realclock_diagnostics"
+    else
+      printf 'KOE_REALCLOCK_SAFE {"schema":1,"checkoutHead":"%s","sourceHead":null,"status":"unavailable","reason":"UNAVAILABLE","window":null}\n' "$commit"
+    fi
     shared_diagnostics=
     if [[ -f "$ci_dir/shared_failure_summary.py" && ! -L "$ci_dir/shared_failure_summary.py" ]]; then
       shared_diagnostics=$(python3 -B "$ci_dir/shared_failure_summary.py" --repo . --log "$(cd "$scratch" 2>/dev/null && pwd -P)/command.log" --head "$commit" --exit-code "$shared_exit" 2>/dev/null) || :

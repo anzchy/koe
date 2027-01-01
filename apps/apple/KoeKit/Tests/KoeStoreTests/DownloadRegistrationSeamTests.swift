@@ -130,7 +130,7 @@ private func r3Request(_ selection: ListingSelection) -> DownloadRequest {
     .init(session: selection.session, entry: selection.entry, candidate: selection.candidate, forceDownload: selection.forceDownload)
 }
 
-@Suite struct DownloadRegistrationSeamTests {
+@Suite(.storeExecutor) struct DownloadRegistrationSeamTests {
     @Test func aDurableReceiptCannotLoseItsActualCompletePartWhenCancellationReentersPreparedAwait() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let (sessions, lists, choices) = try await r3Selection(fixture.bytes)

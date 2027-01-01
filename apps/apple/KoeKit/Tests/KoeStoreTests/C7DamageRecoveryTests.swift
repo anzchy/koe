@@ -6,7 +6,7 @@ import Testing
 
 private struct C7Injected: Error {}
 
-@Suite struct C7DamageRecoveryTests {
+@Suite(.storeExecutor) struct C7DamageRecoveryTests {
     private func upgraded() async throws -> C5RetentionFixture {
         let fixture = try C5RetentionFixture()
         try await c7OldLibrary(fixture)

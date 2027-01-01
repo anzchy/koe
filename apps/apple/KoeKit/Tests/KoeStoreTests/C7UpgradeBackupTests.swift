@@ -6,7 +6,7 @@ import Testing
 
 private struct C7Injected: Error {}
 
-@Suite struct C7UpgradeBackupTests {
+@Suite(.storeExecutor) struct C7UpgradeBackupTests {
     @Test(arguments: [false, true])
     func historicalLibraryUpgradesAfterAReadableBackupAndReopensInAnotherProcess(fromC2: Bool) async throws {
         let fixture = try C5RetentionFixture()

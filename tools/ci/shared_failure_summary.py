@@ -121,7 +121,10 @@ def main(argv=None):
     parser.add_argument('--log', required=True)
     parser.add_argument('--head', required=True)
     parser.add_argument('--exit-code', required=True, type=int)
+    parser.add_argument('--realclock', action='store_true')
     args = parser.parse_args(argv)
+    if args.realclock:
+        return realclock_main(args)
     head = args.head if re.fullmatch(r'[a-f0-9]{40}', args.head) else None
     try:
         if head is None or args.exit_code == 0:
@@ -151,6 +154,23 @@ def main(argv=None):
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         print(json.dumps(unavailable(head), sort_keys=True, separators=(',', ':')))
         return 1
+
+
+def realclock_main(args):
+    # Separate envelope: existing schema-1 failure output remains byte-compatible.
+    import realclock_observation as observation
+    head = args.head if re.fullmatch(r'[a-f0-9]{40}', args.head) else None
+    source = None
+    try:
+        if head is None or args.exit_code == 0:
+            raise ValueError()
+        source = observation.cli_binding(Path(args.repo).resolve(), head)
+        repo, summary = snapshot(args.repo, args.log, head, args.exit_code)
+        value = observation.read_snapshot(repo, summary, head, source)
+    except Exception:
+        value = observation.unavailable(head, source)
+    print(observation.SAFE_PREFIX + json.dumps(value, sort_keys=True, separators=(',', ':')))
+    return 0 if value['status'] == 'available' else 1
 
 
 if __name__ == '__main__':
