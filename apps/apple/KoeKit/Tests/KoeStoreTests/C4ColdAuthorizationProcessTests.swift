@@ -4,7 +4,7 @@ import Darwin
 import Testing
 import KoeStore
 
-@Suite(.serialized) struct C4ColdAuthorizationProcessTests {
+@Suite(.serialized, .storeExecutor) struct C4ColdAuthorizationProcessTests {
     private func request(_ fixture: C4ProcessFixture, previous: UUID,
                          action: C4ColdProcessRequest.Action = .retry) -> C4ColdProcessRequest {
         .init(schema: 1, action: action, root: fixture.root, batch: fixture.batchID,

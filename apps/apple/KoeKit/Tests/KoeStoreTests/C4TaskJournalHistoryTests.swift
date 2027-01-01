@@ -5,7 +5,7 @@ import GRDB
 import KoeDownload
 import KoeStore
 
-@Suite struct C4TaskJournalHistoryTests {
+@Suite(.storeExecutor) struct C4TaskJournalHistoryTests {
     @Test func publicBatchOrderAndStableIDsSurviveReopenAndIndependentSQLiteReader() async throws {
         let f = try await PR46Fixture.make(), batch = BatchID()
         let seeds = try f.choices.map { try TaskJournalItemSeed(selection: $0) }
@@ -26,8 +26,9 @@ import KoeStore
         #expect(try Data(contentsOf: bytes) == f.bytes)
         #expect(await f.traffic.snapshot() == traffic)
         await reopened.close()
-        let independent = try c4ReadInSQLiteProcess(f.reference,
-            "SELECT item_id FROM c4_task_items ORDER BY position;")
+        let independent = try await StoreTestBlocking.run { [reference = f.reference] in
+            try c4ReadInSQLiteProcess(reference, "SELECT item_id FROM c4_task_items ORDER BY position;")
+        }
         #expect(independent == seeds.map { $0.id.rawValue.uuidString.lowercased() })
     }
 
@@ -239,7 +240,9 @@ import KoeStore
         }
         let history = try #require(try await store.history(for: batch)?.items.first?.attempts.first)
         #expect(history.checkpoints.compactMap(\.issue) == issues)
-        let codes = try c4ReadInSQLiteProcess(f.reference, "SELECT issue_code FROM c4_task_checkpoints WHERE issue_code IS NOT NULL ORDER BY sequence;")
+        let codes = try await StoreTestBlocking.run { [reference = f.reference] in
+            try c4ReadInSQLiteProcess(reference, "SELECT issue_code FROM c4_task_checkpoints WHERE issue_code IS NOT NULL ORDER BY sequence;")
+        }
         #expect(codes == ["invalidSize", "invalidTransfer", "invalidOgg", "missingCompletion", "stalled", "completionTimeout",
                           "storageFailure", "cancelled", "staleAttempt", "sendUnconfirmed", "reselectRequired", "stateUnknown", "busy", "invalidOrder"])
         await f.library.close()

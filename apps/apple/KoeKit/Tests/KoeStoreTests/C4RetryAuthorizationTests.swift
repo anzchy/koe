@@ -8,7 +8,7 @@ import KoeProtocol
 import KoeSession
 import KoeStore
 
-@Suite(.serialized) struct C4RetryAuthorizationTests {
+@Suite(.serialized, .storeExecutor) struct C4RetryAuthorizationTests {
     @Test func noExplicitNewAuthorizationCannotSendOrMoveTheCurrentPointer() async throws {
         let old = try await C4RetryOld.make(managed: false)
         let store = TaskJournalStore(library: old.fixture.library)

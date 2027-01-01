@@ -69,7 +69,7 @@ private struct C2AttemptSetup {
     func execute(_ sql: String) throws { try c4Database(fixture.root) { try $0.execute(sql: sql) } }
 }
 
-@Suite struct C2AttemptLocalReviewTests {
+@Suite(.storeExecutor) struct C2AttemptLocalReviewTests {
     @Test func bothTablesWithoutThisAttemptGiveAPositiveAbsence() async throws {
         let setup = try await C2AttemptSetup()
         try await setup.expectAbsent(AttemptID())

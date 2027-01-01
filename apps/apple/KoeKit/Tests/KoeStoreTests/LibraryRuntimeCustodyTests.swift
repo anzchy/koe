@@ -47,7 +47,7 @@ private func runtimeReservationAttempt(_ library: KoeLibrary, owner: LibraryTask
     catch let issue as StoreIssue { return .failure(issue) }
 }
 
-@Suite(.serialized) struct LibraryRuntimeCustodyTests {
+@Suite(.serialized, .storeExecutor) struct LibraryRuntimeCustodyTests {
     @Test func ordinaryCloseStillReleasesTheUnpinnedWriterLease() async throws {
         await RuntimeCustodyChild.performIfRequested()
         let fixture = try C4ProcessFixture(), library = try await KoeLibrary.open(.createNew(fixture.root))

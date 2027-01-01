@@ -4,7 +4,7 @@ import Darwin
 import Testing
 import KoeStore
 
-@Suite(.serialized) struct C4ColdRetryAuthorizationTests {
+@Suite(.serialized, .storeExecutor) struct C4ColdRetryAuthorizationTests {
     @Test func actualExclusiveWriterRefusesANewProcessWhilePublishingAcknowledgementIsHeld() async throws {
         let held = try await C4ColdHeldFixture.make()
         #expect(await held.sourceCounts() == [1, 0])

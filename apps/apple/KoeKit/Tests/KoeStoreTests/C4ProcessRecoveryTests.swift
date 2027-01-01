@@ -33,7 +33,7 @@ private func c4Lines(_ values: [(String, Int)], target: Int) -> [C4ProcessHistor
 }
 
 // Serialized: a child process stops inside the first test it enters.
-@Suite(.serialized) struct C4ProcessRecoveryTests {
+@Suite(.serialized, .storeExecutor) struct C4ProcessRecoveryTests {
     private func read(_ fixture: C4ProcessFixture) async throws -> C4ProcessReply {
         let result = try await C4ProcessChild.run(fixture.request(.history), in: fixture)
         guard result.status == C4ProcessChild.replied, let reply = result.reply, reply.issue == nil else { throw C4ProcessSetup.childFailed(result.status) }

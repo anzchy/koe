@@ -4,7 +4,7 @@ import Testing
 import GRDB
 import KoeStore
 
-@Suite struct C4LocalReviewTests {
+@Suite(.storeExecutor) struct C4LocalReviewTests {
     @Test func strictReceiptAndExactPartYieldOnlyAPointInTimeObservation() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         try await TaskJournalStore(library: library).prepare()

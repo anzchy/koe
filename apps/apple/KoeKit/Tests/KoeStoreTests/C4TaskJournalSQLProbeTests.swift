@@ -48,7 +48,7 @@ private func c4SQLSeed(_ db: Database) throws {
 // Deliberate unregistered-schema probes in an isolated real SQLite file. They
 // are NOT KoeLibrary public migration/recovery tests and do not consume a
 // reserved business sequence or claim production C4 integration is GREEN.
-@Suite(.serialized) struct C4TaskJournalSQLProbeTests {
+@Suite(.serialized, .storeExecutor) struct C4TaskJournalSQLProbeTests {
     @Test func realFileReopenPreservesOrderAndSeparateAttemptCheckpoints() throws {
         let fixture = try C4SQLProbeDirectory()
         defer { fixture.remove() }

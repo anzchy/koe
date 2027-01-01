@@ -5,7 +5,7 @@ import GRDB
 @testable import KoeDownload
 @testable import KoeStore
 
-@Suite(.serialized) struct C4RuntimeQueueIntegrationTests {
+@Suite(.serialized, .storeExecutor) struct C4RuntimeQueueIntegrationTests {
     @Test func approvedRealAdapterPinsUntilItsQueueIsIrreversiblySealed() async throws {
         let f = try await PR46Fixture.make(count: 1), id = ItemID(), batch = BatchID()
         let journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library), batchID: batch)

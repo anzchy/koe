@@ -43,7 +43,7 @@ private func c4LifecyclePolicy(_ f: PR46Fixture, _ batch: BatchID) -> DownloadRe
     .init(library: f.library, selections: f.choices, sessions: f.sessions, lists: f.listing, batchID: batch)
 }
 
-@Suite(.serialized) struct C4DurableLifecycleSafetyTests {
+@Suite(.serialized, .storeExecutor) struct C4DurableLifecycleSafetyTests {
     @Test func validatingTransactionFailureCannotPublishOrRequestASuccessor() async throws {
         let f = try await PR46Fixture.make(count: 1), stable = ItemID(), batch = BatchID()
         let store = TaskJournalStore(library: f.library), journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library), batchID: batch)

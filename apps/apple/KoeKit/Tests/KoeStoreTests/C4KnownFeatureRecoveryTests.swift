@@ -5,7 +5,7 @@ import Testing
 
 // C4 is known to this version but optional: only its own prepare() installs it.
 // Every library here is upgraded through the public feature entry points.
-@Suite struct C4KnownFeatureRecoveryTests {
+@Suite(.storeExecutor) struct C4KnownFeatureRecoveryTests {
     private let c5Ledger = "c1.initial.v1,c2.download-registration.v1,c5.retention-observations.v1"
     private var c4Ledger: String { c5Ledger + ",c4.task-journal.v1" }
 

@@ -4,7 +4,7 @@ import Testing
 import GRDB
 import KoeStore
 
-@Suite struct C4MigrationActivationTests {
+@Suite(.storeExecutor) struct C4MigrationActivationTests {
     @Test func publicPrepareExplicitlyInstallsFourTablesAndIsIdempotent() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         #expect(try c4Count(fixture.root, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'c4_task_%'") == 0)

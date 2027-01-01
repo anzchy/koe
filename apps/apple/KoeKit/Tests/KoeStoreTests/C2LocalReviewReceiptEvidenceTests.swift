@@ -6,7 +6,7 @@ import KoeStore
 
 // Private candidate for the frozen receiver, not installed in the C3 tree.
 // All fixture helpers are the receiver's existing real SQLite/C2 helpers.
-@Suite struct C2LocalReviewReceiptEvidenceTests {
+@Suite(.storeExecutor) struct C2LocalReviewReceiptEvidenceTests {
     @Test func absentIntentDoesNotBecomePositiveAbsenceOrInstallSchema() async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))
         let events = C4ReviewEvents()

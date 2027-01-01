@@ -5,7 +5,7 @@ import GRDB
 import KoeDownload
 import KoeStore
 
-@Suite(.serialized) struct C4DurableQueueTests {
+@Suite(.serialized, .storeExecutor) struct C4DurableQueueTests {
     @Test func realCommittedConnectingPrecedesSourceAndPreservesSavedBytes() async throws {
         let f = try await PR46Fixture.make(count: 1), stable = ItemID(), batch = BatchID()
         let store = TaskJournalStore(library: f.library), journal = TaskJournalDownloadJournal(store: TaskJournalStore(library: f.library), batchID: batch)
