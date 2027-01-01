@@ -56,6 +56,8 @@ the stubs are synthetic descriptors; no recording files are opened.
 
 ## What the App uses
 
+- A complete list may contain recordings larger than `ReceiveLimits.maximumFileBytes`. They cannot be
+  selected (`ListingFailure.exceedsFileLimit`), authorized or queued; the other recordings can.
 - `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
   database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
   `pendingReview`). `present` does not mean that the content was verified.
@@ -67,7 +69,8 @@ the stubs are synthetic descriptors; no recording files are opened.
 
 To download and register several recordings over Bluetooth after one confirmation:
 
-1. `refresh()`, then `listing.prepareSelection(_:)` for each chosen recording.
+1. `refresh()`, then `listing.prepareSelections(_:)` for the chosen recordings. It reads the
+   list once more for all of them; `prepareSelection(_:)` does so for each one.
 2. Make one `CardDownloadAuthorization` for all of them, then `makeDownloadSource(_:)`.
 3. `let review = try await access.makeDownloadReview(authorization)`, and pass it to
    `DownloadRegistrationPolicy(library:selections:sessions:lists:)` as both `sessions`

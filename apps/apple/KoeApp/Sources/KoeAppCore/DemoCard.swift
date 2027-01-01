@@ -10,6 +10,7 @@ struct DemoCard: Sendable, Concealed {
     let serial: String
     let key: Data
     let transport: Data
+    var recordings = DemoRecordings()
 
     init(id: UUID = UUID(), name: String, prefix: UInt8, serial: String, key: String, transport: String, firmware: [UInt8] = [2, 5]) {
         advertisement = BluetoothAdvertisement(id: id, name: name, companyID: 0x544a,
@@ -35,12 +36,40 @@ struct DemoRadioBehavior: Sendable {
     var availability = BluetoothAvailability.available
     var scanFailure: BluetoothFailure?
     var connectFailure: ConnectionIssue?
+    var transfer = DemoTransfer.whole
     var delay = Duration.zero
+}
+
+/// How the card sends a file.
+enum DemoTransfer: Sendable {
+    case whole
+    /// Sends this many bytes and then nothing more.
+    case stalls(after: Int)
+    /// Sends this many bytes and then loses the connection.
+    case breaks(after: Int)
+    /// Every byte arrives, but the content is not valid audio.
+    case damaged
+}
+
+enum DemoRequest: Equatable, Sendable {
+    /// One of the several requests that reading a list takes.
+    case list
+    case file(String)
+
+    var file: String? {
+        if case .file(let name) = self { return name }
+        return nil
+    }
 }
 
 actor DemoRadio: BluetoothRadio {
     private var behavior: DemoRadioBehavior
     private var links: [DemoLink] = []
+    /// Everything the card was asked for after connecting, in order.
+    private(set) var requests: [DemoRequest] = []
+    private var heldRequest: (@Sendable (DemoRequest) -> Bool)?
+    private var held: (link: UUID, answer: CheckedContinuation<Void, Never>)?
+    private var changeBefore: (@Sendable (DemoRequest, inout DemoRadioBehavior) -> Void)?
     private(set) var scans = 0
     private(set) var attempts = 0
     var connections: Int { links.count }
@@ -60,6 +89,32 @@ actor DemoRadio: BluetoothRadio {
     /// The card goes away without being asked to.
     func dropLinks(_ reason: BluetoothNotice = .disconnected) async { for link in links { await link.drop(reason) } }
 
+    /// The files asked for, in order.
+    var files: [String] { requests.compactMap(\.file) }
+
+    /// The next matching request gets no answer until `release`, or until its connection ends.
+    func hold(_ matches: @escaping @Sendable (DemoRequest) -> Bool) { heldRequest = matches }
+    var isHolding: Bool { held != nil }
+    func release() {
+        held?.answer.resume()
+        held = nil
+    }
+    fileprivate func closed(_ link: UUID) { if held?.link == link { release() } }
+
+    /// Runs before each request is answered, also by this answer.
+    func onRequest(_ change: (@Sendable (DemoRequest, inout DemoRadioBehavior) -> Void)?) { changeBefore = change }
+
+    /// Returns how the card is at the time of its answer.
+    fileprivate func receive(_ request: DemoRequest, on link: UUID) async -> DemoRadioBehavior {
+        requests.append(request)
+        changeBefore?(request, &behavior)
+        if held == nil, heldRequest?(request) == true {
+            heldRequest = nil
+            await withCheckedContinuation { held = (link: link, answer: $0) }
+        }
+        return behavior
+    }
+
     func availability() -> BluetoothAvailability { behavior.availability }
     func waitForAuthorization() -> BluetoothAvailability { behavior.availability }
 
@@ -76,7 +131,7 @@ actor DemoRadio: BluetoothRadio {
         try await Task.sleep(for: behavior.delay)
         if let failure = behavior.connectFailure { throw failure }
         guard let card = behavior.cards.first(where: { $0.advertisement.id == id }) else { throw BluetoothFailure.unavailable }
-        let link = DemoLink(generation: generation, card: card)
+        let link = DemoLink(generation: generation, card: card, number: links.count, radio: self)
         links.append(link)
         return link
     }
@@ -85,14 +140,19 @@ actor DemoRadio: BluetoothRadio {
 private actor DemoLink: BluetoothConnection {
     nonisolated let generation: UUID
     private let card: DemoCard
+    private let number: Int
     private let nonce = Data(1...12)
     private var reply: Data?
     private let notice = AsyncStream<BluetoothNotice>.makeStream()
+    private weak var radio: DemoRadio?
+    private var sending: AsyncThrowingStream<BluetoothDownloadEvent, any Error>.Continuation?
     private(set) var isOpen = true
 
-    init(generation: UUID, card: DemoCard) {
+    init(generation: UUID, card: DemoCard, number: Int, radio: DemoRadio) {
         self.generation = generation
         self.card = card
+        self.number = number
+        self.radio = radio
     }
 
     func writeAuthentication(_ bytes: Data) throws -> SendOutcome {
@@ -116,20 +176,57 @@ private actor DemoLink: BluetoothConnection {
         return BluetoothPacket(generation: generation, bytes: try SessionBlockCipher.encrypt(reply, key: card.transport))
     }
 
-    func readOnlyWindow(command: UInt16, body: Data) throws -> [Data] { throw TransportFailure.forbiddenCommand }
+    private func receive(_ request: DemoRequest) async throws -> (recordings: DemoRecordings, transfer: DemoTransfer) {
+        let now = await radio?.receive(request, on: generation)
+        guard isOpen else { throw BluetoothFailure.disconnected }
+        let current = now?.cards.first { $0.advertisement.id == card.advertisement.id } ?? card
+        return (recordings: current.recordings, transfer: now?.transfer ?? .whole)
+    }
+
+    func download(_ request: BluetoothDownloadRequest) async throws -> BluetoothDownloadStart {
+        let (recordings, transfer) = try await receive(.file(request.originalName))
+        let events = AsyncThrowingStream<BluetoothDownloadEvent, any Error>.makeStream()
+        func send(_ bytes: Data) { events.continuation.yield(.packet(generation: generation, attempt: request.attempt, bytes: bytes)) }
+        sending = events.continuation
+        let size = Int(request.byteCount)
+        let content = transfer.isDamaged ? Data(count: size) : recordings.files[request.originalName] ?? Data(count: size)
+        switch transfer {
+        case .whole, .damaged:
+            for packet in try DemoRecordings.packets(content) { send(packet) }
+            events.continuation.yield(.windowEnded(generation: generation, attempt: request.attempt))
+            events.continuation.finish()
+        case .stalls(let count), .breaks(let count):
+            for packet in try DemoRecordings.packets(content, upTo: count) { send(packet) }
+            if case .breaks = transfer { drop(.disconnected) }
+        }
+        return BluetoothDownloadStart(outcome: .sent, events: events.stream)
+    }
+
+    func readOnlyWindow(command: UInt16, body: Data) async throws -> [Data] {
+        try ReadOnlyCommandPolicy.validate(command: command, body: body)
+        let recordings = try await receive(.list).recordings
+        return [try recordings.reply(command: command, body: body, connection: number)]
+    }
     func notices() -> AsyncStream<BluetoothNotice> { notice.stream }
 
-    func close() {
+    func close() async {
         isOpen = false
         notice.continuation.finish()
+        sending?.finish(throwing: BluetoothFailure.disconnected)
+        await radio?.closed(generation)
     }
 
     func drop(_ reason: BluetoothNotice) {
         isOpen = false
         notice.continuation.yield(reason)
+        sending?.finish(throwing: BluetoothFailure.disconnected)
     }
 
     private func padded(_ data: Data) -> Data { data + Data(count: 16 - data.count) }
+}
+
+private extension DemoTransfer {
+    var isDamaged: Bool { if case .damaged = self { true } else { false } }
 }
 
 /// The card page in each state: `--demo=connect --card=NAME`. NAME is `import`, `idle`,
@@ -139,13 +236,19 @@ enum DemoCards {
     static let sampleSecret = String(repeating: "0", count: 32)
     static let connected = ConnectedCard(name: "Get-Demo", firmware: "0.2.5")
 
-    @MainActor static func model(arguments: [String]) -> CardModel? {
+    @MainActor static func model(arguments: [String], copies: (any CardCopySource)?) -> CardModel? {
         guard arguments.contains(where: { $0 == "--demo" || $0.hasPrefix("--demo=") }) else { return nil }
         let option = "--card="
         let name = arguments.first { $0.hasPrefix(option) }.map { String($0.dropFirst(option.count)) } ?? "idle"
-        let card = DemoCard(name: connected.name, prefix: 0xd0, serial: "DEMO-CARD", key: sampleSecret, transport: sampleSecret)
-        return CardModel(radio: DemoRadio(cards: [card], delay: .milliseconds(600)), store: store(name, card), isDemo: true,
-                         phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby])
+        let list = DemoLists.name(arguments)
+        var card = DemoCard(name: connected.name, prefix: 0xd0, serial: "DEMO-CARD", key: sampleSecret, transport: sampleSecret)
+        card.recordings = DemoLists.recordings(list)
+        // KoeKit connects again for every five recordings.
+        let radio = DemoRadio(cards: [card], delay: list == "many" ? .zero : .milliseconds(600))
+        let model = CardModel(radio: radio, store: store(name, card), library: copies, isDemo: true,
+                              phase: phase(name), cards: ["import", "idle", "scanning"].contains(name) ? [] : [card.nearby])
+        if name == "connected" { model.list.begin(with: DemoListReader(card: card, neverAnswers: list == "loading")) }
+        return model
     }
 
     private static func phase(_ name: String) -> CardPhase {

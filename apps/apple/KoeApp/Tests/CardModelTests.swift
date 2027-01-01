@@ -492,6 +492,37 @@ import Testing
         #expect(try await fixture.savedKey(Synthetic.second) == (next == .anotherCard ? Synthetic.otherKey : nil))
     }
 
+    // As when disconnecting: an unanswered question of the keychain must not keep the card busy.
+    @Test func replacingAKeyClosesTheLinkWhileTheKeychainStillWaits() async throws {
+        let fixture = await CardFixture()
+        await fixture.pair()
+        let saved = try #require(fixture.model.savedCards.first)
+        await fixture.store.hold(.write)
+        #expect(fixture.model.importTransport(Synthetic.transport))
+        #expect(await fixture.wait { await fixture.store.waiting == 1 })
+        #expect(fixture.model.replaceKey(of: saved, with: Synthetic.key))
+        #expect(await fixture.wait(tries: 100) { await fixture.radio.openLinks == 0 })
+        #expect(await fixture.store.waiting == 1)
+        await fixture.store.release()
+        await fixture.model.settle()
+        #expect(fixture.model.connectedCard != nil && fixture.model.notice == .keyReplaced)
+    }
+
+    // The card page and the settings can appear together.
+    @Test func storedValuesAreReadOnlyOnce() async {
+        let filled = await CardFixture()
+        await filled.pair()
+        let before = await filled.store.reads
+        _ = await CardFixture(store: filled.store)
+        let once = await filled.store.reads - before
+        let model = CardModel(radio: DemoRadio(cards: []), store: filled.store)
+        model.load()
+        model.load()
+        await model.settle()
+        #expect(model.transport == .ready)
+        #expect(await filled.store.reads - before == 2 * once)
+    }
+
     @Test func lateLossOfTheOldConnectionDoesNotEndAReplacement() async throws {
         let fixture = await CardFixture()
         await fixture.pair()

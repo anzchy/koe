@@ -17,6 +17,10 @@ import Observation
     public private(set) var transport: TransportState = .unknown
     public private(set) var notice: CardNotice?
     public let isDemo: Bool
+    /// A download uses this connection until it has ended.
+    public private(set) var isDownloading = false
+    /// The recordings on the connected card.
+    public let list: CardListModel
 
     private struct Attempt {
         /// `nil` until the card of a replacement was found nearby.
@@ -29,6 +33,8 @@ import Observation
 
     @ObservationIgnored private let radio: any BluetoothRadio
     @ObservationIgnored private let vault: CardVault
+    /// Tells KoeKit about the copies in the library. The same one for every connection.
+    @ObservationIgnored private let candidates: any CandidateInventory
     /// One for each scan.
     @ObservationIgnored private var access: BluetoothCardAccess?
     /// The card `access` was used for. KoeKit keeps to the first card it has verified and
@@ -39,13 +45,17 @@ import Observation
     @ObservationIgnored private var attempt: Attempt?
     /// Accepted by the connected card, but refused by the keychain.
     private var unsaved: CardRecord?
+    @ObservationIgnored private var isReadingSaved = false
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var watcher: Task<Void, Never>?
 
-    init(radio: any BluetoothRadio, store: any CredentialStore, isDemo: Bool = false,
+    init(radio: any BluetoothRadio, store: any CredentialStore, library: (any CardCopySource)? = nil,
+         candidates: any CandidateInventory = SuppliedCandidateInventory(), isDemo: Bool = false,
          phase: CardPhase = .idle, cards: [NearbyCard] = []) {
         self.radio = radio
+        self.candidates = candidates
         vault = CardVault(store: store)
+        list = CardListModel(copies: library)
         self.isDemo = isDemo
         self.phase = phase
         self.cards = cards
@@ -53,11 +63,17 @@ import Observation
     }
 
     /// The real card and keychain, or the simulated ones in demo mode. Touches neither yet.
-    public static func from(arguments: [String]) -> CardModel {
+    /// What was downloaded comes from the library that `app` has opened.
+    public static func from(arguments: [String], app: AppModel) -> CardModel {
+        from(arguments: arguments, copies: app.cardCopies, candidates: app.downloads.candidates)
+    }
+
+    static func from(arguments: [String], copies: (any CardCopySource)? = nil,
+                     candidates: any CandidateInventory = SuppliedCandidateInventory()) -> CardModel {
         #if DEBUG
-        if let demo = DemoCards.model(arguments: arguments) { return demo }
+        if let demo = DemoCards.model(arguments: arguments, copies: copies) { return demo }
         #endif
-        return CardModel(radio: CoreBluetoothRadio(), store: KeychainCredentialStore())
+        return CardModel(radio: CoreBluetoothRadio(), store: KeychainCredentialStore(), library: copies, candidates: candidates)
     }
 
     public var isBusy: Bool { phase == .scanning || phase == .connecting }
@@ -70,13 +86,15 @@ import Observation
 
     // MARK: Stored values
 
-    /// Reads what was saved earlier. Called when a card page appears.
+    /// Reads what was saved earlier. Called when a card page appears, also by two at once.
     public func load() {
-        guard transport == .unknown else { return }
+        guard transport == .unknown, !isReadingSaved else { return }
+        isReadingSaved = true
         start { await self.readSaved() }
     }
 
     private func readSaved() async {
+        defer { isReadingSaved = false }
         do {
             let isImported = try await vault.transport() != nil
             let found = try await vault.cards()
@@ -172,19 +190,24 @@ import Observation
     /// Ends the current connection, then tries the new key with the same card. The
     /// stored key is replaced only after the card accepted the new one.
     @discardableResult public func replaceKey(of saved: SavedCard, with input: String) -> Bool {
-        guard transport == .ready, !isBusy, let key = CardSecret(input) else { return false }
+        guard transport == .ready, !isBusy, !isDownloading, let key = CardSecret(input) else { return false }
         cards = []
         selected = nil
-        connect(Attempt(card: nil, typed: key, saved: saved))
+        // At once, as in `disconnect`.
+        let closing: Task<Void, Never> = Task { [access = releaseAccess()] in await access?.disconnect() }
+        connect(Attempt(card: nil, typed: key, saved: saved), after: closing)
         return true
     }
 
-    private func connect(_ attempt: Attempt) {
+    private func connect(_ attempt: Attempt, after closing: Task<Void, Never>? = nil) {
         endConnection()
         self.attempt = attempt
         notice = nil
         phase = needsScan(attempt) ? .scanning : .connecting
-        start { await self.run(attempt) }
+        start {
+            await closing?.value
+            await self.run(attempt)
+        }
     }
 
     private func needsScan(_ attempt: Attempt) -> Bool {
@@ -239,6 +262,7 @@ import Observation
             }
             self.attempt = nil
             phase = .connected(ConnectedCard(name: card.name, firmware: session.firmware.advertisementVersion))
+            list.begin(with: access)
             watch(access)
             if attempt.typed != nil, let marker = card.marker {
                 await save(CardRecord(card: SavedCard(serial: serial, name: card.name, marker: marker), key: key))
@@ -250,7 +274,7 @@ import Observation
         await closeAccess()
         guard !Task.isCancelled else { return false }
         do {
-            let access = try BluetoothCardAccess(radio: radio)
+            let access = try BluetoothCardAccess(radio: radio, inventory: candidates)
             self.access = access
             let found = try await access.discover()
             guard !Task.isCancelled else { return false }
@@ -280,7 +304,10 @@ import Observation
 
     private func fail(_ error: any Error, whileScanning: Bool = false) {
         guard !Task.isCancelled else { return } // `cancel` has already set the phase
-        let problem = CardProblem(error, whileScanning: whileScanning)
+        fail(CardProblem(error, whileScanning: whileScanning))
+    }
+
+    private func fail(_ problem: CardProblem) {
         if attempt?.isReplacement == true { notice = .oldKeyKept }
         switch problem.action {
         case .reconnect: break // the same try can be repeated
@@ -298,7 +325,10 @@ import Observation
             for await state in await access.sessions.states() {
                 guard !Task.isCancelled else { return }
                 if case .failed(let issue) = state {
-                    self?.connectionLost(issue, of: access)
+                    // KoeKit ends the connection when a read fails, and keeps the reason.
+                    let failure = await access.readFailure()
+                    guard !Task.isCancelled else { return }
+                    self?.connectionLost(CardProblem(lost: issue, reading: failure), of: access)
                     return
                 }
             }
@@ -308,15 +338,17 @@ import Observation
     /// Called at once when leaving the connected state, before the link is closed.
     private func endConnection() {
         unsaved = nil
+        list.end()
         watcher?.cancel()
         watcher = nil
     }
 
-    private func connectionLost(_ issue: ConnectionIssue, of ended: BluetoothCardAccess) {
+    private func connectionLost(_ problem: CardProblem, of ended: BluetoothCardAccess) {
         guard ended === access, connectedCard != nil else { return }
         unsaved = nil
+        list.end()
         notice = nil
-        fail(issue)
+        fail(problem)
     }
 
     // MARK: Ending and recovering
@@ -332,12 +364,46 @@ import Observation
     }
 
     public func disconnect() {
-        guard connectedCard != nil else { return }
+        guard connectedCard != nil, !isDownloading else { return }
         // At once: the running step may be waiting for an answer to the keychain's question.
         let closing = Task { [access = releaseAccess()] in await access?.disconnect() }
         notice = .disconnected
         phase = restingPhase
         start { await closing.value }
+    }
+
+    // MARK: Downloading
+
+    /// Lends the connection to a download. The list stays visible, but is not read again.
+    /// Until `handOver`, losing the connection is a problem here as well.
+    func beginDownload() -> BluetoothCardAccess? {
+        guard connectedCard != nil, !isDownloading, let access else { return nil }
+        isDownloading = true
+        list.lock()
+        return access
+    }
+
+    /// Whether the card is still connected, and through this connection.
+    func holds(_ lent: BluetoothCardAccess) -> Bool { lent === access && connectedCard != nil }
+
+    /// From the first transfer on, KoeKit replaces this connection with its own ones, and
+    /// the session reports that it has ended. That is not a lost connection, so nobody
+    /// listens any more; the download reports its own problems. `false` if the connection
+    /// was lost before, also if there is a newer one.
+    func handOver(_ lent: BluetoothCardAccess) -> Bool {
+        guard isDownloading, holds(lent) else { return false }
+        watcher?.cancel()
+        watcher = nil
+        return true
+    }
+
+    /// The download has closed the connection. A newer connection is left alone.
+    func endDownload(over ended: BluetoothCardAccess) {
+        isDownloading = false
+        guard ended === access, connectedCard != nil else { return }
+        _ = releaseAccess()
+        notice = .downloadEnded
+        phase = restingPhase
     }
 
     /// The step offered for a problem. Opening System Settings is left to the view.

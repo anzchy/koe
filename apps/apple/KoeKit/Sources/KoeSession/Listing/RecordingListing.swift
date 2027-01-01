@@ -47,16 +47,18 @@ public actor RecordingListing: ListProviding {
             guard (1...ReceiveLimits.maximumWindowCount).contains(configuration.windowSize), configuration.responseTimeout > .zero else {
                 throw ListingFailure.invalidConfiguration
             }
-            let count = try await checkedCount(session, operation: operation)
+            // Only the last count of a read keeps its whole window. Its connection then
+            // stays open and observed, so a card that leaves afterwards is still noticed.
+            let count = try await checkedCount(session, operation: operation, mayEndEarly: true)
             total = count
             // Two independently bound zero counts; timeout never supplies zero.
-            if count == 0 { _ = try await checkedCount(session, operation: operation, expected: count) }
+            if count == 0 { _ = try await checkedCount(session, operation: operation, expected: count, mayEndEarly: false) }
             else {
                 var start = 1
                 while start <= count {
                     let end = min(count, start + configuration.windowSize - 1)
                     let range = start...end
-                    let request = ListingWindowRequest(binding: ListingRequest(session: session), range: range)
+                    let request = ListingWindowRequest(binding: ListingRequest(session: session, mayEndEarly: true), range: range, previous: entries)
                     try await verify(session, operation: operation)
                     let adapter = self.adapter
                     let reply = try await listingDeadline(configuration.responseTimeout, timer: configuration.deadline) { try await adapter.window(request) }
@@ -64,7 +66,7 @@ public actor RecordingListing: ListProviding {
                     guard reply.request == request else { throw ListingFailure.staleResponse }
                     guard reply.windowEnded else { throw ListingFailure.unfinishedWindow }
                     let page = try ListResponse.decodeWindow(notifications: reply.notifications, range: range, previous: entries)
-                    _ = try await checkedCount(session, operation: operation, expected: count)
+                    _ = try await checkedCount(session, operation: operation, expected: count, mayEndEarly: end < count)
                     // Public indices are current-result aliases, as in P0's finish().
                     // Raw response indices are neither identity nor download targets.
                     let firstAlias = entries.count + 1
@@ -119,6 +121,7 @@ public actor RecordingListing: ListProviding {
     }
 
     public func selectionIntent(for entry: RecordingEntry, forceDownload: Bool = false) throws -> ListingSelectionIntent {
+        guard entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw ListingFailure.exceedsFileLimit }
         do {
             guard let seen = userSnapshot, let token = viewID, lastResult?.isDownloadReady == true, !reading else { throw ListingFailure.incomplete }
             let key = try RecordingMetadata(entry)
@@ -129,6 +132,7 @@ public actor RecordingListing: ListProviding {
 
     public func candidate(for entry: RecordingEntry) async throws -> CandidateMatch {
         guard !reading else { throw ListingFailure.busy }
+        guard entry.byteCount <= ReceiveLimits.maximumFileBytes else { throw ListingFailure.exceedsFileLimit }
         let operation = revision
         do {
             let resolved = try await resolveCandidate(entry)
@@ -152,28 +156,48 @@ public actor RecordingListing: ListProviding {
     }
 
     public func prepareSelection(_ intent: ListingSelectionIntent) async throws -> ListingSelection {
-        guard intent.viewID == viewID, intent.snapshot == userSnapshot else { throw ListingFailure.invalidated }
+        try await prepareSelections([intent])[0]
+    }
+
+    /// Prepares several chosen recordings with ONE new read of the whole list. Every rule
+    /// of `prepareSelection(_:)` applies to each of them, and one refusal refuses them all.
+    /// The result has the order of `entries`.
+    public func prepareSelections(_ entries: [RecordingEntry]) async throws -> [ListingSelection] {
+        guard !entries.isEmpty else { throw ListingFailure.selectionChanged }
+        return try await prepareSelections(entries.map { try selectionIntent(for: $0) })
+    }
+
+    // Never empty. All intents belong to one view: they must name the current one.
+    private func prepareSelections(_ intents: [ListingSelectionIntent]) async throws -> [ListingSelection] {
+        let first = intents[0]
+        guard intents.allSatisfy({ $0.viewID == viewID && $0.snapshot == userSnapshot }) else { throw ListingFailure.invalidated }
         do {
-            _ = try await revalidate(intent.snapshot)
-            let resolved = try await resolveCandidate(intent.entry)
-            guard revision == resolved.operation, intent.viewID == viewID, !reading else { throw ListingFailure.invalidated }
-            let needsDownload: Bool
-            switch resolved.match {
-            case .none: needsDownload = true
-            case .candidate(let copy): needsDownload = intent.forceDownload || copy.state != .verified
-            case .ambiguous(let copies):
-                guard intent.forceDownload || copies.allSatisfy({ $0.state != .verified }) else { throw ListingFailure.ambiguousCandidate }
-                needsDownload = true
-            }
-            return ListingSelection(userSnapshot: intent.snapshot, session: resolved.session, forceDownload: intent.forceDownload,
-                entry: resolved.entry, source: resolved.session.identity, candidate: resolved.match,
-                downloadRequired: needsDownload, preserveExistingUserEdits: true, restoreDeletedUserEdits: false,
-                keepSourceIndependent: true, retainNewIfCandidateUnavailable: true)
+            _ = try await revalidate(first.snapshot)
+            var selections: [ListingSelection] = []
+            for intent in intents { selections.append(try await resolvedSelection(intent)) }
+            return selections
         } catch {
             let mapped = listingError(error)
-            if intent.viewID == viewID, mapped != .ambiguousCandidate && mapped != .busy { invalidate() }
+            if first.viewID == viewID, mapped != .ambiguousCandidate && mapped != .busy { invalidate() }
             throw mapped
         }
+    }
+
+    private func resolvedSelection(_ intent: ListingSelectionIntent) async throws -> ListingSelection {
+        let resolved = try await resolveCandidate(intent.entry)
+        guard revision == resolved.operation, intent.viewID == viewID, !reading else { throw ListingFailure.invalidated }
+        let needsDownload: Bool
+        switch resolved.match {
+        case .none: needsDownload = true
+        case .candidate(let copy): needsDownload = intent.forceDownload || copy.state != .verified
+        case .ambiguous(let copies):
+            guard intent.forceDownload || copies.allSatisfy({ $0.state != .verified }) else { throw ListingFailure.ambiguousCandidate }
+            needsDownload = true
+        }
+        return ListingSelection(userSnapshot: intent.snapshot, session: resolved.session, forceDownload: intent.forceDownload,
+            entry: resolved.entry, source: resolved.session.identity, candidate: resolved.match,
+            downloadRequired: needsDownload, preserveExistingUserEdits: true, restoreDeletedUserEdits: false,
+            keepSourceIndependent: true, retainNewIfCandidateUnavailable: true)
     }
 
     private func resolveCandidate(_ entry: RecordingEntry) async throws -> (entry: RecordingEntry, session: SessionContext, match: CandidateMatch, operation: UInt64) {
@@ -224,9 +248,9 @@ public actor RecordingListing: ListProviding {
         guard revision == operation, !Task.isCancelled else { throw ListingFailure.invalidated }
     }
 
-    private func checkedCount(_ session: SessionContext, operation: UInt64, expected: Int? = nil) async throws -> Int {
+    private func checkedCount(_ session: SessionContext, operation: UInt64, expected: Int? = nil, mayEndEarly: Bool) async throws -> Int {
         try await verify(session, operation: operation)
-        let request = ListingRequest(session: session)
+        let request = ListingRequest(session: session, mayEndEarly: mayEndEarly)
         let adapter = self.adapter
         let reply = try await listingDeadline(configuration.responseTimeout, timer: configuration.deadline) { try await adapter.independentCount(request) }
         try await verify(session, operation: operation)

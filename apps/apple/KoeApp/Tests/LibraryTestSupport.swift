@@ -47,8 +47,11 @@ final class TestFolder: Sendable {
 /// Registers synthetic recordings through the same public call a download uses.
 enum SyntheticRecording {
     /// One valid Ogg page around plain text: accepted by the library, not playable.
-    static let bytes: Data = {
-        let payload = Array("KOE-APP-SYNTHETIC-CONTAINER!".utf8)
+    static let bytes = page("KOE-APP-SYNTHETIC-CONTAINER!")
+
+    /// Other text makes another file, so that two recordings do not have the same content.
+    static func page(_ text: String) -> Data {
+        let payload = Array(text.utf8)
         var page = [UInt8](repeating: 0, count: 27)
         page.replaceSubrange(0..<4, with: Array("OggS".utf8))
         page[5] = 6 // first and last page
@@ -59,20 +62,23 @@ enum SyntheticRecording {
         let checksum = DownloadOgg.pageChecksum(page)
         for index in 0..<4 { page[22 + index] = UInt8(truncatingIfNeeded: checksum >> (index * 8)) }
         return Data(page)
-    }()
+    }
+
+    static let digest: String = hash(of: bytes)
+    static func hash(of data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     static func register(in library: KoeLibrary, name: String = "synthetic", time: String = "20260101080000",
-                         title: String? = nil) async throws -> (id: Recording.ID, file: URL) {
+                         title: String? = nil, serial: String = "SYNTHETIC-APP",
+                         bytes: Data = SyntheticRecording.bytes) async throws -> (id: Recording.ID, file: URL) {
         let copy = CopyID(), recording = RecordingID()
         let path = try ManagedRelativePath("audio/" + copy.rawValue.uuidString.lowercased() + ".ogg")
         let file = await library.root.location.appending(path: path.value)
         try bytes.write(to: file, options: .withoutOverwriting)
-        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         _ = try await library.registerCompleteCopy(CompleteCopyRegistration(
             operationID: OperationID(), attemptID: AttemptID(), recordingID: recording,
-            source: RecordingSource(id: SourceID(), verifiedSerial: "SYNTHETIC-APP", originalName: name,
+            source: RecordingSource(id: SourceID(), verifiedSerial: serial, originalName: name,
                                     recordedTime: time, byteCount: UInt64(bytes.count)),
-            copy: LibraryCopy(id: copy, relativePath: path, byteCount: UInt64(bytes.count), sha256: digest, evidence: .p1StrictOgg),
+            copy: LibraryCopy(id: copy, relativePath: path, byteCount: UInt64(bytes.count), sha256: hash(of: bytes), evidence: .p1StrictOgg),
             title: title))
         return (recording.rawValue.uuidString, file)
     }

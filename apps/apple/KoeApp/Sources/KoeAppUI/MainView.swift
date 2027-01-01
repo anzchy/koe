@@ -15,15 +15,16 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .library: RecordingListView(library: model.library)
-                case .card: NearbyCardList(card: card)
+                case .card: CardColumn(card: card, downloads: model.downloads)
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) { DownloadStrip(model: model) }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.listMin, ideal: KoeTokens.Size.listIdeal, max: KoeTokens.Size.listMax)
         } detail: {
             Group {
                 switch model.page {
                 case .library: LibraryDetailView(model: model)
-                case .card: CardView(card: card)
+                case .card: CardView(card: card, downloads: model.downloads)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.detailMin, ideal: KoeTokens.Size.detailIdeal)
@@ -37,8 +38,13 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()
         }
+        .onChange(of: library.selectedRecording, initial: true) { model.selectionChanged() }
+        .background(PlaybackKeyMonitor(player: model.player))
         .task { if model.takeSettingsRequest() { openSettings() } }
-        .task { await library.load() }
+        .onChange(of: DownloadText().announcement(model.downloads.phase)) { _, text in
+            if let text { AccessibilityNotification.Announcement(text).post() }
+        }
+        .task { await model.load() }
     }
 
     private var hasNotice: Binding<Bool> {

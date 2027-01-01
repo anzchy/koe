@@ -5,7 +5,7 @@ import SwiftUI
 @main struct KoeApp: App {
     @NSApplicationDelegateAdaptor(AppQuitter.self) private var quitter
     @State private var model: AppModel
-    @State private var card = CardModel.from(arguments: ProcessInfo.processInfo.arguments)
+    @State private var card: CardModel
 
     init() {
         #if DEBUG
@@ -16,6 +16,7 @@ import SwiftUI
         #endif
         let model = AppModel(arguments: ProcessInfo.processInfo.arguments, place: .standard)
         _model = State(initialValue: model)
+        _card = State(initialValue: CardModel.from(arguments: ProcessInfo.processInfo.arguments, app: model))
         quitter.model = model
     }
 

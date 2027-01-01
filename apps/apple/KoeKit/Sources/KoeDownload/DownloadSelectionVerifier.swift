@@ -15,10 +15,10 @@ public struct DownloadSelectionVerifier: Sendable {
         do {
             if let refused = try await refusal(of: requests) { return refused }
             guard let request = requests.first else { return .unknown }
-            let originals = try baseline.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }
+            let originals = try baseline.entries.map(ListResponse.listed).sorted { $0.originalName < $1.originalName }
             let fresh = try await lists.revalidate(baseline)
             guard complete(fresh) else { return .unknown }
-            let records = try fresh.entries.map(downloadMetadata).sorted { $0.originalName < $1.originalName }
+            let records = try fresh.entries.map(ListResponse.listed).sorted { $0.originalName < $1.originalName }
             guard fresh.session == request.session, fresh.independentCount == baseline.independentCount, records == originals else { return .changed }
             try await sessions.verify(request.session)
             return .unchanged
@@ -38,7 +38,7 @@ public struct DownloadSelectionVerifier: Sendable {
         guard currentSession == request.session else { return .changed }
         try await sessions.verify(request.session)
         let selected = try requests.map { try downloadMetadata($0.entry) }
-        let originals = try baseline.entries.map(downloadMetadata)
+        let originals = try baseline.entries.map(ListResponse.listed)
         guard selected.allSatisfy({ item in originals.filter({ $0.originalName == item.originalName }).count == 1 && originals.contains(item) }),
               Set(originals.map(\.originalName)).count == originals.count else { return .changed }
         return nil

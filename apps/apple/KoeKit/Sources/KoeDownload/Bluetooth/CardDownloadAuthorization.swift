@@ -5,14 +5,13 @@ import KoeSession
 public enum CardDownloadFailure: Error, Equatable, Sendable {
     case authorizationRequired, incompleteList, invalidTarget, outputNotConfirmed, revoked, busy, staleAttempt, identityChanged, notSupported
 }
-// Metadata exactly as the strict list decoder reads it from the card.
+// Metadata exactly as the list reader reads it from the card.
 struct CardRecordingKey: Hashable, Sendable {
     let name: String
     let time: String
     let size: UInt64
     init(_ entry: RecordingEntry) throws {
-        let wire = try Frame(command: 0x43, body: Data("1,\(entry.originalName),\(entry.recordedTime),\(entry.byteCount);".utf8)).encoded()
-        guard let row = try ListResponse.decode(notifications: [wire], independentCount: 1).first else { throw CardDownloadFailure.invalidTarget }
+        let row = try ListResponse.listed(entry)
         name = row.originalName; time = row.recordedTime; size = row.byteCount
     }
 }
@@ -37,7 +36,7 @@ public struct CardDownloadAuthorization: Sendable {
         let all = try snapshot.entries.map(CardRecordingKey.init)
         let selected = try targets.map(CardRecordingKey.init)
         guard !selected.isEmpty, Set(all.map(\.name)).count == all.count, Set(selected).count == selected.count,
-              selected.allSatisfy({ all.contains($0) }) else { throw CardDownloadFailure.invalidTarget }
+              selected.allSatisfy({ $0.size <= ReceiveLimits.maximumFileBytes && all.contains($0) }) else { throw CardDownloadFailure.invalidTarget }
         self.snapshot = snapshot; self.targets = targets; self.outputDirectory = outputDirectory.standardizedFileURL
     }
     func allows(_ request: DownloadRequest) -> Bool {

@@ -10,13 +10,16 @@ let package = Package(
     dependencies: [.package(path: "../KoeKit")],
     targets: [
         .target(name: "KoeAppCore", dependencies: [
+            .product(name: "KoeProtocol", package: "KoeKit"),
             .product(name: "KoeSession", package: "KoeKit"),
             .product(name: "KoeDownload", package: "KoeKit"),
             .product(name: "KoeTransport", package: "KoeKit"),
             .product(name: "KoeStore", package: "KoeKit")
         ]),
         .target(name: "KoeAppUI", dependencies: ["KoeAppCore"]),
-        .testTarget(name: "KoeAppTests", dependencies: ["KoeAppCore", "KoeAppUI"], path: "Tests")
+        .testTarget(name: "KoeAppTests", dependencies: ["KoeAppCore", "KoeAppUI"], path: "Tests", exclude: ["DownloadProcessHarness"]),
+        // Started and killed by the tests. Not part of the app; empty in Release.
+        .executableTarget(name: "DownloadProcessHarness", dependencies: ["KoeAppCore"], path: "Tests/DownloadProcessHarness")
     ],
     swiftLanguageModes: [.v6]
 )
