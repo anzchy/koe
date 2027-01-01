@@ -54,6 +54,25 @@ the stubs are synthetic descriptors; no recording files are opened.
 - KoeKit never joins a network and contains no hotspot name, secret or address; the
   protocol port is a constant. The caller supplies a literal local `WiFiEndpoint`; its value is redacted when printed.
 
+Connection checks and reasons (#95):
+
+- `LocalNetworkConnector()` requires a Wi-Fi interface and refuses a connection whose
+  actual path is not on Wi-Fi. A VPN that enforces its own routes can still override
+  an app's choice of interface; that case is not tested.
+- `WiFiDownloadSource.checkPort()` connects, sends nothing, and returns after closing.
+  It needs the same approval and open hotspot as a download, and uses neither an
+  attempt nor the approval. While it runs, `begin` is refused as `busy`, and the other
+  way round. Wait for its result before starting the queue.
+- `reachable` means only that something accepted the connection. `localNetworkDenied`,
+  `wifiUnavailable` and `timedOut` are reported when the connect time is up, because
+  the system reports a denial while its prompt is still open. `unknown` means that the
+  system gave no usable reason.
+- `onCardConfirmed` runs when the first real reply to a file request is well formed
+  and has the exact size. Until then the peer is not known to be the card.
+- A reply outside the card's protocol is `DownloadIssue.unexpectedReply` in the queue's
+  `failureHistory(for:)` and `issue` event. Task history keeps `invalidTransfer`, since
+  existing libraries accept a closed set of codes; the reason is lost on restart.
+
 ## What the App uses
 
 - A complete list may contain recordings larger than `ReceiveLimits.maximumFileBytes`. They cannot be
