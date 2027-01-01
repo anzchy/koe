@@ -410,18 +410,24 @@ import Observation
         return true
     }
 
-    /// The download has closed the connection. A newer connection is left alone.
+    /// The download has closed the connection, also if that was lost before: connecting again
+    /// needs a new scan. A newer connection is left alone.
     func endDownload(over ended: BluetoothCardAccess) {
         isDownloading = false
-        guard ended === access, connectedCard != nil else { return }
+        guard ended === access else { return }
+        let wasConnected = connectedCard != nil
         _ = releaseAccess()
+        guard wasConnected else { return } // the problem stays on the page
         notice = .downloadEnded
         phase = restingPhase
     }
 
+    /// The download still has to close the lost connection, which must not be used again.
+    public func canPerform(_ action: CardAction) -> Bool { action != .reconnect || !isDownloading }
+
     /// The step offered for a problem. Opening System Settings is left to the view.
     public func perform(_ action: CardAction) {
-        guard case .problem = phase else { return }
+        guard case .problem = phase, canPerform(action) else { return }
         switch action {
         case .openBluetoothSettings, .openPrivacySettings: break
         case .scanAgain:
