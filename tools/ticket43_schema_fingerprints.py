@@ -28,9 +28,11 @@ def definitions(source):
     return re.findall(r"CREATE (?:TABLE|INDEX) (?!IF )[a-z0-9_]+[ (][^;]*;", source)
 
 
-def stored_checksum(source):
+def stored_checksum(identifier, source):
     # A migration stores the SHA-256 of its exact text, indentation included.
-    # Version 1 is created directly and stores none.
+    # Version 1 is created directly; the first upgrade stores its identifier's.
+    if identifier.startswith("c1."):
+        return hashlib.sha256(identifier.encode()).hexdigest()
     literals = []
     for match in re.finditer(r'"""\n(.*?)\n( *)"""|"(CREATE [^"\n]*)"', source, re.S):
         block, indent, line = match.groups()
@@ -60,7 +62,7 @@ def main():
             database.execute(statement)
         count, digest = fingerprint(database)
         print(identifier, commit, "objects=%d" % count, "unchanged=%s" % str(unchanged).lower(), digest,
-              "-" if identifier.startswith("c1.") else stored_checksum(old))
+              stored_checksum(identifier, old))
     return 0 if same else 1
 
 

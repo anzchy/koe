@@ -86,7 +86,7 @@
 | 保存标题时丢失内容 | 上面两个 |
 | 缺失的文件算作已保存 | 完整路径测试和 1000 条测试 |
 | 第 1 版表结构与历史不同 | 两个迁移测试 |
-| 第 2 版建表语句只改了空格 | 两个迁移测试 |
+| 第 2 版建表语句只改了空格 | 两个迁移测试和两个组合测试。组合测试失败在调用 KoeCLI 时；当时没有重新构建 KoeCLI，推测是旧 KoeCLI 拒绝打开校验值不符的库 |
 | 默认查询时限改为 20 秒 | `thousandCandidatesReachPrepareSelectionWithinTheDefaultLimit` |
 | 取消报告成查询失败 | `cancellingInsideTheLibraryCheckGivesNoSelectionAndTheLibraryStaysUsable` |
 | 队列不检查大小上限 | 边界外测量命令以 1 退出 |
