@@ -12,6 +12,7 @@ let package = Package(
         .target(name: "KoeAppCore", dependencies: [
             .product(name: "KoeSession", package: "KoeKit"),
             .product(name: "KoeDownload", package: "KoeKit"),
+            .product(name: "KoeTransport", package: "KoeKit"),
             .product(name: "KoeStore", package: "KoeKit")
         ]),
         .target(name: "KoeAppUI", dependencies: ["KoeAppCore"]),

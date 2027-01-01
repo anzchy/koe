@@ -24,4 +24,39 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 
 只在 Debug 构建中存在，全部是模拟数据，窗口副标题会注明。启动参数：
 `--demo=empty`、`--demo=library`、`--demo=connect`、`--demo=settings`。
+
+录音卡页的各种状态用 `--demo=connect --card=名称` 查看。名称有 `import`、`idle`、`scanning`、`found`、`key`、
+`connecting`、`connected`、`notsaved`，以及 `CardProblem` 的每个取值，如 `bluetoothOff`、`wrongKey`。
+演示用模拟卡和内存存储，不碰蓝牙和钥匙串。示例密钥和传输层配置都是 32 个 0。
+
 Release 构建不含演示代码和数据，CI 会检查。
+
+## 连接与密钥
+
+- 打开 App 不扫描也不连接。扫描、连接都由用户点按开始，只用 KoeKit 的普通公开接口。
+- 传输层配置由用户首次使用时导入，只检查格式，随后存入钥匙串。
+- 录音卡密钥在认证成功后才按设备编号（SN）保存。广播标识只用来找到对应的密钥，连接后仍核对设备编号。
+- 认证成功但钥匙串写入失败时，保持连接，提示没有保存，并可重试。更换密钥时，旧密钥留在钥匙串里。
+- 更换密钥会先断开当前连接。失败或取消后保持断开，旧密钥不变。
+- 新增一类凭证时，在 `CredentialKind` 加一项即可。
+
+钥匙串用登录钥匙串（文件钥匙串），不用数据保护钥匙串。后者按授权（entitlement）划分访问组，而本机安装版没有描述文件。
+条目不同步到 iCloud。登录钥匙串解锁时可以读取；它通常在登录时解锁，锁屏时不一定上锁。
+
+## 本机签名版
+
+```sh
+KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh          # Release
+KOE_SIGN_IDENTITY='<身份名称或 SHA-1>' bash tools/build_signed_app.sh Debug
+```
+
+也可以把身份写在 `apps/apple/KoeApp/.signing.local` 的第一行，git 会忽略它。两者都没有时，脚本直接报错。
+脚本不显示身份，但本机的构建日志可能含有它，不要外传。CI 仍用不签名的构建，不经过这个脚本。
+
+### 钥匙串实测
+
+只在 Debug 构建中存在，不带参数就不会运行。它只读写合成值，并使用单独的服务名。
+
+```sh
+koe.app/Contents/MacOS/koe --keychain-check=write   # 还有 update、read、delete
+```

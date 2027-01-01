@@ -4,12 +4,16 @@ import SwiftUI
 /// The main window, the settings window and the menu commands.
 public struct KoeScenes: Scene {
     private let model: AppModel
+    private let card: CardModel
 
-    public init(model: AppModel) { self.model = model }
+    public init(model: AppModel, card: CardModel) {
+        self.model = model
+        self.card = card
+    }
 
     public var body: some Scene {
         Window("koe", id: "main") {
-            MainView(model: model)
+            MainView(model: model, card: card)
         }
         .defaultSize(width: KoeTokens.Size.windowWidth, height: KoeTokens.Size.windowHeight)
         .windowResizability(.contentMinSize)
@@ -20,7 +24,7 @@ public struct KoeScenes: Scene {
             }
         }
         Settings {
-            SettingsView()
+            SettingsView(card: card)
         }
     }
 }

@@ -1,0 +1,76 @@
+import Foundation
+import KoeSession
+
+public enum CardPhase: Equatable, Sendable {
+    case idle, scanning
+    /// Cards were found. `CardModel.selected` is the highlighted one.
+    case choosing
+    case enteringKey
+    case connecting
+    case connected(ConnectedCard)
+    case problem(CardProblem)
+}
+
+public struct ConnectedCard: Equatable, Sendable {
+    public let name: String
+    public let firmware: String
+}
+
+public enum TransportState: Equatable, Sendable { case unknown, missing, ready }
+
+/// A card seen in the latest scan.
+public struct NearbyCard: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let name: String
+    /// Identifies the card in its broadcast. `nil` if the firmware is not a verified one.
+    let marker: String?
+
+    init(_ card: AdvertisedCard) {
+        id = card.id
+        name = card.name ?? "未命名录音卡"
+        let isVerified = (try? DeviceEvidenceValidator.advertisement(card, adapterKind: .device)) != nil
+        marker = isVerified ? card.manufacturerData?.prefix(6).map { String(format: "%02x", $0) }.joined() : nil
+    }
+}
+
+/// Why there is no connection. Raw values are also the demo names.
+public enum CardProblem: String, CaseIterable, Sendable {
+    case bluetoothOff, permissionDenied, notFound, scanNotStarted
+    case wrongKey, timeout, notVerified, notConnected, interrupted
+    case unverifiedFirmware, differentCard, keychainUnreadable, unknown
+
+    /// Names a cause only where KoeKit or the keychain reported that cause.
+    init(_ error: any Error) {
+        if error is CredentialFailure { self = .keychainUnreadable; return }
+        switch error as? ConnectionIssue {
+        case .bluetoothOff: self = .bluetoothOff
+        case .permissionDenied: self = .permissionDenied
+        case .noDevice, .invalidSelection: self = .notFound
+        case .scanTimeout: self = .scanNotStarted
+        case .authenticationRejected: self = .wrongKey
+        case .connectionTimeout, .authenticationTimeout: self = .timeout
+        case .connectionFailed: self = .notConnected
+        case .interrupted: self = .interrupted
+        case .unverifiedFirmware, .firmwareConflict: self = .unverifiedFirmware
+        case .identityChanged, .identityConflict: self = .differentCard
+        case .invalidReply, .staleReply, .missingSerial, .invalidSerial, .authenticationNotSent, .sendUnknown,
+             .weakIdentityNotPermitted: self = .notVerified
+        default: self = .unknown
+        }
+    }
+}
+
+public enum CardAction: Equatable, Sendable {
+    case openBluetoothSettings, openPrivacySettings
+    case scanAgain, editKey, reconnect, chooseAnother, readAgain
+}
+
+/// The result of something the user did, shown beside the current state.
+public enum CardNotice: Equatable, Sendable {
+    case transportSaved, transportNotSaved
+    case keySaved, keyReplaced
+    /// Connected, but the keychain refused the key: first pairing, or a replacement.
+    case keyNotSaved, newKeyNotSaved
+    case oldKeyKept
+    case disconnected
+}

@@ -3,17 +3,18 @@ import SwiftUI
 
 struct MainView: View {
     let model: AppModel
+    let card: CardModel
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         NavigationSplitView {
-            SidebarView(model: model)
+            SidebarView(model: model, card: card)
                 .navigationSplitViewColumnWidth(min: KoeTokens.Size.sidebarMin, ideal: KoeTokens.Size.sidebarIdeal, max: KoeTokens.Size.sidebarMax)
         } content: {
             Group {
                 switch model.page {
                 case .library: RecordingListView(model: model)
-                case .card: ColumnNote("未连接录音卡")
+                case .card: NearbyCardList(card: card)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.listMin, ideal: KoeTokens.Size.listIdeal, max: KoeTokens.Size.listMax)
@@ -21,7 +22,7 @@ struct MainView: View {
             Group {
                 switch model.page {
                 case .library: LibraryDetailView(model: model)
-                case .card: ConnectPlaceholderView(model: model)
+                case .card: CardView(card: card)
                 }
             }
             .navigationSplitViewColumnWidth(min: KoeTokens.Size.detailMin, ideal: KoeTokens.Size.detailIdeal)
