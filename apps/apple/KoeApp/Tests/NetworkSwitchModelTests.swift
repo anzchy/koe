@@ -24,7 +24,7 @@ import Testing
         fixture.model.cancel()
         #expect(fixture.model.phase == .idle)
         fixture.model.start() // no longer offered
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events.isEmpty)
     }
 
@@ -61,7 +61,7 @@ import Testing
         await fixture.offer(hotspot)
         await fixture.network.show(.office)
         fixture.model.start()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.original == .likely)
     }
 
@@ -72,7 +72,7 @@ import Testing
         #expect(fixture.model.login.save(name: SyntheticHotspot.name, phrase: SyntheticHotspot.phrase) == nil)
         await fixture.model.login.settle()
         fixture.model.start()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.ending == .done)
     }
 
@@ -94,7 +94,7 @@ import Testing
         #expect(fixture.model.phase == .joining(.checking))
         #expect(await hotspot.count(.use) == 0)
         await hotspot.gate(.check).open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.count(.use) == 1)
     }
 
@@ -113,7 +113,7 @@ import Testing
         await hotspot.gate(.check).arrival()
         #expect(await fixture.network.reads - before == 3 + 3) // three that passed, then three equal ones
         await hotspot.gate(.check).open()
-        await fixture.model.settle()
+        await fixture.settle()
     }
 
     @Test(arguments: [CardCheck.notCard, .localNetworkDenied])
@@ -130,6 +130,42 @@ import Testing
         #expect(await hotspot.events == [.open, .check, .check, .check, .use, .close])
     }
 
+    // It may be another network of the user. A new address does not start it all over again.
+    @Test func unansweredChecksEndByThemselves() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(joined: nil, answers: [.unreachable])
+        await hotspot.gate(.open).close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        await hotspot.gate(.open).arrival()
+        await fixture.network.show(.similarHome, after: Array(repeating: .card, count: 50) + [.notJoined])
+        await hotspot.gate(.open).open()
+        await fixture.settle()
+        #expect(await hotspot.events == [.open, .check, .check, .check, .close])
+        #expect(fixture.report?.ending == .notJoined)
+    }
+
+    @Test func userCanAskAfterUnansweredChecks() async {
+        let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.unreachable, .unreachable, .unreachable, .card])
+        let check = hotspot.gate(.check)
+        await check.close()
+        await fixture.offer(hotspot)
+        fixture.model.start()
+        for _ in 1...3 {
+            await fixture.ticks.open()
+            await check.arrival()
+            await fixture.ticks.close()
+            await check.open()
+            await fixture.ticks.arrival()
+            await check.close()
+        }
+        #expect(fixture.model.phase == .joining(.unreachable))
+        fixture.model.checkNow()
+        await check.open()
+        await fixture.ticks.open()
+        await fixture.settle()
+        #expect(await hotspot.events == [.open, .check, .check, .check, .check, .use, .close])
+    }
+
     @Test func userCanAskForAnotherCheck() async {
         let fixture = SwitchFixture(), hotspot = fixture.hotspot(answers: [.localNetworkDenied, .card])
         await hotspot.gate(.check).close()
@@ -142,7 +178,7 @@ import Testing
         #expect(fixture.model.phase == .joining(.localNetworkDenied))
         fixture.model.checkNow()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.ending == .done)
     }
 
@@ -162,7 +198,7 @@ import Testing
         #expect(asked.model.phase == .joining(.similarRange))
         asked.model.checkNow()
         await asked.ticks.open()
-        await asked.model.settle()
+        await asked.settle()
         #expect(await same.count(.use) == 1)
         #expect(asked.report?.original == .unknown) // and not "likely"
     }
@@ -176,7 +212,7 @@ import Testing
         await hotspot.gate(.open).arrival()
         await fixture.network.show(.similarHome, after: [.off, .off, .notJoined, .noAddress])
         await hotspot.gate(.open).open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .close])
     }
 
@@ -188,7 +224,7 @@ import Testing
         await fixture.join(hotspot)
         #expect(fixture.model.phase == .joining(.similarRange))
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .close])
     }
 
@@ -200,8 +236,33 @@ import Testing
         fixture.model.checkNow()
         await fixture.network.show(.card, after: [.noAddress, .noAddress])
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .check, .use, .close])
+    }
+
+    // The gateway may be read later than the address.
+    @Test func requestToCheckIsKeptWhenTheGatewayAppears() async {
+        let fixture = SwitchFixture(.off), hotspot = fixture.hotspot(joined: .joined("192.168.0.20", gateway: nil), returned: .off)
+        await fixture.join(hotspot)
+        fixture.model.checkNow()
+        await fixture.network.show(.similarHome) // the same address
+        await fixture.ticks.open()
+        await fixture.settle()
+        #expect(await hotspot.events == [.open, .check, .use, .close])
+    }
+
+    // "I have joined" was said about the network of that moment, or about none at all. Later
+    // the system may go home by itself.
+    @Test(arguments: [(WiFiReading.card, []), (.card, [.notJoined, .noAddress]), (.noAddress, [.notJoined]), (.notJoined, [.noAddress]),
+                      (.off, [.notJoined, .noAddress]), (.office, [])] as [(WiFiReading, [WiFiReading])])
+    func requestToCheckEndsWithTheNetwork(joined: WiFiReading, passing: [WiFiReading]) async {
+        let fixture = SwitchFixture(.off), hotspot = fixture.hotspot(joined: joined, returned: .off)
+        await fixture.join(hotspot)
+        fixture.model.checkNow()
+        await fixture.network.show(.similarHome, after: passing)
+        await fixture.ticks.open()
+        await fixture.settle()
+        #expect(await hotspot.events == [.open, .close])
     }
 
     @Test func oneRequestAllowsOneCheck() async {
@@ -209,7 +270,7 @@ import Testing
         await fixture.join(hotspot)
         fixture.model.checkNow()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .check, .close])
     }
 
@@ -223,7 +284,7 @@ import Testing
         let busy = WiFiReading.joined("192.168.0.50", gateway: nil, other: true, vpn: true)
         await fixture.network.alternate([.card, .card, .card, .card, busy, busy, busy, busy])
         await hotspot.gate(.open).open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .check, .close])
     }
 
@@ -241,7 +302,7 @@ import Testing
         #expect(fixture.model.phase == .joining(status))
         fixture.model.cancel()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
     }
 
     // MARK: Failing and cancelling
@@ -263,7 +324,7 @@ import Testing
         #expect(!fixture.model.canQuit)
         fixture.model.cancel()
         #expect(fixture.model.phase == .closing) // at once
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events.last == .close)
         #expect(await hotspot.count(.close) == 1)
         #expect(await hotspot.count(.use) == (step == .use ? 1 : 0))
@@ -282,7 +343,7 @@ import Testing
         #expect(fixture.model.phase == .joining(.waiting))
         fixture.model.cancel()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events == [.open, .close])
         #expect(fixture.report?.ending == .cancelled)
     }
@@ -296,7 +357,7 @@ import Testing
         #expect(fixture.model.phase == .preparing)
         fixture.model.cancel()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.model.phase == .idle && fixture.model.canQuit)
         #expect(await hotspot.events.isEmpty)
         #expect(await fixture.marker.read() == nil)
@@ -308,7 +369,7 @@ import Testing
         await fixture.offer(hotspot)
         fixture.model.start()
         fixture.model.cancel()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events.isEmpty)
         #expect(fixture.model.phase == .idle)
         await fixture.run(hotspot) // and does not stop the next one
@@ -324,7 +385,7 @@ import Testing
         fixture.model.cancel()
         #expect(fixture.model.phase == .idle)
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.model.phase == .idle)
     }
 
@@ -341,7 +402,7 @@ import Testing
         #expect(fixture.model.phase == .restoring)
         fixture.model.cancel()
         await fixture.ticks.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.left == .unknown && fixture.report?.original == .unknown && fixture.report?.internet == .unknown)
         #expect(!fixture.model.canQuit)
     }
@@ -356,10 +417,10 @@ import Testing
         #expect(fixture.model.phase == .restoring)
         fixture.model.cancel()
         await fixture.network.question.open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.original == .likely)
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.original == .likely && fixture.report?.left == .yes)
     }
 
@@ -373,7 +434,7 @@ import Testing
         await hotspot.gate(.close).arrival()
         await fixture.network.show(.home, after: Array(repeating: .card, count: 20) + [.off, .noAddress])
         await hotspot.gate(.close).open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.left == .yes && fixture.report?.original == .likely)
     }
 
@@ -386,7 +447,7 @@ import Testing
         await hotspot.gate(.close).arrival()
         await fixture.network.alternate([.home, .home, .card])
         await hotspot.gate(.close).open()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.left == .unknown && fixture.report?.original == .unknown)
     }
 
@@ -398,7 +459,7 @@ import Testing
         #expect(fixture.report?.manualSteps.isEmpty == false)
         await fixture.network.show(.home) // the user chose it in the Wi-Fi menu
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.original == .likely)
         #expect(await hotspot.count(.open) == 1)
         #expect(await hotspot.count(.close) == 1)
@@ -409,13 +470,13 @@ import Testing
         await fixture.run(hotspot)
         #expect(fixture.report?.hotspot == .unknown)
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.hotspot == .stillOpen)
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.hotspot == .closed)
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.count(.close) == 3) // not again once it is closed
     }
 
@@ -437,7 +498,7 @@ import Testing
         #expect(fixture.report?.original == .wifiStillOn && !fixture.model.canQuit)
         await fixture.network.show(.off)
         fixture.model.recheck()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.original == .confirmed)
         #expect(await fixture.marker.read() == nil && fixture.model.canQuit)
     }
@@ -448,7 +509,7 @@ import Testing
     @Test func failedReadingKeepsTheMarker() async {
         let fixture = SwitchFixture(.unreadable, marker: MemorySwitchMarker(.off))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report == SwitchReport(ending: .lastTime, hotspot: nil, left: .unknown, original: .unknown, internet: .unknown))
         #expect(await fixture.marker.read() == .off)
         #expect(!fixture.model.canQuit)
@@ -459,7 +520,7 @@ import Testing
         await fixture.run(fixture.hotspot())
         #expect(await fixture.marker.read() == .joined && !fixture.model.canQuit)
         fixture.model.finish()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await fixture.marker.read() == nil && fixture.model.canQuit)
         #expect(fixture.model.phase == .idle)
     }
@@ -468,28 +529,28 @@ import Testing
         let fixture = SwitchFixture(marker: MemorySwitchMarker(failsClearing: true))
         await fixture.run(fixture.hotspot())
         fixture.model.finish()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report != nil && fixture.model.markerRemains && !fixture.model.canQuit)
         await fixture.marker.set(failsClearing: false)
         fixture.model.finish()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.model.phase == .idle && !fixture.model.markerRemains)
     }
 
     @Test func startAfterAnInterruptedSwitchChecksAndAsks() async {
         let fixture = SwitchFixture(marker: MemorySwitchMarker(.joined))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report == SwitchReport(ending: .lastTime, hotspot: nil, left: .yes, original: .unknown, internet: .reported))
         #expect(!fixture.model.canQuit && fixture.model.isPresented)
         let hotspot = fixture.hotspot()
         await fixture.offer(hotspot) // the old one has to be settled first
         fixture.model.start()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(await hotspot.events.isEmpty)
         #expect(fixture.report?.ending == .lastTime)
         fixture.model.finish()
-        await fixture.model.settle()
+        await fixture.settle()
         await fixture.offer(hotspot)
         #expect(fixture.model.phase == .confirming([]))
     }
@@ -497,7 +558,7 @@ import Testing
     @Test func damagedMarkerAlsoAsks() async {
         let fixture = SwitchFixture(marker: MemorySwitchMarker(.unclear))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.report?.ending == .lastTime && fixture.report?.original == .unknown && !fixture.model.canQuit)
     }
 
@@ -512,7 +573,7 @@ import Testing
         let fixture = SwitchFixture()
         fixture.model.load()
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(fixture.model.phase == .idle && !fixture.model.isPresented)
         #expect(await fixture.network.reads == 0)
         #expect(await fixture.network.pathQuestions == 0)
@@ -521,7 +582,7 @@ import Testing
     @Test func laterHidesTheReminderAndKeepsTheMarker() async {
         let fixture = SwitchFixture(marker: MemorySwitchMarker(.joined))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         fixture.model.later()
         #expect(!fixture.model.isPresented && !fixture.model.canQuit)
         #expect(await fixture.marker.read() == .joined)
@@ -538,7 +599,7 @@ import Testing
         fixture.model.start()
         await hotspot.gate(.use).arrival()
         #expect(fixture.model.quitNotice == .stopsAndCloses)
-        await fixture.model.endForQuit()
+        await fixture.endForQuit()
         #expect(await hotspot.events == [.open, .check, .use, .close])
         #expect(await fixture.marker.read() == .joined)
         #expect(fixture.report == nil) // no waiting for the network
@@ -550,7 +611,7 @@ import Testing
         let fixture = SwitchFixture(), hotspot = fixture.hotspot(closures: [closure, .closed])
         await fixture.run(hotspot)
         #expect(fixture.model.quitNotice == .closesAgain)
-        await fixture.model.endForQuit()
+        await fixture.endForQuit()
         #expect(await hotspot.count(.close) == 2)
         #expect(await fixture.marker.read() == .joined)
     }
@@ -559,7 +620,7 @@ import Testing
         let fixture = SwitchFixture(), hotspot = fixture.hotspot()
         await fixture.run(hotspot)
         #expect(fixture.model.quitNotice == .alreadyClosed)
-        await fixture.model.endForQuit()
+        await fixture.endForQuit()
         #expect(await hotspot.count(.close) == 1)
     }
 
@@ -567,7 +628,7 @@ import Testing
     @Test func quittingAfterAnInterruptedSwitchPromisesNothing() async {
         let fixture = SwitchFixture(marker: MemorySwitchMarker(.joined))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(!fixture.model.canQuit && fixture.model.quitNotice == .cannotClose)
     }
 
@@ -585,7 +646,7 @@ import Testing
         await hotspot.gate(.use).arrival()
         #expect(fixture.pasteboard.text == nil && !fixture.model.login.isRevealed)
         fixture.model.login.copyPhrase()
-        await fixture.model.endForQuit()
+        await fixture.endForQuit()
         #expect(fixture.pasteboard.text == nil)
     }
 
@@ -599,7 +660,7 @@ import Testing
         quitter.opensWindow = { openings += 1 }
         #expect(quitter.applicationShouldTerminateAfterLastWindowClosed(.shared))
         fixture.model.load()
-        await fixture.model.settle()
+        await fixture.settle()
         #expect(quitter.applicationShouldTerminate(.shared) == .terminateCancel)
         #expect(questions == 1)
         #expect(openings == 1) // the window may have been closed

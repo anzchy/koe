@@ -188,12 +188,12 @@ struct OriginalWiFi: Sendable, Concealed {
         }
     }
 
-    /// Whether this network may look just like the card's hotspot.
+    /// Whether the Mac may now be on a network of the user that looks just like the card's
+    /// hotspot. Wi-Fi that was off or not joined may have gone to one that koe never saw.
     fileprivate var mayLookLikeCard: Bool {
         switch kind {
-        case .off, .notJoined: false
         case .joined: reading.map { $0.isInCardRange } ?? true
-        case .unclear: true
+        case .off, .notJoined, .unclear: true
         }
     }
 }
@@ -225,7 +225,10 @@ struct SwitchJudgement: Equatable, Sendable {
         switch original {
         case .confirmed, .likely: isFinal = true
         case .wifiStillOn: isFinal = left == .yes // koe does not turn it off
-        case .unknown: isFinal = place != .noAddress && place != .unreadable && !Self.lacksGateway(before, now)
+        case .unknown:
+            // Where Wi-Fi was not joined, the Mac may still be about to leave the card.
+            let mayStillLeave = before.kind == .notJoined && place == .cardLike
+            isFinal = place != .noAddress && place != .unreadable && !mayStillLeave && !Self.lacksGateway(before, now)
         case .different, .stillOnCard, .notConnected, .noAddress, .wifiOff: isFinal = false
         }
     }

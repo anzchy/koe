@@ -128,7 +128,7 @@ actor StubHotspot: CardHotspot {
 
     /// The last of `answers` and `closures` is repeated.
     init(_ network: StubNetwork, marker: MemorySwitchMarker, joined: WiFiReading? = .card, returned: WiFiReading? = .home,
-         answers: [CardCheck] = [.card], closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) {
+         answers: [CardCheck] = [.card], closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false, gates: [Gate]) {
         self.network = network
         self.marker = marker
         self.joined = joined
@@ -136,7 +136,7 @@ actor StubHotspot: CardHotspot {
         self.answers = answers
         self.closures = closures
         self.refusesToOpen = refusesToOpen
-        gates = [Gate(), Gate(), Gate(), Gate()]
+        self.gates = gates
     }
 
     nonisolated func gate(_ event: Event) -> Gate {
@@ -205,6 +205,8 @@ enum SyntheticHotspot {
     let pasteboard = StubPasteboard()
     /// Every wait of the model stops here while this is closed.
     let ticks = Gate()
+    /// For the steps of the hotspot: open, check, use and close.
+    private let steps = [Gate(), Gate(), Gate(), Gate()]
     let store: MemoryCredentialStore
     let model: NetworkSwitchModel
 
@@ -226,13 +228,29 @@ enum SyntheticHotspot {
     func hotspot(joined: WiFiReading? = .card, returned: WiFiReading? = .home, answers: [CardCheck] = [.card],
                  closures: [HotspotClosure] = [.closed], refusesToOpen: Bool = false) -> StubHotspot {
         StubHotspot(network, marker: marker, joined: joined, returned: returned, answers: answers, closures: closures,
-                    refusesToOpen: refusesToOpen)
+                    refusesToOpen: refusesToOpen, gates: steps)
+    }
+
+    /// Waits until the steps asked for so far have ended. To be used instead of waiting for
+    /// the model itself, whose steps are held at gates.
+    func settle() async { await openingGatesIfCancelled { await model.settle() } }
+    func endForQuit() async { await openingGatesIfCancelled { await model.endForQuit() } }
+
+    /// The time limit of the suite cancels only the test. The steps of the model run in tasks
+    /// of their own, so if the model fails to cancel them, they would be held for ever.
+    private func openingGatesIfCancelled(_ wait: @MainActor () async -> Void) async {
+        let gates = steps + [ticks, network.question]
+        await withTaskCancellationHandler {
+            await wait()
+        } onCancel: {
+            Task { for gate in gates { await gate.open() } }
+        }
     }
 
     /// Up to the question whether to switch.
     func offer(_ hotspot: StubHotspot) async {
         model.offer(hotspot, account: SyntheticHotspot.account)
-        await model.settle()
+        await settle()
     }
 
     /// Up to the first reading while the user is asked to join. The next wait is held until
@@ -251,7 +269,7 @@ enum SyntheticHotspot {
     func run(_ hotspot: StubHotspot) async {
         await offer(hotspot)
         model.start()
-        await model.settle()
+        await settle()
     }
 
     var report: SwitchReport? {

@@ -62,7 +62,7 @@ struct DemoSwitch: Sendable {
         await model.settle()
         guard demo.agrees else { return }
         model.start()
-        if demo.saysJoined, await reaches({ if case .joining = $0 { true } else { false } }) { model.checkNow() }
+        if demo.saysJoined, await reaches({ $0 == .joining(.similarRange) }) { model.checkNow() }
         if demo.cancels, await reaches({ $0 == .connected }) { model.cancel() }
     }
 

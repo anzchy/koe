@@ -55,7 +55,7 @@ extension SwitchRefusal {
 extension JoinStatus {
     public var text: String {
         switch self {
-        case .waiting: "还没有检测到卡热点。"
+        case .waiting: "还没有检测到卡热点。加入后请稍等，需要时再点“我已加入”。"
         case .wifiOff: "Wi-Fi 是关闭的。请先打开 Wi-Fi。"
         case .noAddress: "已加入一个网络，还没有读到 IPv4 地址。"
         case .cannotTell: "无法判断 Wi-Fi 的状态。请确认 Wi-Fi 网卡可用，并且只打开了一块。"

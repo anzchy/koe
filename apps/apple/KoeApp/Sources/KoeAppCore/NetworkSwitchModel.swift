@@ -15,6 +15,9 @@ import Observation
     private static let recheckLimit = 10
     /// How many readings pass before a card that did not answer is asked again.
     private static let readsBetweenChecks = 5
+    /// How many checks in a row may stay without an answer before koe only asks when the user
+    /// says so. Whatever has this address may be a device that is none of koe's business.
+    private static let unansweredLimit = 3
 
     public private(set) var phase: SwitchPhase = .idle
     /// The hotspot's name and password for the Wi-Fi menu.
@@ -118,7 +121,8 @@ import Observation
     }
 
     /// The user says that the Mac has joined. Allows one check, which waits for an address
-    /// that fits the card. Also repeats a check that failed.
+    /// that fits the card. Also repeats a check that failed. It is about the network the Mac
+    /// is on now, so it ends with that network, and means nothing if there is none.
     public func checkNow() { wantsCheck = true }
 
     /// Stops the current step. Once the switch has begun, closing the hotspot and checking
@@ -210,10 +214,11 @@ import Observation
     ///
     /// koe asks by itself only if the Mac came from a network outside the card's range. In any
     /// other case the address may belong to the user's own network, so the user has to say so.
+    /// The same holds once several checks stayed without an answer.
     private func waitForCard(_ hotspot: any CardHotspot, from original: WiFiReading) async -> Bool {
-        let needsRequest = original.place != .elsewhere || original.isInCardRange
+        var needsRequest = original.place != .elsewhere || original.isInCardRange
         var last: WiFiReading?
-        var equalReads = 0, readsSinceCheck = 0
+        var equalReads = 0, readsSinceCheck = 0, unanswered = 0
         var answer: CardCheck?
         wantsCheck = false
         for _ in 0..<joinLimit {
@@ -224,6 +229,7 @@ import Observation
             } else {
                 equalReads = 1
                 answer = nil
+                if !Self.mayBeSameNetwork(last, now) { wantsCheck = false }
             }
             last = now
             readsSinceCheck += 1
@@ -237,11 +243,23 @@ import Observation
                 if reply == .card { return true }
                 answer = reply
                 readsSinceCheck = 0
+                unanswered = reply == .unreachable ? unanswered + 1 : 0
+                if unanswered >= Self.unansweredLimit { needsRequest = true }
             }
             phase = .joining(Self.status(now.place, answer: answer, needsRequest: needsRequest && !wantsCheck))
             await pause(.seconds(1))
         }
         return false
+    }
+
+    /// Whether the Mac may still be on the network it was on one reading before. Only the
+    /// address or the gateway may have been missing then.
+    private static func mayBeSameNetwork(_ last: WiFiReading?, _ now: WiFiReading) -> Bool {
+        switch last?.place {
+        case .noAddress: now.place == .noAddress || now.place == .cardLike
+        case .cardLike: now.place == .cardLike && now.address == last?.address
+        default: false
+        }
     }
 
     private static func status(_ place: WiFiPlace, answer: CardCheck?, needsRequest: Bool) -> JoinStatus {

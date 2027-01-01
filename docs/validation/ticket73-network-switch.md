@@ -2,20 +2,22 @@
 
 ## 结论
 
-首轮审核后的整改已通过全部本机离线检查。**从未真实切换过网络，这部分待验。**
+第一次整改（`ae46052`）已通过全部本机离线检查。复审后的小改还没有实跑，数字待填。**从未真实切换过网络，这部分待验。**
 
-| 项目 | 首轮（`996f549`） | 整改后（`ae46052`） |
-|---|---|---|
-| App 测试 | 300 个通过，其中本票新增 67 个 | 317 个通过，其中本票新增 84 个 |
-| 共享包、命令行、Python | 399 + 322、15、690 个测试通过 | Python 690 个测试通过；共享包和命令行没有改动，没有重跑 |
-| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 都能编译；Release 中没有演示内容 | Koe Release、Koe Debug、KoeProbe 能编译；Release 中没有演示内容；iOS 共享包没有改动，没有重跑 |
-| 凭据检查 | 通过 | 通过 |
-| 失败对照 | 28 项，全部按预期失败 | 48 项，全部按预期失败 |
-| 环境 | macOS 27.0.1、Swift 6.4.4 | 同左。目标 macOS 26 CI 尚未运行 |
+| 项目 | 首轮（`996f549`） | 整改后（`ae46052`） | 复审后 |
+|---|---|---|---|
+| App 测试 | 300 个通过，其中本票新增 67 个 | 317 个通过，其中本票新增 84 个 | 待填 |
+| 共享包、命令行、Python | 399 + 322、15、690 个测试通过 | Python 690 个测试通过；共享包和命令行没有改动，没有重跑 | 待填 |
+| Koe Release、Koe Debug、KoeProbe、iOS 共享包 | 都能编译；Release 中没有演示内容 | Koe Release、Koe Debug、KoeProbe 能编译；Release 中没有演示内容；iOS 共享包没有改动，没有重跑 | 待填 |
+| 凭据检查 | 通过 | 通过 | 待填 |
+| 失败对照 | 28 项，全部按预期失败 | 48 项，全部按预期失败 | 待填 |
+| 环境 | macOS 27.0.1、Swift 6.4.4 | 同左。目标 macOS 26 CI 尚未运行 | 待填 |
 
 首轮的整套检查在 `d821de2`，之后两次小改动都重跑了 App 测试。
 
-会等待信号的三组测试（切换流程、热点密码、演示）都有 1 分钟时限。首轮漏了演示这一组。其余三组没有等待。
+会等待信号的三组测试（切换流程、热点密码、演示）都有 1 分钟时限，其余三组没有等待。
+时限到了只会取消测试本身，不会取消模型自己的任务。所以切换流程的测试在被取消时会打开全部闸门，让流程走完；
+否则“取消”规则一旦改坏，整次运行会一直挂住。对照 `cancel-does-not-stop` 检查这一点，它要等满 1 分钟时限。
 
 ## 方案
 
@@ -30,7 +32,7 @@
 | 三项结果分开，不互相推断 | `resultsAreIndependent`、`leavingTheCardIsNotGuessed`、`originalNetworkWithoutANameIsAtMostLikely` |
 | 失败时提供手动步骤和重新检查，不反复切换 | `failedReturnStopsAndCanBeCheckedAgain`、`manualStepsFitTheResult`、`appNeverNamesJoinsOrSwitchesANetwork` |
 | 读不到状态时不下结论，也不清除标记 | `failedReadingIsNotAnAbsence`、`answerThatTheAddressContradictsIsNotBelieved`、`unreadableStateDecidesNothing`、`failedReadingKeepsTheMarker` |
-| 不在用户不知情时联系同网段的其他设备 | `similarNetworkThatDroppedAndCameBackIsNotContacted`、`networkThatMayBeTheUsersOwnIsNotContacted`、`oneRequestAllowsOneCheck` |
+| 不在用户不知情时联系同网段的其他设备 | `similarNetworkThatDroppedAndCameBackIsNotContacted`、`networkThatMayBeTheUsersOwnIsNotContacted`、`oneRequestAllowsOneCheck`、`unansweredChecksEndByThemselves`、`requestToCheckEndsWithTheNetwork` |
 | 退出说明与实际一致 | `quittingAsksAnUnconfirmedHotspotToCloseAgain`、`quittingAfterAnInterruptedSwitchPromisesNothing`、`quitNoticePromisesOnlyWhatHappens` |
 | 离线测试覆盖全部状态 | `everyStepCanBeLookedAt`、`everyResultCanBeLookedAt` |
 
@@ -38,14 +40,20 @@
 
 - **没有网络名称，就不说“已恢复原网络”。** 网段和网关相同时写“很可能已恢复”，标记保留到用户点“完成”。
 - **家里网络与卡同网段时，恢复结果总是“无法判断”，** 由用户核对后结束。
+- **原来 Wi-Fi 关闭或未加入时，** 结束后若连着与卡同网段的网络，“离开卡热点”写“无法判断”：系统可能自动连回了家里。
 - **只有原来连着其他网段时才自动核对。** 原网络与卡同网段，或原来 Wi-Fi 关闭、未加入时，都等用户点“我已加入”，代价是多点一下。
+- **仍可能自动联系别的设备，但次数有限。** 例如家里有两个网络，原来连着 `192.168.1.*`，断开后系统自动连到另一个 `192.168.0.*`，
+  koe 会自动核对那里的 `192.168.0.1`。连续 3 次没有回应就停下，等用户点“我已加入”；换了地址也不重新计数。
+  代价是卡热点准备得慢时，用户要多点一下。对方有回应但不是录音卡时，不会重复核对；之后地址变了会再核对一次。
+- **“我已加入”只对当时的网络有效。** 没连上网络时点的不算，断开或换了地址就要重新点。每秒只读一次，
+  所以在两次读数之间换了网络、而读到的地址相同，或换之前还没有读到地址时，仍发现不了。
 - **“互联网”一项只引用系统的判断。** 它不证明能打开网站，因为核实就要访问外部网站。
 - **同时打开多块 Wi-Fi 网卡时不开始。** 没有依据判断用户指的是哪一块。
 - **疑似 VPN 只提醒，不阻止。** 检测可能误报，只用 IPv6 的 VPN 也可能漏报。
 
 ## 时间数值
 
-以下都是估计值，没有实测依据：开始前连续 3 次读数相同，结束时连续 10 次，等系统连回 45 秒，等用户加入 300 次读数（约 5 分钟）。每秒读一次。
+以下都是估计值，没有实测依据：开始前连续 3 次读数相同，结束时连续 10 次，等系统连回 45 秒，等用户加入 300 次读数（约 5 分钟），自动核对最多连续 3 次没有回应。每秒读一次。
 
 ## 读取出错时的剩余风险
 

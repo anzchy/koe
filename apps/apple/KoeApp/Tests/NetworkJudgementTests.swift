@@ -96,6 +96,11 @@ import Testing
         // The same addresses may be the card or the network from before.
         #expect(SwitchJudgement(OriginalWiFi(.similarHome), now: .similarHome).left == .unknown)
         #expect(SwitchJudgement(OriginalWiFi(kind: .joined), now: .card).left == .unknown)
+        // Once Wi-Fi was turned on, the system may have gone to a network that koe never saw.
+        for before in [OriginalWiFi(.off), OriginalWiFi(.notJoined), OriginalWiFi(kind: .off), OriginalWiFi(kind: .notJoined)] {
+            for now in [WiFiReading.card, .similarHome] { #expect(SwitchJudgement(before, now: now).left == .unknown) }
+            #expect(SwitchJudgement(before, now: .home).left == .yes)
+        }
     }
 
     @Test func originalNetworkWithoutANameIsAtMostLikely() {
@@ -121,7 +126,12 @@ import Testing
         #expect(SwitchJudgement(off, now: .notJoined).original == .wifiStillOn)
         #expect(SwitchJudgement(unused, now: .notJoined).original == .confirmed)
         #expect(SwitchJudgement(unused, now: .home).original == .different)
-        #expect(SwitchJudgement(unused, now: .card).original == .stillOnCard)
+        for now in [WiFiReading.card, .similarHome] {
+            #expect(SwitchJudgement(off, now: now).original == .wifiStillOn)
+            #expect(SwitchJudgement(unused, now: now).original == .unknown)
+            // The address may be an old one that soon goes.
+            #expect(!SwitchJudgement(off, now: now).isFinal && !SwitchJudgement(unused, now: now).isFinal)
+        }
         #expect(SwitchJudgement(unused, now: .off).original == .wifiOff)
     }
 
