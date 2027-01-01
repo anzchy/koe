@@ -19,6 +19,7 @@ extension WiFiReading {
     static let noAddress = WiFiReading(radio: .on, isJoined: true)
     static let several = WiFiReading(radio: .several)
     static let missing = WiFiReading(radio: .missing)
+    static let unreadable = WiFiReading(radio: .unreadable)
 }
 
 /// Holds the code under test at one place until the test lets it go on, so no test
@@ -79,6 +80,8 @@ actor StubNetwork: NetworkReader {
     private var reportsNetwork = true
     private(set) var reads = 0
     private(set) var pathQuestions = 0
+    /// Holds the question what macOS says about the network.
+    let question = Gate()
 
     init(_ now: WiFiReading) { self.now = now }
 
@@ -98,8 +101,9 @@ actor StubNetwork: NetworkReader {
         return coming.isEmpty ? now : coming.removeFirst()
     }
 
-    func systemReportsNetwork() -> Bool {
+    func systemReportsNetwork() async -> Bool {
         pathQuestions += 1
+        await question.pass()
         return reportsNetwork
     }
 }
@@ -229,6 +233,18 @@ enum SyntheticHotspot {
     func offer(_ hotspot: StubHotspot) async {
         model.offer(hotspot, account: SyntheticHotspot.account)
         await model.settle()
+    }
+
+    /// Up to the first reading while the user is asked to join. The next wait is held until
+    /// `ticks` opens.
+    func join(_ hotspot: StubHotspot) async {
+        await hotspot.gate(.open).close()
+        await offer(hotspot)
+        model.start()
+        await hotspot.gate(.open).arrival()
+        await ticks.close()
+        await hotspot.gate(.open).open()
+        await ticks.arrival()
     }
 
     /// The whole way, without stopping.

@@ -76,7 +76,7 @@ python3 tools/ci/design_tokens.py check   # 检查生成结果，并扫描页面
 - 过程：`looking`、`confirm`、`notes`、`similar-confirm`、`import`、`unreadable`、`preparing`、`joining`、`wifi-off`、`no-address`、
   `similar`、`cannot-tell`、`checking`、`not-card`、`denied`、`unreachable`、`connected`、`closing`、`restoring`。
 - 没有开始：`no-adapter`、`several`、`unsettled`、`not-recorded`。
-- 结果：`likely`、`confirmed`、`different`、`on-card`、`not-connected`、`wifi-still-off`、`wifi-still-on`、`unknown`、`offline`、
+- 结果：`likely`、`confirmed`、`different`、`on-card`、`not-connected`、`no-ipv4`、`wifi-still-off`、`wifi-still-on`、`unknown`、`offline`、
   `cancelled`、`not-opened`、`not-joined`、`hotspot-open`、`hotspot-unknown`、`unfinished`（上次没有结束）、`not-cleared`（点“完成”后标记清不掉）。
 
 Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会检查。
@@ -112,13 +112,18 @@ Release 构建不含演示代码、演示数据和钥匙串实测入口，CI 会
 顺序：用户确认 → 记录原状态并写标记 → 打开热点 → 用户加入 → 核对是卡 → 传输 → 关闭热点 → 检查是否恢复。
 开始之后，无论成功、失败还是取消，都会走最后两步。
 
-- **地址只决定何时去核对。** 只有录音卡按文件协议作出回应，才算连上。原网络和卡同网段时，地址变过或用户点了“我已加入”才去核对。
+- **地址只决定何时去核对。** 只有录音卡按文件协议作出回应，才算连上。
+  koe 只在原来连着其他网段时自动核对。原网络和卡同网段，或者原来 Wi-Fi 关闭、未加入时，新地址可能就是用户自己的网络，
+  所以一律等用户点“我已加入”；点一次只核对一次，还没有拿到合适的地址时先保留这次请求。
+- **读不到不等于没有。** 网卡列表、网卡或地址读不出来时按“读不到”处理：不开始切换，结束时写“无法判断”，不清除标记。
+  系统说 Wi-Fi 关闭或未加入、网卡却还有地址时，也按读不到处理。缺少网关时，不断定换了网络。
 - **四项结果分开报告：** 卡热点、是否离开、原网络、互联网。没有网络名称，所以连着网络时最多说“很可能已恢复”。
 - **互联网只看系统的判断**（`NWPathMonitor`）。koe 不访问网站，也不发送内容。还连着或可能连着卡热点时，写“无法判断”。
 - **没有恢复时** 显示手动步骤和“重新检查”。重新检查只读状态；热点没有确认关闭时，会再请录音卡关闭一次。
 - **标记** 在 `~/Library/Application Support/koe/network-switch.json`，只记原来 Wi-Fi 是关闭、未加入还是已加入。写不下来就不开始，读不出来按未结束处理。
   确认恢复或用户点“完成”“已处理好，结束”后才清除；“很可能已恢复”不算确认。
-- **没有结束时退出** 会先询问。仍要退出时停止传输、请录音卡关闭热点，并保留标记。此时关闭窗口不会退出 App。
+- **没有结束时退出** 会先询问。提示按当时的状态说明会做什么：正在进行的步骤会停止并请录音卡关闭热点；
+  热点没有确认关闭时再请求一次；上次遗留的切换没有连接可用，请用户自己确认。标记都会保留。此时关闭窗口不会退出 App。
 - **热点名称和密码** 由用户输入一次，按录音卡存入钥匙串。名称直接显示，因为要在 Wi-Fi 菜单里找它；密码默认遮住。
 - **拷贝的密码** 1 分钟后、连上录音卡后、切换结束或正常退出时从剪贴板清除；用户又拷贝了别的内容就不动。剪贴板对所有 App 可见，所以不长期保留。
   它不会传到用户的其他设备，并带有剪贴板工具约定的“保密”标记。强制退出时来不及清除。

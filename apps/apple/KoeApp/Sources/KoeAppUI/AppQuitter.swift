@@ -5,13 +5,16 @@ import KoeAppCore
 @MainActor public final class AppQuitter: NSObject, NSApplicationDelegate {
     public var model: AppModel?
     public var network: NetworkSwitchModel?
+    /// Opens the main window, or brings it to the front.
+    var opensWindow: (() -> Void)?
     /// Tests answer the question here. Never set by the app.
     var confirmsQuitting: (() -> Bool)?
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
-        if let network, !network.canQuit, !(confirmsQuitting?() ?? Self.askBeforeQuitting()) {
+        if let network, !network.canQuit, !(confirmsQuitting?() ?? Self.askBeforeQuitting(network.quitNotice)) {
             network.show()
+            opensWindow?()
             return .terminateCancel
         }
         Task {
@@ -25,10 +28,10 @@ import KoeAppCore
     /// Closing the window ends the app, but not in the middle of a switch.
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { network?.canQuit ?? true }
 
-    private static func askBeforeQuitting() -> Bool {
+    private static func askBeforeQuitting(_ notice: QuitNotice) -> Bool {
         let alert = NSAlert()
         alert.messageText = "网络切换还没有结束"
-        alert.informativeText = "现在退出，koe 会停止传输并请录音卡关闭热点，但不会确认网络是否恢复。下次启动时会再提示。"
+        alert.informativeText = notice.text
         alert.addButton(withTitle: "继续处理")
         alert.addButton(withTitle: "仍要退出")
         return alert.runModal() == .alertSecondButtonReturn

@@ -22,7 +22,7 @@ extension SwitchPhase {
         case .confirming: "Mac 会暂时离开当前网络。通话、远程连接和云同步可能中断。你需要自己在 Wi-Fi 菜单里加入热点，传完后 koe 会检查网络是否恢复。"
         case .refused(let refusal): refusal.note
         case .preparing: "先记下当前的网络状态，再让录音卡打开热点。"
-        case .joining: "点菜单栏的 Wi-Fi 图标，选择下面的热点并输入密码。koe 会自动检测。"
+        case .joining: "点菜单栏的 Wi-Fi 图标，选择下面的热点并输入密码。连上后 koe 会核对，需要时请你点“我已加入”。"
         case .connected: "正在通过卡热点传输。请不要切换网络。"
         case .closing: "请稍等，随后会检查网络是否恢复。"
         case .restoring: "正在等系统连回原来的网络，最多约一分钟。koe 不会替你切换。"
@@ -46,7 +46,7 @@ extension SwitchRefusal {
         switch self {
         case .noAdapter: "没有找到 Wi-Fi 网卡。网络没有改变。"
         case .severalAdapters: "有多块 Wi-Fi 网卡同时打开，无法确定用哪一块。请只保留一块，再试一次。网络没有改变。"
-        case .unsettled: "当前网络还没有稳定，无法记录原来的状态。请稍后再试。网络没有改变。"
+        case .unsettled: "没有读到稳定的网络状态，例如网络正在变化，或者没有 IPv4 地址。无法记录原来的状态，请稍后再试。网络没有改变。"
         case .notRecorded: "没能在本机记录这次切换，所以没有开始。请检查磁盘空间后再试。网络没有改变。"
         }
     }
@@ -57,13 +57,13 @@ extension JoinStatus {
         switch self {
         case .waiting: "还没有检测到卡热点。"
         case .wifiOff: "Wi-Fi 是关闭的。请先打开 Wi-Fi。"
-        case .noAddress: "已加入一个网络，正在等它分配地址。"
-        case .cannotTell: "无法判断 Wi-Fi 的状态。请确认只有一块 Wi-Fi 网卡打开。"
-        case .similarRange: "原来的网络和卡热点的地址相似，还看不出变化。加入后请点“我已加入”。"
+        case .noAddress: "已加入一个网络，还没有读到 IPv4 地址。"
+        case .cannotTell: "无法判断 Wi-Fi 的状态。请确认 Wi-Fi 网卡可用，并且只打开了一块。"
+        case .similarRange: "现在的地址像是卡热点，也可能是使用相同地址范围的其他网络。确认加入的是卡热点后，请点“我已加入”。"
         case .checking: "像是卡热点，正在核对是不是录音卡。"
         case .notCard: "对方不是录音卡。请在 Wi-Fi 菜单里核对热点名称。"
         case .localNetworkDenied: "koe 没有本地网络权限。请在“系统设置 > 隐私与安全性 > 本地网络”里允许，再点“我已加入”。"
-        case .unreachable: "像是卡热点，但录音卡没有回应，正在重试。如果在用 VPN，请先断开。"
+        case .unreachable: "像是卡热点，但录音卡没有回应。可以点“我已加入”再核对一次。如果在用 VPN，请先断开。"
         }
     }
 
@@ -80,7 +80,7 @@ extension SwitchEnding {
         switch self {
         case .done: "传输已结束"
         case .cancelled: "已取消"
-        case .notOpened: "卡热点没有打开"
+        case .notOpened: "没能确认卡热点已打开"
         case .notJoined: "没有连上录音卡"
         case .lastTime: "上次切换网络没有结束"
         }
@@ -114,12 +114,24 @@ extension OriginalNetwork {
         switch self {
         case .confirmed: "已恢复到原来的状态"
         case .likely: "很可能已恢复。地址范围与原来相同，但 koe 不读取网络名称"
-        case .different: "没有恢复。现在连着另一个网络"
+        case .different: "看起来没有恢复。地址范围或网关与原来不同"
         case .stillOnCard: "没有恢复。看起来还连着卡热点"
         case .notConnected: "没有恢复。Wi-Fi 还没有连上网络"
+        case .noAddress: "无法判断。Wi-Fi 已加入网络，但没有读到 IPv4 地址"
         case .wifiOff: "没有恢复。Wi-Fi 是关闭的"
         case .wifiStillOn: "Wi-Fi 原来是关闭的，现在还开着"
         case .unknown: "无法判断，请在 Wi-Fi 菜单里核对"
+        }
+    }
+}
+
+extension QuitNotice {
+    public var text: String {
+        switch self {
+        case .stopsAndCloses: "现在退出，koe 会停止当前步骤并请录音卡关闭热点，但不会确认网络是否恢复。下次启动时会再提示。"
+        case .closesAgain: "录音卡还没有确认热点已关闭。退出前 koe 会再请它关闭一次，但不一定成功，也不会检查网络。下次启动时会再提示。"
+        case .alreadyClosed: "卡热点没有开着，但还不能确定网络已经恢复。下次启动时会再提示。"
+        case .cannotClose: "上次的切换还没有处理完。koe 现在无法关闭卡热点，请自己确认它已关闭，并检查网络。下次启动时会再提示。"
         }
     }
 }

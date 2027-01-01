@@ -26,7 +26,7 @@ public enum SwitchRefusal: CaseIterable, Sendable { case noAdapter, severalAdapt
 /// What is seen while the user is asked to join the hotspot.
 public enum JoinStatus: CaseIterable, Sendable {
     case waiting, wifiOff, noAddress, cannotTell
-    /// The network from before looks like the card, and nothing has changed yet.
+    /// The address fits the card, but also a network of the user. koe waits for the user's word.
     case similarRange
     case checking
     case notCard, localNetworkDenied, unreachable
@@ -49,6 +49,17 @@ public enum HotspotEnd: CaseIterable, Sendable {
         case .unknown: self = .unknown
         }
     }
+}
+
+/// What quitting does about the card's hotspot while a switch is not finished.
+public enum QuitNotice: CaseIterable, Sendable {
+    /// A step is running.
+    case stopsAndCloses
+    /// The closing was not confirmed, and is asked for once more.
+    case closesAgain
+    case alreadyClosed
+    /// Left over from an earlier run: there is no connection to the card.
+    case cannotClose
 }
 
 public enum InternetAnswer: CaseIterable, Sendable {
@@ -78,6 +89,11 @@ enum CardCheck: Sendable { case card, notCard, unreachable, localNetworkDenied }
 ///
 /// Cancelling the switch cancels the task of `open`, `check` or `use`. Each of them has to
 /// return soon after that, and by itself within a limited time, except `use`.
+///
+/// `close` is never cancelled, and both the next step and quitting wait for it. So it has to
+/// end by itself within a limited time, whatever the card or the connection does. That
+/// includes the writing: `HotspotController` limits the wait for the card's answer, but not
+/// `HotspotLink.write`.
 protocol CardHotspot: Sendable {
     func open() async throws
     /// Asks over Wi-Fi only. `card` needs a reply that fits the card's protocol; an open
@@ -85,5 +101,6 @@ protocol CardHotspot: Sendable {
     func check() async -> CardCheck
     /// Returns when the transfer has ended, for whatever reason, and its sockets are closed.
     func use() async
+    /// Must return within a limited time, with `unknown` if nothing was confirmed.
     func close() async -> HotspotClosure
 }

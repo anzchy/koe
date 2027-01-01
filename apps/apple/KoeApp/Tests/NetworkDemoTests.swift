@@ -1,7 +1,7 @@
 import Testing
 @testable import KoeAppCore
 
-@MainActor @Suite struct NetworkDemoTests {
+@MainActor @Suite(.timeLimit(.minutes(1))) struct NetworkDemoTests {
     /// Plays one demo without real waiting and returns it once `isShown`.
     private func play(_ name: String, until isShown: (SwitchPhase) -> Bool) async -> NetworkSwitchModel? {
         guard let demo = DemoSwitches.steps[name] ?? DemoSwitches.results[name] else { return nil }

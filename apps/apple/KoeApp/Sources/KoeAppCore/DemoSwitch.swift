@@ -27,6 +27,8 @@ struct DemoSwitch: Sendable {
     /// Whether the simulated user agrees, and later stops the transfer.
     var agrees = true
     var cancels = false
+    /// Whether the simulated user says to have joined, where koe does not check by itself.
+    var saysJoined = false
     /// By default many more readings than anyone would watch.
     var joinLimit = 1_000_000
 
@@ -60,9 +62,21 @@ struct DemoSwitch: Sendable {
         await model.settle()
         guard demo.agrees else { return }
         model.start()
-        guard demo.cancels else { return }
-        while model.phase != .connected, !Task.isCancelled { await pause(.milliseconds(100)) }
-        model.cancel()
+        if demo.saysJoined, await reaches({ if case .joining = $0 { true } else { false } }) { model.checkNow() }
+        if demo.cancels, await reaches({ $0 == .connected }) { model.cancel() }
+    }
+
+    /// Waits for a phase. Gives up when the switch ends without it.
+    private func reaches(_ isWanted: (SwitchPhase) -> Bool) async -> Bool {
+        while !Task.isCancelled {
+            let phase = model.phase
+            if isWanted(phase) { return true }
+            switch phase {
+            case .idle, .confirming, .refused, .finished: return false
+            case .looking, .preparing, .joining, .connected, .closing, .restoring: await pause(.milliseconds(100))
+            }
+        }
+        return false
     }
 }
 
@@ -101,15 +115,16 @@ struct DemoSwitch: Sendable {
 
     static let results: [String: DemoSwitch] = [
         "likely": DemoSwitch(),
-        "confirmed": DemoSwitch(before: off, after: off),
+        "confirmed": DemoSwitch(before: off, after: off, saysJoined: true),
         "different": DemoSwitch(after: office),
         "on-card": DemoSwitch(after: card),
         "not-connected": DemoSwitch(after: WiFiReading(radio: .on)),
+        "no-ipv4": DemoSwitch(after: WiFiReading(radio: .on, isJoined: true)),
         "wifi-still-off": DemoSwitch(after: off),
-        "wifi-still-on": DemoSwitch(before: off, after: home),
+        "wifi-still-on": DemoSwitch(before: off, after: home, saysJoined: true),
         "unknown": DemoSwitch(changesConstantly: true),
         "offline": DemoSwitch(reportsNetwork: false),
-        "cancelled": DemoSwitch(hold: .using, cancels: true),
+        "cancelled": DemoSwitch(hold: .using, cancels: true, joinLimit: 300),
         "not-opened": DemoSwitch(closure: .notOpened, opens: false),
         "not-joined": DemoSwitch(joined: home, joinLimit: 3),
         "hotspot-open": DemoSwitch(closure: .stillOpen),

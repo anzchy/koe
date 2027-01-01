@@ -5,7 +5,9 @@ struct MainView: View {
     let model: AppModel
     let card: CardModel
     let network: NetworkSwitchModel
+    let quitter: AppQuitter?
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         @Bindable var library = model.library
@@ -44,6 +46,7 @@ struct MainView: View {
         .task { if model.takeSettingsRequest() { openSettings() } }
         .task { await library.load() }
         .task { network.load() }
+        .onAppear { quitter?.opensWindow = { openWindow(id: "main") } } // kept after the window closes
     }
 
     // The model alone decides when the sheet goes away. One sheet at a time: it waits

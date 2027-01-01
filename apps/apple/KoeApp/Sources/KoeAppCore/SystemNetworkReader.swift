@@ -18,27 +18,14 @@ actor SystemNetworkReader: NetworkReader {
     func wifi() async -> WiFiReading {
         await start()
         let client = CWWiFiClient.shared()
-        let adapters = (client.interfaceNames() ?? []).compactMap { client.interface(withName: $0) }
-        guard !adapters.isEmpty else { return WiFiReading(radio: .missing) }
-        let active = adapters.filter { $0.powerOn() }
-        guard active.count < 2 else { return WiFiReading(radio: .several) }
-
-        let addresses = Self.addresses()
-        let wifiNames = Set(adapters.compactMap { $0.interfaceName })
-        let others = addresses.filter { !wifiNames.contains($0.interface) && !$0.address.isLinkLocal }
-        var reading = WiFiReading(radio: active.isEmpty ? .off : .on)
-        reading.hasOtherNetwork = others.contains { !Self.isTunnel($0.interface) }
-        reading.hasVPN = others.contains { Self.isTunnel($0.interface) }
-        guard let adapter = active.first, let name = adapter.interfaceName else { return reading }
-
-        // This mode is readable without the location permission.
-        reading.isJoined = adapter.interfaceMode() == .station
-        let own = addresses.filter { $0.interface == name }
-        let best = own.first { !$0.address.isLinkLocal } ?? own.first
-        reading.address = best?.address
-        reading.mask = best?.mask
-        reading.gateways = Self.gateways(of: name, in: wifiPath.currentPath)
-        return reading
+        // `nil` means that reading failed, and is passed on as such.
+        let adapters: [WiFiAdapter?]? = client.interfaceNames()?.map { (name: String) -> WiFiAdapter? in
+            guard let adapter = client.interface(withName: name) else { return nil }
+            // This mode is readable without the location permission.
+            return WiFiAdapter(name: name, isOn: adapter.powerOn(), isJoined: adapter.interfaceMode() == .station)
+        }
+        let path = wifiPath.currentPath
+        return WiFiReading(adapters: adapters, addresses: Self.addresses()) { Self.gateways(of: $0, in: path) }
     }
 
     func systemReportsNetwork() async -> Bool {
@@ -73,28 +60,19 @@ actor SystemNetworkReader: NetworkReader {
         return found
     }
 
-    private static func isTunnel(_ interface: String) -> Bool {
-        ["utun", "ppp", "ipsec", "tun", "tap"].contains { interface.hasPrefix($0) }
-    }
-
-    private struct Entry {
-        let interface: String
-        let address: IPv4
-        let mask: IPv4?
-    }
-
-    private static func addresses() -> [Entry] {
+    /// `nil` if the list could not be read.
+    private static func addresses() -> [InterfaceAddress]? {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0 else { return [] }
+        guard getifaddrs(&head) == 0 else { return nil }
         defer { freeifaddrs(head) }
-        var found: [Entry] = []
+        var found: [InterfaceAddress] = []
         var next = head
         while let entry = next?.pointee {
             next = entry.ifa_next
             let flags = entry.ifa_flags
             guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_LOOPBACK) == 0,
                   let raw = entry.ifa_addr, raw.pointee.sa_family == sa_family_t(AF_INET), let address = ipv4(raw) else { continue }
-            found.append(Entry(interface: String(cString: entry.ifa_name), address: address, mask: ipv4(entry.ifa_netmask)))
+            found.append(InterfaceAddress(interface: String(cString: entry.ifa_name), address: address, mask: ipv4(entry.ifa_netmask)))
         }
         return found
     }

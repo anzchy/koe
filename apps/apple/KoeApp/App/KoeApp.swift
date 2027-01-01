@@ -24,5 +24,5 @@ import SwiftUI
         quitter.network = network
     }
 
-    var body: some Scene { KoeScenes(model: model, card: card, network: network) }
+    var body: some Scene { KoeScenes(model: model, card: card, network: network, quitter: quitter) }
 }
