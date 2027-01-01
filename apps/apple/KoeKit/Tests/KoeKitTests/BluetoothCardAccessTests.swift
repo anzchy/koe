@@ -17,11 +17,13 @@ private actor AccessLedger {
     private(set) var controls: [UInt16] = []
     private(set) var downloads: [BluetoothDownloadRequest] = []
     private(set) var open: Set<UUID> = []
+    private(set) var hotspots: [HotspotLinkStub] = []
     func didScan() { scans += 1 }
     func didOpen(_ id: UUID) { connections += 1; open.insert(id) }
     func didClose(_ id: UUID) { open.remove(id) }
     func didRead(_ command: UInt16) { controls.append(command) }
     func didRequest(_ request: BluetoothDownloadRequest) { downloads.append(request) }
+    func didReserve(_ link: HotspotLinkStub) { hotspots.append(link) }
 }
 
 private actor AccessPhysical: BluetoothConnection {
@@ -30,10 +32,12 @@ private actor AccessPhysical: BluetoothConnection {
     private let payload: [Data]
     private var replies: [Data]
     private var used = false
+    private var hotspot: HotspotLinkStub?
+    private let closing: CloseGate?
     private let notice = AsyncStream<BluetoothNotice>.makeStream()
 
-    init(generation: UUID, ledger: AccessLedger, serial: String, payload: [Data]) throws {
-        self.generation = generation; self.ledger = ledger; self.payload = payload
+    init(generation: UUID, ledger: AccessLedger, serial: String, payload: [Data], closing: CloseGate?) throws {
+        self.generation = generation; self.ledger = ledger; self.payload = payload; self.closing = closing
         let information = Data([0x81, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0, 0, 2, 5, 3, 0, 0, 0])
         let identity = Data([0x82]) + Data(serial.utf8) + Data(repeating: 0, count: 15 - serial.utf8.count)
         let challenge = Data([0xc2, 1, 0]) + Data(0..<12) + Data([0])
@@ -62,8 +66,29 @@ private actor AccessPhysical: BluetoothConnection {
         stream.continuation.finish()
         return BluetoothDownloadStart(outcome: .sent, events: stream.stream)
     }
+    func hotspotLink() async throws -> any HotspotLink {
+        guard !used, replies.isEmpty else { throw BluetoothFailure.busy }
+        used = true
+        let link = HotspotLinkStub()
+        hotspot = link; await ledger.didReserve(link)
+        return link
+    }
     func notices() -> AsyncStream<BluetoothNotice> { notice.stream }
-    func close() async { notice.continuation.finish(); await ledger.didClose(generation) }
+    func close() async {
+        if hotspot != nil { await closing?.pass() }
+        notice.continuation.finish(); await hotspot?.disconnect(); await ledger.didClose(generation)
+    }
+}
+
+// Bluetooth that does not let go of a hotspot's connection until the test says so, or after
+// 10 s, so that a missing limit fails the test instead of holding up the run.
+private actor CloseGate {
+    private var isOpen = false
+    func open() { isOpen = true }
+    func pass() async {
+        let end = ContinuousClock.now.advanced(by: .seconds(10))
+        while !isOpen, ContinuousClock.now < end { try? await ContinuousClock().sleep(for: .milliseconds(5)) }
+    }
 }
 
 private actor AccessRadio: BluetoothRadio {
@@ -72,7 +97,8 @@ private actor AccessRadio: BluetoothRadio {
     private var serial = "SYNTHETIC-01"
     private let card = BluetoothAdvertisement(id: UUID(), name: "Get-Synthetic", companyID: 0x544a,
         manufacturerData: Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0, 0, 0, 2, 5]))
-    init(payload: [Data] = []) { self.payload = payload }
+    private let closing: CloseGate?
+    init(payload: [Data] = [], closing: CloseGate? = nil) { self.payload = payload; self.closing = closing }
     func replaceCard() { serial = "SYNTHETIC-02" }
     func availability() -> BluetoothAvailability { .available }
     func waitForAuthorization() -> BluetoothAvailability { .available }
@@ -81,7 +107,7 @@ private actor AccessRadio: BluetoothRadio {
     }
     func connect(id: UUID, generation: UUID) async throws -> any BluetoothConnection {
         guard id == card.id else { throw BluetoothFailure.unavailable }
-        let link = try AccessPhysical(generation: generation, ledger: ledger, serial: serial, payload: payload)
+        let link = try AccessPhysical(generation: generation, ledger: ledger, serial: serial, payload: payload, closing: closing)
         await ledger.didOpen(generation)
         return link
     }
@@ -103,6 +129,14 @@ private func connected(_ radio: AccessRadio) async throws -> (BluetoothCardAcces
 private func authorization(_ snapshot: ListSnapshot, _ directory: URL) throws -> CardDownloadAuthorization {
     try CardDownloadAuthorization(snapshot: snapshot, targets: snapshot.entries, outputDirectory: directory,
                                   confirmedTargets: true, confirmedOutput: true)
+}
+
+// The end of an earlier session is noticed in the background and may briefly answer busy.
+private func whenIdle<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
+    for _ in 0..<100_000 {
+        do { return try await body() } catch ConnectionIssue.busy { await Task.yield() }
+    }
+    throw ConnectionIssue.busy
 }
 
 @Suite struct BluetoothCardAccessTests {
@@ -190,5 +224,93 @@ private func authorization(_ snapshot: ListSnapshot, _ directory: URL) throws ->
         await #expect(throws: ConnectionIssue.busy) { try await access.discover() }
         await access.disconnect()
         await #expect(throws: CardDownloadFailure.busy) { _ = try await access.makeDownloadSource(grant) }
+    }
+
+    // MARK: The hotspot
+
+    @Test func theHotspotHoldsOneAuthorizedConnectionAndTheListCanBeReadAfterIt() async throws {
+        let radio = AccessRadio(), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        await #expect(throws: CardDownloadFailure.revoked) { _ = try await access.makeHotspot(grant) } // nothing authorized yet
+        _ = try await access.makeDownloadSource(grant)
+        let before = await radio.ledger.connections
+        let hotspot = try await access.makeHotspot(grant, timing: steadyHotspot)
+        #expect(hotspot.session == snapshot.session)
+        #expect(await radio.ledger.connections == before) // nothing is opened before the hotspot is
+        #expect(try await access.snapshot().entries.count == 1) // so the list can still be checked
+        try await hotspot.controller.open()
+        #expect(await radio.ledger.hotspots.count == 1)
+        #expect(await radio.ledger.open.count == 1)
+        await #expect(throws: CardDownloadFailure.busy) { try await access.snapshot() }
+        #expect(await hotspot.controller.close() == .closed)
+        await hotspot.end()
+        await hotspot.end()
+        #expect(await radio.ledger.open.isEmpty)
+        #expect(try await access.snapshot().entries.count == 1)
+        #expect(await radio.ledger.downloads.isEmpty)
+        await access.disconnect()
+    }
+
+    @Test func givingUpTheHotspotConnectionEndsWithinItsLimit() async throws {
+        let gate = CloseGate(), radio = AccessRadio(closing: gate), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        _ = try await access.makeDownloadSource(grant)
+        let timing = HotspotTiming(open: .seconds(5), close: .seconds(5), end: .milliseconds(200))
+        let hotspot = try await access.makeHotspot(grant, timing: timing)
+        try await hotspot.controller.open()
+        #expect(await hotspot.controller.close() == .closed)
+        await hotspot.end()
+        #expect(hotspot.isGone) // for koe, whatever Bluetooth does
+        #expect(await radio.ledger.open.count == 1) // Bluetooth still holds it, so nothing else may connect
+        await #expect(throws: CardDownloadFailure.busy) { try await access.snapshot() }
+        await gate.open()
+        try await downloadEventually { await radio.ledger.open.isEmpty }
+        try await downloadEventually { (try? await access.snapshot())?.entries.count == 1 } // usable again
+        await access.disconnect()
+    }
+
+    // The same card connected again is another session, and its hotspot another one.
+    @Test func aHotspotEndsWithItsAuthorization() async throws {
+        let radio = AccessRadio(), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        _ = try await access.makeDownloadSource(grant)
+        let hotspot = try await access.makeHotspot(grant, timing: steadyHotspot)
+        await access.disconnect()
+        let card = try #require(try await whenIdle { try await access.discover() }.first)
+        _ = try await whenIdle { try await access.connect(card.id, device: deviceText, transport: transportText) }
+        let before = await radio.ledger.connections
+        await #expect(throws: HotspotFailure.connectionLost) { try await hotspot.controller.open() }
+        #expect(await hotspot.controller.close() == .notOpened)
+        await #expect(throws: CardDownloadFailure.revoked) { _ = try await access.makeHotspot(grant) }
+        #expect(await radio.ledger.connections == before)
+        #expect(await radio.ledger.hotspots.isEmpty)
+        await access.disconnect()
+    }
+
+    @Test func anotherCardGetsNoHotspotCommand() async throws {
+        let radio = AccessRadio(), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        _ = try await access.makeDownloadSource(grant)
+        let hotspot = try await access.makeHotspot(grant, timing: steadyHotspot)
+        await radio.replaceCard()
+        await #expect(throws: HotspotFailure.connectionLost) { try await hotspot.controller.open() }
+        #expect(await radio.ledger.hotspots.isEmpty)
+        #expect(await radio.ledger.open.isEmpty)
+        await #expect(throws: CardDownloadFailure.identityChanged) { _ = try await access.makeHotspot(grant) }
+        await access.disconnect()
+    }
+
+    // Ending the batch closes the connection, and with it the only way to the hotspot.
+    @Test func disconnectingWhileTheHotspotIsOpenIsNeverCalledClosed() async throws {
+        let radio = AccessRadio(), (access, snapshot) = try await connected(radio)
+        let grant = try authorization(snapshot, FileManager.default.temporaryDirectory)
+        _ = try await access.makeDownloadSource(grant)
+        let hotspot = try await access.makeHotspot(grant, timing: steadyHotspot)
+        try await hotspot.controller.open()
+        #expect(!hotspot.isGone)
+        await access.disconnect()
+        try await downloadEventually { hotspot.isGone }
+        #expect(await radio.ledger.open.isEmpty)
+        #expect(await hotspot.controller.close() == .unknown(.connectionLost))
     }
 }

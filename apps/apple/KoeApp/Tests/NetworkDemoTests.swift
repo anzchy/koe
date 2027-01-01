@@ -16,14 +16,15 @@ import Testing
 
     @Test func everyStepCanBeLookedAt() async {
         let expected: [String: SwitchPhase] = [
-            "looking": .looking, "confirm": .confirming([]), "notes": .confirming([.wifiOff, .otherNetwork, .vpn]),
+            "login": .enteringLogin, "looking": .looking, "confirm": .confirming([]), "notes": .confirming([.wifiOff, .otherNetwork, .vpn]),
             "similar-confirm": .confirming([.similarRange]),
             "no-adapter": .refused(.noAdapter), "several": .refused(.severalAdapters), "unsettled": .refused(.unsettled),
             "not-recorded": .refused(.notRecorded), "preparing": .preparing,
             "joining": .joining(.waiting), "wifi-off": .joining(.wifiOff), "no-address": .joining(.noAddress),
             "similar": .joining(.similarRange), "cannot-tell": .joining(.cannotTell), "checking": .joining(.checking),
-            "not-card": .joining(.notCard), "denied": .joining(.localNetworkDenied), "unreachable": .joining(.unreachable),
-            "connected": .connected, "closing": .closing, "restoring": .restoring
+            "refused": .joining(.refused), "timed-out": .joining(.timedOut), "no-wifi-route": .joining(.notOverWiFi),
+            "denied": .joining(.localNetworkDenied), "unreachable": .joining(.unreachable),
+            "connected": .connected, "card-confirmed": .confirmed, "closing": .closing, "restoring": .restoring
         ]
         for (name, phase) in expected {
             let model = await play(name) { $0 == phase }
@@ -65,6 +66,8 @@ import Testing
     @Test func loginStatesCanBeLookedAt() async {
         let missing = await play("import") { $0 == .confirming([]) }
         #expect(missing?.login.state == .missing)
+        let asked = await play("login") { $0 == .enteringLogin }
+        #expect(asked?.login.state == .missing)
         let unreadable = await play("unreadable") { $0 == .confirming([]) }
         #expect(unreadable?.login.state == .unreadable)
     }

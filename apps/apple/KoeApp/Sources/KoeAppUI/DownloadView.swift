@@ -5,6 +5,7 @@ import SwiftUI
 /// The detail column while there is a download: what happens now, and what can be done.
 struct DownloadPanel: View {
     let downloads: DownloadModel
+    let network: NetworkSwitchModel
     private let text = DownloadText()
 
     var body: some View {
@@ -14,7 +15,7 @@ struct DownloadPanel: View {
                 VStack(spacing: KoeTokens.Spacing.tight) {
                     Text(text.title(downloads.phase)).font(KoeFont.detailTitle).accessibilityAddTraits(.isHeader)
                     Text(text.note(downloads.phase, saved: downloads.savedCount, unregistered: downloads.unregisteredCount,
-                                   total: downloads.items.count))
+                                   total: downloads.items.count, mayHotspotBeOpen: downloads.mayHotspotBeOpen))
                         .font(KoeFont.body)
                         .foregroundStyle(.secondary)
                 }
@@ -26,11 +27,34 @@ struct DownloadPanel: View {
                     }
                 }
                 DownloadButtons(downloads: downloads)
+                NetworkResultLink(network: network)
             }
             .frame(maxWidth: KoeTokens.Size.guideWidth)
             .multilineTextAlignment(.center)
             .padding(KoeTokens.Spacing.xl)
             .frame(maxWidth: .infinity)
+        }
+        .alert("改用蓝牙下载？", isPresented: isAskingForBluetooth) {
+            Button("用蓝牙下载", action: downloads.confirmBluetooth)
+            Button("取消", role: .cancel, action: downloads.declineBluetooth).keyboardShortcut(.defaultAction)
+        } message: {
+            Text(text.bluetoothQuestion(downloads.remainingItems.map(\.title)))
+        }
+    }
+
+    // Each button tells the model, which alone decides. Never over the sheet of the switch.
+    private var isAskingForBluetooth: Binding<Bool> {
+        Binding { downloads.isConfirmingBluetooth && !network.isPresented } set: { _ in }
+    }
+}
+
+/// Back to the result of a switch that was put aside. Until it is settled there is no new one.
+struct NetworkResultLink: View {
+    let network: NetworkSwitchModel
+
+    var body: some View {
+        if network.phase != .idle, !network.isPresented {
+            Button("先处理上次的网络切换", action: network.show)
         }
     }
 }
@@ -56,7 +80,7 @@ private struct DownloadSymbol: View {
 }
 
 /// The only view that reads the bytes, so a new number redraws nothing else.
-private struct DownloadProgressView: View {
+struct DownloadProgressView: View {
     let progress: DownloadProgress
     private let text = DownloadText()
 
@@ -80,9 +104,10 @@ private struct DownloadButtons: View {
         VStack(spacing: KoeTokens.Spacing.sm) {
             switch downloads.phase {
             case .running: running
-            case .paused(let problem):
-                ForEach(problem.actions, id: \.self) { action in
-                    if action == problem.actions.first {
+            case .paused:
+                let actions = downloads.actions
+                ForEach(actions, id: \.self) { action in
+                    if action == actions.first {
                         Button(action.button) { perform(action) }
                             .buttonStyle(KoePrimaryButtonStyle())
                             .keyboardShortcut(.defaultAction)
@@ -154,7 +179,7 @@ private struct DownloadRow: View {
         if [.absent, .anomalous, .unknown].contains(item.original) { return warning }
         switch item.result {
         case .saved, .alreadySaved: return (name: "checkmark.circle.fill", color: KoeTokens.Palette.successGraphic)
-        case .failed, .savedNotRegistered: return warning
+        case .failed, .savedNotRegistered, .unpublished: return warning
         case .active: return (name: "arrow.down.circle.fill", color: KoeTokens.Palette.progressGraphic)
         case .waiting, .cancelled, .skipped: return nil
         }
@@ -215,9 +240,13 @@ struct DownloadStrip: View {
 struct DownloadCommands: View {
     let downloads: DownloadModel
     let card: CardModel
+    let network: NetworkSwitchModel
 
     var body: some View {
-        Button("下载所选录音") { downloads.start(from: card) }
+        Button("用 Wi-Fi 快传所选录音…") { downloads.start(from: card, switching: network) }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(!downloads.canStart(from: card, switching: network))
+        Button("用蓝牙下载所选录音") { downloads.start(from: card) }
             .keyboardShortcut("d")
             .disabled(!downloads.canStart(from: card))
         Button("取消全部下载", action: downloads.cancelAll)

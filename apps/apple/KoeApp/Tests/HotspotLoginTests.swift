@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import KoeAppCore
@@ -75,6 +76,23 @@ import Testing
         pasteboard.replace(with: "something else")
         login.clearClipboard()
         #expect(pasteboard.text == "something else")
+    }
+
+    // A clipboard of its own, not the one of this Mac.
+    @Test func copiedPhraseCarriesItsMarks() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let pasteboard = SystemPasteboard(board)
+        let count = pasteboard.put(SyntheticHotspot.phrase)
+        #expect(board.pasteboardItems?.count == 1)
+        #expect(board.string(forType: .string) == SyntheticHotspot.phrase)
+        for mark in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            #expect(board.types?.contains(NSPasteboard.PasteboardType(mark)) == true)
+        }
+        pasteboard.clear(ifStill: count - 1)
+        #expect(board.string(forType: .string) != nil)
+        pasteboard.clear(ifStill: count)
+        #expect(board.string(forType: .string) == nil)
     }
 
     @Test func refusedKeychainIsReported() async {

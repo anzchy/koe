@@ -25,7 +25,14 @@ import Observation
     public let isDemo: Bool
     /// Clearing the marker failed, so the next start will ask again.
     public private(set) var markerRemains = false
+    /// `nil` until the hotspot was asked to close, and after a restart.
+    public private(set) var hotspotEnd: HotspotEnd?
     private var isHidden = false
+    /// Offered, and not begun yet. It is told when that will not happen any more.
+    private var offered: (number: Int, hotspot: any CardHotspot)?
+    @ObservationIgnored private var offers = 0
+    /// What to begin once the hotspot's login is there. `nil` when nobody waits for it.
+    private var afterLogin: (number: Int, next: @MainActor () -> Void)?
     /// A switch was begun and is not known to be over. True as long as the marker may exist.
     private var isUnfinished = false
 
@@ -37,10 +44,11 @@ import Observation
     @ObservationIgnored private var hotspot: (any CardHotspot)?
     @ObservationIgnored private var before = OriginalWiFi(kind: .unclear)
     @ObservationIgnored private var ending = SwitchEnding.lastTime
-    @ObservationIgnored private var hotspotEnd: HotspotEnd?
+    /// How many times the card was asked to close its hotspot and the asking has ended.
+    @ObservationIgnored private var closings = 0
     @ObservationIgnored private var hasReadMarker = false
     @ObservationIgnored private var wantsCheck = false
-    @ObservationIgnored private var isQuitting = false
+    private(set) var isQuitting = false
     /// Everything happens in this chain, one step after the other.
     @ObservationIgnored private var work: Task<Void, Never>?
     /// Cancels the running part of `work` that the user may cancel. What has to follow is
@@ -73,11 +81,21 @@ import Observation
     public var isPresented: Bool { phase != .idle && !isHidden }
     /// Whether quitting would leave the network in a state the user has to deal with.
     public var canQuit: Bool { !isUnfinished }
+    /// Whether a new switch can be offered. An earlier one has to be settled first.
+    public var canOffer: Bool { phase == .idle && offered == nil && afterLogin == nil && !isQuitting }
+    /// Whether a switch is going on, up to its result.
+    public var isSwitching: Bool {
+        switch phase {
+        case .looking, .confirming, .preparing, .joining, .connected, .confirmed, .closing, .restoring: true
+        case .idle, .enteringLogin, .refused, .finished: false
+        }
+    }
     /// What to tell the user who quits although `canQuit` is false.
     public var quitNotice: QuitNotice {
-        guard hotspot != nil else { return .cannotClose }
-        if hotspotEnd == nil { return .stopsAndCloses }
-        return isClosingUnconfirmed ? .closesAgain : .alreadyClosed
+        guard let hotspot else { return .cannotClose }
+        if hotspotEnd != nil, !isClosingUnconfirmed { return .alreadyClosed }
+        guard hotspot.canClose else { return .cannotClose }
+        return hotspotEnd == nil ? .stopsAndCloses : .closesAgain
     }
     /// The card was asked to close its hotspot, but did not confirm it.
     private var isClosingUnconfirmed: Bool { hotspotEnd == .stillOpen || hotspotEnd == .unknown }
@@ -87,14 +105,52 @@ import Observation
     /// Looks for a switch that an earlier run did not finish. Reads the network only then.
     public func load() { run { await self.readMarker() } }
 
+    /// Makes sure that the hotspot's login is stored, and asks the user for it only if it is
+    /// not. The check of the card's list is good for a short time, so nobody should have to
+    /// type meanwhile: `next` begins that check. It is never called if the user cancels.
+    func prepareLogin(for account: String, then next: @escaping @MainActor () -> Void) {
+        guard canOffer else { return }
+        isHidden = false
+        offers += 1
+        let number = offers
+        afterLogin = (number: number, next: next)
+        run {
+            await self.readMarker()
+            guard self.afterLogin?.number == number else { return } // cancelled
+            guard self.phase == .idle, !self.isQuitting else { self.afterLogin = nil; return }
+            await self.login.load(for: account)
+            guard self.afterLogin?.number == number else { return }
+            if self.login.state == .ready { self.goOnAfterLogin() } else { self.phase = .enteringLogin }
+        }
+    }
+
+    /// The user has entered the login and goes on.
+    public func useLogin() {
+        guard phase == .enteringLogin, login.state == .ready else { return }
+        phase = .idle
+        goOnAfterLogin()
+    }
+
+    private func goOnAfterLogin() {
+        let next = afterLogin?.next
+        afterLogin = nil
+        if !isQuitting { next?() }
+    }
+
     /// Asks the user whether to switch. An unfinished switch has to be settled first.
     func offer(_ hotspot: any CardHotspot, account: String) {
         isHidden = false
+        guard offered == nil else { hotspot.unused(); return }
+        offers += 1
+        let number = offers
+        offered = (number: number, hotspot: hotspot)
         run {
             await self.readMarker()
-            guard self.phase == .idle, !self.isQuitting else { return }
+            guard self.offered?.number == number else { return } // withdrawn
+            guard self.phase == .idle, !self.isQuitting else { self.dropOffer(); return }
             self.phase = .looking
-            await self.login.load(for: account)
+            // Reading the keychain again could ask the user for permission, which takes time.
+            if !self.login.isReady(for: account) { await self.login.load(for: account) }
             let found = await self.cancellably {
                 await self.steadyReading(reads: Self.readsToStart, within: Self.recheckLimit) { _ in true }
             }
@@ -129,15 +185,18 @@ import Observation
     /// the network still follow. While restoring, only the waiting ends.
     public func cancel() {
         switch phase {
-        case .confirming, .refused: reset()
+        case .enteringLogin, .confirming, .refused: reset()
         case .looking:
             stopStep()
             reset()
-        case .preparing, .joining, .connected:
+        case .preparing, .joining, .connected, .confirmed:
             phase = .closing
             stopStep()
         case .restoring: stopStep()
-        case .idle, .closing, .finished: break
+        case .idle:
+            afterLogin = nil
+            dropOffer()
+        case .closing, .finished: break
         }
     }
 
@@ -146,6 +205,7 @@ import Observation
     public func recheck() {
         guard case .finished = phase else { return }
         phase = .restoring
+        markerRemains = false
         run {
             if self.isClosingUnconfirmed { await self.closeHotspot() }
             await self.checkRestored(within: Self.recheckLimit)
@@ -166,15 +226,17 @@ import Observation
     public func show() { isHidden = false }
 
     /// Ends the transfer and asks the hotspot to close, without waiting for the network. A
-    /// closing that was not confirmed before is asked for once more.
+    /// closing that was not confirmed before is asked for once more, unless a running step
+    /// just did so.
     /// The marker stays, so the next start checks again.
     public func endForQuit() async {
-        let wasUnconfirmed = isClosingUnconfirmed
+        let wasUnconfirmed = isClosingUnconfirmed, closingsBefore = closings
         isQuitting = true
         login.clearClipboard()
         stopStep()
         await work?.value
-        if wasUnconfirmed, isClosingUnconfirmed { await closeHotspot() }
+        if offered != nil || afterLogin != nil { reset() } // still a question: nothing was changed
+        if wasUnconfirmed, isClosingUnconfirmed, closings == closingsBefore { await closeHotspot() }
     }
 
     // MARK: Joining
@@ -190,66 +252,81 @@ import Observation
         before = OriginalWiFi(reading)
         do { try await marker.save(before.kind) } catch {
             try? await marker.clear()
+            guard !Task.isCancelled else { reset(); return nil } // nobody waits for the reason
             phase = .refused(.notRecorded)
             return nil
         }
         isUnfinished = true
+        offered = nil // from here on `close` is always called
         hotspotEnd = nil
         guard !Task.isCancelled else { return .cancelled }
-        do { try await hotspot.open() } catch { return Task.isCancelled ? .cancelled : .notOpened }
+        do { try await hotspot.open() } catch {
+            return Task.isCancelled ? .cancelled : (error as? SwitchStopped)?.ending ?? .notOpened
+        }
         guard !Task.isCancelled else { return .cancelled }
         phase = .joining(.waiting)
-        let isOnCard = await waitForCard(hotspot, from: reading)
+        let failure = await waitForCard(hotspot, from: reading)
         // The password has served its purpose, or is no longer needed.
         login.clearClipboard()
         login.conceal()
         guard !Task.isCancelled else { return .cancelled }
-        guard isOnCard else { return .notJoined }
+        if let failure { return failure }
         phase = .connected
-        await hotspot.use()
+        await hotspot.use { [weak self] in
+            if self?.phase == .connected { self?.phase = .confirmed }
+        }
         return Task.isCancelled ? .cancelled : .done
     }
 
-    /// Watches until the card itself has answered. Addresses only decide when to ask.
+    /// Watches until the card's port can be reached, which is `nil`. Addresses only decide
+    /// when to ask, and an open port does not prove that it is the card.
     ///
     /// koe asks by itself only if the Mac came from a network outside the card's range. In any
     /// other case the address may belong to the user's own network, so the user has to say so.
-    /// The same holds once several checks stayed without an answer.
-    private func waitForCard(_ hotspot: any CardHotspot, from original: WiFiReading) async -> Bool {
+    /// The same holds once several checks stayed without a connection.
+    private func waitForCard(_ hotspot: any CardHotspot, from original: WiFiReading) async -> SwitchEnding? {
         var needsRequest = original.place != .elsewhere || original.isInCardRange
         var last: WiFiReading?
         var equalReads = 0, readsSinceCheck = 0, unanswered = 0
         var answer: CardCheck?
         wantsCheck = false
         for _ in 0..<joinLimit {
+            // Nobody can join a hotspot that is off, so its port would never be asked.
+            let lost = await hotspot.lost()
             let now = await reader.wifi().wifiOnly
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled else { return .cancelled }
+            if let lost { return lost }
             if now == last {
                 equalReads += 1
             } else {
                 equalReads = 1
-                answer = nil
-                if !Self.mayBeSameNetwork(last, now) { wantsCheck = false }
+                if !Self.mayBeSameNetwork(last, now) {
+                    answer = nil
+                    wantsCheck = false
+                }
             }
             last = now
             readsSinceCheck += 1
 
-            let isDue = answer == nil || answer == .unreachable && readsSinceCheck >= Self.readsBetweenChecks
+            // A missing permission needs the user, who then asks for another check.
+            let isDue = answer == nil || answer != .localNetworkDenied && readsSinceCheck >= Self.readsBetweenChecks
             if now.place == .cardLike, equalReads >= Self.readsToStart, wantsCheck || !needsRequest && isDue {
                 wantsCheck = false
                 phase = .joining(.checking)
                 let reply = await hotspot.check()
-                guard !Task.isCancelled else { return false }
-                if reply == .card { return true }
+                guard !Task.isCancelled else { return .cancelled }
+                if reply == .reachable { return nil }
+                if case .over(let ending) = reply { return ending }
                 answer = reply
                 readsSinceCheck = 0
-                unanswered = reply == .unreachable ? unanswered + 1 : 0
+                // Without the permission nobody was asked. Every other failure counts.
+                if reply != .localNetworkDenied { unanswered += 1 }
                 if unanswered >= Self.unansweredLimit { needsRequest = true }
             }
             phase = .joining(Self.status(now.place, answer: answer, needsRequest: needsRequest && !wantsCheck))
             await pause(.seconds(1))
         }
-        return false
+        return .notJoined
     }
 
     /// Whether the Mac may still be on the network it was on one reading before. Only the
@@ -271,10 +348,12 @@ import Observation
         case .cardLike: break
         }
         switch answer {
-        case .notCard: return .notCard
+        case .refused: return .refused
+        case .timedOut: return .timedOut
+        case .notOverWiFi: return .notOverWiFi
         case .unreachable: return .unreachable
         case .localNetworkDenied: return .localNetworkDenied
-        case .card, nil: return needsRequest ? .similarRange : .checking
+        case .reachable, .over, nil: return needsRequest ? .similarRange : .checking
         }
     }
 
@@ -304,6 +383,7 @@ import Observation
         guard let hotspot else { return }
         phase = .closing
         hotspotEnd = HotspotEnd(await hotspot.close())
+        closings += 1
     }
 
     /// Only watches. What the system or the user does in the meantime is reported as it is.
@@ -319,8 +399,10 @@ import Observation
         let left = judgement?.left ?? .unknown, original = judgement?.original ?? .unknown
         var internet = InternetAnswer.unknown // on the card's hotspot the system's view means nothing
         if left == .yes { internet = await reader.systemReportsNetwork() ? .reported : .unavailable }
-        if original == .confirmed { _ = await clearMarker() }
-        phase = .finished(SwitchReport(ending: ending, hotspot: hotspotEnd, left: left, original: original, internet: internet))
+        let report = SwitchReport(ending: ending, hotspot: hotspotEnd, left: left, original: original, internet: internet)
+        // The network alone is not enough: the card's hotspot may still be open.
+        if original == .confirmed, !report.needsAttention { _ = await clearMarker() }
+        phase = .finished(report)
         isCancelWanted = false // came too late for this check, and must not stop the next one
     }
 
@@ -365,11 +447,19 @@ import Observation
 
     private func reset() {
         phase = .idle
+        afterLogin = nil
+        dropOffer()
         hotspot = nil
         hotspotEnd = nil
         isHidden = false
         login.clearClipboard()
         login.conceal()
+    }
+
+    private func dropOffer() {
+        let unused = offered?.hotspot
+        offered = nil
+        unused?.unused()
     }
 
     private func run(_ step: @escaping @MainActor () async -> Void) {

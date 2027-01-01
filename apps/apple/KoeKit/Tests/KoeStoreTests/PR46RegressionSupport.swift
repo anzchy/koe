@@ -43,6 +43,7 @@ actor PR46Traffic {
     func begin() { totals["source.begin",default:0] += 1; begun = true }
     func cancelObserved() { cancelled = true }
     func disconnect() { unavailable = true }
+    func reconnect() { unavailable = false }
     func snapshot() -> PR46TrafficSnapshot { .init(total: totals, afterBegin: post, afterCancel: cancel) }
 }
 actor PR46Sessions: SessionProviding {

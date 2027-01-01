@@ -43,9 +43,10 @@ private struct WiFiApprovalCard {
         list = ListSnapshot(session: session, independentCount: 1, entries: [entry], coveredRanges: [1...1], completeness: .complete)
         hotspot = HotspotController(link: link, timing: steadyHotspot)
     }
-    func source(_ network: any WiFiByteConnecting, timing: WiFiDownloadTiming = WiFiDownloadTiming()) -> WiFiDownloadSource {
+    func source(_ network: any WiFiByteConnecting, timing: WiFiDownloadTiming = WiFiDownloadTiming(),
+                hotspotSession: SessionContext? = nil) -> WiFiDownloadSource {
         WiFiDownloadSource(verifier: DownloadSelectionVerifier(sessions: SessionStub(context: request.session), lists: ListStub(snapshot: list), baseline: list),
-                           hotspot: hotspot, hotspotSession: request.session, network: network,
+                           hotspot: hotspot, hotspotSession: hotspotSession ?? request.session, network: network,
                            endpoint: { try WiFiEndpoint(address: "127.0.0.1", port: 9) }, timing: timing)
     }
 }
@@ -71,6 +72,16 @@ private func isApproved(_ source: WiFiDownloadSource) async -> Bool { await sour
         #expect(await approval.confirm(card.request, listedIn: otherList) == .changed)
         #expect(await card.hotspot.close() == .closed)
         #expect(await approval.confirm(card.request, listedIn: card.list) == .unknown)
+    }
+
+    // The same card and firmware, but connected again: the list was checked in another session.
+    @Test func aHotspotOfAnotherConnectionToTheSameCardIsNotApproved() async throws {
+        let card = WiFiApprovalCard(), session = card.request.session
+        let other = SessionContext(generation: UUID(), identity: session.identity, firmware: session.firmware)
+        let source = card.source(WiFiHeldNetwork(stream: WiFiHeldStream()), hotspotSession: other)
+        #expect(await source.approve([card.request]) == .changed)
+        #expect(await !isApproved(source))
+        #expect(await card.link.captured().isEmpty)
     }
 
     @Test func aNewerCheckReplacesTheOldApprovalEvenWhenItFails() async throws {

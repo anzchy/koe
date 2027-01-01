@@ -8,7 +8,9 @@ import Observation
 /// The app's only download. Both pages read this one state.
 ///
 /// Recordings are downloaded one by one. The next one is requested only after the last one
-/// is registered and a complete list has shown that its original is still on the card.
+/// is registered and a complete list has shown that its original is still on the card. Over
+/// Wi-Fi the list cannot be read meanwhile: it is checked before the hotspot is opened, and
+/// all originals after it was closed.
 @MainActor @Observable public final class DownloadModel {
     public private(set) var phase = DownloadPhase.idle
     /// The current or last batch, in the order of the download.
@@ -27,6 +29,12 @@ import Observation
     /// The folder with the recordings, while a batch is active.
     public private(set) var folder: URL?
     public let progress: DownloadProgress
+    /// The batch uses Wi-Fi, until the user has agreed to go on over Bluetooth.
+    public private(set) var isOverWiFi = false
+    /// The user is asked whether the rest may be downloaded over Bluetooth.
+    public private(set) var isConfirmingBluetooth = false
+    /// The card did not confirm that its hotspot was closed.
+    public private(set) var mayHotspotBeOpen = false
 
     /// Given to KoeKit when a card is connected.
     let candidates = CardCandidates()
@@ -36,6 +44,7 @@ import Observation
     @ObservationIgnored private let library: LibraryAccess?
     @ObservationIgnored private let sleep: any IdleSleepBlocking
     @ObservationIgnored private let storage: DownloadStorage
+    @ObservationIgnored private let route: WiFiRoute
     @ObservationIgnored private var card: CardModel?
     @ObservationIgnored private var connection: BluetoothCardAccess?
     @ObservationIgnored private var batch: DownloadBatch?
@@ -56,6 +65,22 @@ import Observation
     @ObservationIgnored private var work: Task<Void, Never>?
     /// Asked for during a batch, which has to end first.
     @ObservationIgnored private var recoversLater = false
+    /// Guides the user to the card's hotspot. Only for a batch over Wi-Fi.
+    private var network: NetworkSwitchModel?
+    /// The card's serial number, for its hotspot login. Never shown.
+    @ObservationIgnored private var account: String?
+    /// The approved transfer, from its offer until its hotspot is over.
+    @ObservationIgnored private var wifi: WiFiRun?
+    /// From the offer until the hotspot was asked to close, or was not needed.
+    @ObservationIgnored private var usesHotspot = false
+    /// The user has ended the batch, which waits for the hotspot to close.
+    @ObservationIgnored private var endsAfterHotspot = false
+    /// What stopped the transfer. Shown after the originals have been checked.
+    @ObservationIgnored private var wifiProblem: DownloadProblem?
+    /// The app or the library is closing, so the originals are not looked at any more.
+    @ObservationIgnored private var skipsOriginals = false
+    /// Those who wait for `usesHotspot` to end.
+    @ObservationIgnored private var hotspotWaiters: [CheckedContinuation<Void, Never>] = []
     /// The batch that waits for `isRecovering` to end.
     @ObservationIgnored private var waiting: CheckedContinuation<Void, Never>?
     #if DEBUG
@@ -63,10 +88,11 @@ import Observation
     #endif
 
     init(library: LibraryAccess?, sleep: any IdleSleepBlocking = IdleSleepBlocker(), storage: DownloadStorage = DownloadStorage(),
-         progress: DownloadProgress = DownloadProgress()) {
+         wifi route: WiFiRoute = WiFiRoute(), progress: DownloadProgress = DownloadProgress()) {
         self.library = library
         self.sleep = sleep
         self.storage = storage
+        self.route = route
         self.progress = progress
     }
 
@@ -91,20 +117,73 @@ import Observation
 
     public var canCancelCurrent: Bool {
         guard !isCancellingCurrent, currentItem?.result == .active, case .running(let step) = phase else { return false }
-        return step == .checking || step == .receiving || step == .saving
+        return step == .checking || step == .requesting || step == .receiving || step == .saving
     }
+
+    /// What the user can do about the current problem. Every one of them works now.
+    public var actions: [DownloadAction] {
+        guard case .paused(let problem) = phase else { return [] }
+        guard isOverWiFi else { return problem.actions }
+        // Nothing is requested again without the user saying over which connection.
+        let offered = problem.actions.flatMap { $0 == .retry ? [DownloadAction.useWiFi, .useBluetooth] : [$0] }
+        return offered.filter { action in
+            switch action {
+            case .useWiFi: network?.canOffer == true || isSimulated
+            // The network is still being watched, and its result may ask the user to act.
+            case .useBluetooth: network?.isSwitching != true
+            case .skip: currentItem?.result == .failed || currentItem?.result == .unpublished
+            default: true
+            }
+        }
+    }
+
+    /// A simulated batch has no switch of its own to ask.
+    private var isSimulated: Bool {
+        #if DEBUG
+        return isDemo
+        #else
+        return false
+        #endif
+    }
+
+    /// The recordings that a new transfer would request.
+    public var remainingItems: [DownloadItem] { items.filter { $0.result == .waiting || ($0.id == current && $0.result == .failed) } }
 
     // MARK: Starting
 
+    /// Whether the connected card can be used over Wi-Fi now.
+    public func canStart(from card: CardModel, switching network: NetworkSwitchModel) -> Bool {
+        canStart(from: card) && network.canOffer
+    }
+
+    /// Downloads what is chosen on the connected card, over its hotspot. The user is asked
+    /// for the hotspot's login if it is not stored yet, and before the network changes. Until
+    /// the login is there nothing has begun.
+    public func start(from card: CardModel, switching network: NetworkSwitchModel) {
+        guard canStart(from: card, switching: network) else { return }
+        #if DEBUG
+        if isDemo { launch(from: card, over: network); return }
+        #endif
+        guard case .verifiedSerial(let account)? = card.list.choice?.snapshot.session.identity else { return }
+        network.prepareLogin(for: account) {
+            self.account = account
+            self.launch(from: card, over: network)
+        }
+    }
+
     /// Downloads what is chosen on the connected card.
-    public func start(from card: CardModel) {
+    public func start(from card: CardModel) { launch(from: card, over: nil) }
+
+    private func launch(from card: CardModel, over network: NetworkSwitchModel?) {
         guard canStart(from: card), let choice = card.list.choice else { return }
         #if DEBUG
-        if isDemo { show(.running(.receiving)); return }
+        if isDemo { show(.running(network == nil ? .receiving : .requesting), isOverWiFi: network != nil); return }
         #endif
         guard let library, let connection = card.beginDownload() else { return }
         self.card = card
         self.connection = connection
+        self.network = network
+        isOverWiFi = network != nil
         items = choice.entries.map(DownloadItem.init)
         current = nil
         saved = [:]
@@ -138,7 +217,7 @@ import Observation
         // From here on KoeKit closes the card's session itself. Until here a lost
         // connection was a real one.
         guard card?.handOver(connection) == true else { await finish(.failed(.connectionLost)); return }
-        await goOn()
+        if isOverWiFi { await offerWiFi() } else { await goOn() }
     }
 
     /// KoeKit has one word for many failed reads. Only the card's own state says whether the
@@ -156,6 +235,7 @@ import Observation
     // MARK: One by one
 
     private func goOn() async {
+        guard !isOverWiFi else { await goOnAfterWiFi(); return }
         while !isStopping, let next = items.firstIndex(where: { $0.result == .waiting }) {
             if let problem = await download(next, repeating: nil), !isStopping { pause(problem); return }
         }
@@ -177,13 +257,13 @@ import Observation
             return refusal
         }
         items[index].result = .active
-        phase = .running(.checking)
+        if !endsAfterHotspot { phase = .running(isOverWiFi ? .requesting : .checking) }
         progress.begin(items[index].byteCount)
         let report: DownloadReport
         do {
             report = try await transfer(plan, in: batch, repeating: earlier)
         } catch {
-            items[index].result = isStopping ? .waiting : .failed // nothing was requested yet
+            items[index].result = isStopping || endsAfterHotspot ? .waiting : .failed // nothing was requested yet
             if earlier != nil { return .cannotRetry }
             return error is StoreIssue ? .libraryUnavailable : .storage
         }
@@ -193,6 +273,9 @@ import Observation
             items[index].result = .savedNotRegistered
             unregistered[items[index].id] = plan.item
             return .notRegistered
+        case .completeUnpublished where isOverWiFi:
+            items[index].result = .unpublished
+            return .unpublished
         case .completeUnpublished:
             items[index].result = .failed
             return .notPublished
@@ -205,12 +288,12 @@ import Observation
             }
             items[index].result = .failed
             guard let held else { return .storage }
-            return await batch.problem(of: held, plan: plan)
+            return await batch.problem(of: held, plan: plan, over: wifi?.transfer)
         }
     }
 
     private func transfer(_ plan: DownloadPlan, in batch: DownloadBatch, repeating earlier: RecordingQueue?) async throws -> DownloadReport {
-        let (next, approval) = try await batch.queue(for: plan, repeats: earlier != nil)
+        let (next, approval) = try await batch.queue(for: plan, repeats: earlier != nil, over: wifi?.transfer)
         await storage.beforeApproval()
         if let earlier {
             do {
@@ -235,7 +318,7 @@ import Observation
             }
             held = next
         }
-        guard !isStopping else { throw CancellationError() }
+        guard !isStopping, !endsAfterHotspot else { throw CancellationError() }
         cancellable = next
         // Asked for before there was a queue. It then ends without a request.
         if isCancellingCurrent { await next.queue.cancelItem(next.id) }
@@ -297,20 +380,27 @@ import Observation
         guard let copy = SavedCopy(report.registration) else { return .cleanupUnfinished }
         saved[items[index].id] = copy
         await retireHeld()
+        guard !isOverWiFi else {
+            items[index].original = .pending
+            try? await batch?.record(copy) // `checkOriginal` stores it again with what it finds
+            return nil
+        }
         return await checkOriginal(index)
     }
 
     /// Reads the list once and looks for every original of this batch in it, not only for the
-    /// current one: an earlier one may have gone since.
-    private func checkOriginal(_ index: Int) async -> DownloadProblem? {
+    /// current one: an earlier one may have gone since. Without a current one it is the check
+    /// of a whole batch over Wi-Fi.
+    private func checkOriginal(_ index: Int?) async -> DownloadProblem? {
         guard let batch else { return .originalUnknown }
-        if case .running = phase { phase = .running(.confirming) }
+        if case .running = phase { phase = .running(index == nil ? .confirmingAll : .confirming) }
         let listed = await batch.list()
         for other in items.indices {
             guard let copy = saved[items[other].id] else { continue }
             let isListed = listed?.contains(items[other].id)
             // Without a list, or if it is still there, nothing is new about an earlier one.
-            if other != index, isListed == nil || (isListed == true && items[other].original == .present) { continue }
+            let isNew = other == index || items[other].original == .pending
+            if !isNew, isListed == nil || (isListed == true && items[other].original == .present) { continue }
             do {
                 items[other].original = try await batch.observe(copy, isListed: isListed)
             } catch {
@@ -322,12 +412,141 @@ import Observation
         if originals.contains(.absent) { return .originalAbsent }
         // KoeKit reads no list of another card any more, so checking again could not help.
         if listed == nil, await batch.refusal() == .differentCard { return .differentCard }
-        return items[index].original != .present || originals.contains(.unknown) ? .originalUnknown : nil
+        if let index, items[index].original != .present { return .originalUnknown }
+        return originals.contains(.unknown) ? .originalUnknown : nil
     }
+
+    // MARK: Over Wi-Fi
+
+    /// Checks the whole list once over Bluetooth. Only then is the user asked to switch.
+    private func offerWiFi() async {
+        guard !isStopping, let batch, let network else { await finish(.cancelled); return }
+        phase = .running(.approving)
+        let check = await batch.approve(remainingItems.compactMap { batch.plans[$0.id] }, over: route)
+        guard !isStopping else { await finish(.cancelled); return }
+        switch check {
+        case .refused(let problem): pause(problem)
+        case .approved(let transfer):
+            let run = WiFiRun(transfer, for: self)
+            wifi = run
+            wifiProblem = nil
+            usesHotspot = true
+            sleep.release() // the user may take their time
+            phase = .running(.switching)
+            network.offer(run, account: transfer.account)
+        }
+    }
+
+    /// The card can be reached. Returns when nothing is transferred any more.
+    func transfer(over run: WiFiRun) async {
+        guard wifi === run, !endsAfterHotspot else { return }
+        self.run(.requesting) { await self.transferAll() }
+        await withTaskCancellationHandler {
+            await work?.value
+        } onCancel: {
+            Task { @MainActor in self.endTransfer(over: run) }
+        }
+    }
+
+    private func transferAll() async {
+        while !endsAfterHotspot, let item = remainingItems.first, let next = items.firstIndex(where: { $0.id == item.id }) {
+            let isRetry = items[next].result == .failed
+            if isRetry { items[next].result = .active }
+            if let problem = await download(next, repeating: isRetry ? held : nil) {
+                if !endsAfterHotspot { wifiProblem = problem }
+                break
+            }
+        }
+        if !endsAfterHotspot { phase = .running(.closing) }
+    }
+
+    /// The user has stopped the transfer, here or where the network is switched.
+    private func endTransfer(over run: WiFiRun) {
+        guard wifi === run, usesHotspot, !endsAfterHotspot else { return }
+        endsAfterHotspot = true
+        phase = .stopping
+        let queue = held?.queue
+        Task { await queue?.cancelRemaining() }
+    }
+
+    /// Why nothing was transferred, if `hotspotClosed` follows.
+    func hotspotStopped(_ run: WiFiRun, _ problem: DownloadProblem) {
+        if wifi === run { wifiProblem = problem }
+    }
+
+    /// Called after each attempt to close the hotspot. Until it `isOver`, the card's only
+    /// connection is kept for another attempt, and its list cannot be read.
+    func hotspotClosed(_ run: WiFiRun, _ end: HotspotEnd, isOver: Bool) {
+        guard wifi === run else { return }
+        // One that was not opened says nothing about an earlier one.
+        if end != .notOpened { mayHotspotBeOpen = end != .closed }
+        if isOver || skipsOriginals {
+            wifi = nil
+            self.run(.confirmingAll, phase: skipsOriginals ? .stopping : nil) { await self.goOnAfterWiFi() }
+        } else {
+            pause(.hotspotNotClosed)
+        }
+        hotspotEnded()
+    }
+
+    /// The network was not switched and the card was not asked for anything.
+    func hotspotUnused(_ run: WiFiRun) {
+        guard wifi === run else { return }
+        wifi = nil
+        if endsAfterHotspot {
+            self.run(.confirmingAll, phase: .stopping) { await self.goOnAfterWiFi() }
+        } else {
+            pause(.wifiNotUsed)
+        }
+        hotspotEnded()
+    }
+
+    private func hotspotEnded() {
+        usesHotspot = false
+        for waiter in hotspotWaiters { waiter.resume() }
+        hotspotWaiters = []
+    }
+
+    /// First the originals, then what stopped the transfer. What is left is never started
+    /// here: that is for the user to decide.
+    private func goOnAfterWiFi() async {
+        if !isStopping, !skipsOriginals, items.contains(where: { $0.original == .pending }) {
+            phase = .running(.confirmingAll)
+            if let problem = await checkOriginal(nil), !isStopping { pause(problem); return }
+        }
+        if isStopping || endsAfterHotspot { await finish(.cancelled); return }
+        if let problem = wifiProblem {
+            wifiProblem = nil
+            pause(problem)
+        } else if !remainingItems.isEmpty {
+            pause(.wifiStopped)
+        } else {
+            await finish(items.allSatisfy(\.isInLibrary) ? .completed : .partial)
+        }
+    }
+
+    /// The user agreed to download the rest over Bluetooth. Saved recordings are not among it.
+    public func confirmBluetooth() {
+        guard isConfirmingBluetooth, actions.contains(.useBluetooth) else { return }
+        isConfirmingBluetooth = false
+        #if DEBUG
+        if isDemo { show(.running(.receiving)); return }
+        #endif
+        isOverWiFi = false
+        run(.checking) {
+            guard let failed = self.items.firstIndex(where: { $0.id == self.current && $0.result == .failed }) else { await self.goOn(); return }
+            self.items[failed].result = .active
+            await self.follow(await self.download(failed, repeating: self.held))
+        }
+    }
+
+    /// Nothing remembers the question: only asking again can start Bluetooth.
+    public func declineBluetooth() { isConfirmingBluetooth = false }
 
     // MARK: After a problem
 
     private func pause(_ problem: DownloadProblem) {
+        isConfirmingBluetooth = false
         sleep.release()
         phase = .paused(problem)
     }
@@ -335,13 +554,21 @@ import Observation
     /// Only the actions offered for the current problem do anything. Showing the folder is
     /// left to the view.
     public func perform(_ action: DownloadAction) {
-        guard case .paused(let problem) = phase, problem.actions.contains(action) else { return }
+        guard actions.contains(action) else { return }
+        if action == .useBluetooth { isConfirmingBluetooth = true; return }
         #if DEBUG
+        if isDemo, action == .useWiFi { show(.running(.requesting), isOverWiFi: true); return }
         if isDemo { show(action == .end ? .finished(.partial) : .running(.receiving)); return }
         #endif
         let index = items.firstIndex { $0.id == current }
         switch action {
-        case .showFolder: break
+        case .showFolder, .useBluetooth: break
+        case .useWiFi:
+            guard let network, let account else { return }
+            network.prepareLogin(for: account) {
+                guard self.actions.contains(.useWiFi) else { return } // the batch has ended meanwhile
+                self.run(.approving) { await self.offerWiFi() }
+            }
         case .end: run(.confirming, phase: .stopping) { await self.finish(.partial) }
         case .retry:
             guard let index else { return }
@@ -349,7 +576,7 @@ import Observation
             run(.checking) { await self.follow(await self.download(index, repeating: self.held)) }
         case .skip:
             guard let index else { return }
-            items[index].result = .skipped
+            if items[index].result != .unpublished { items[index].result = .skipped }
             run(.checking) {
                 await self.retireHeld()
                 await self.goOn()
@@ -357,6 +584,13 @@ import Observation
         case .register, .finishSaving:
             guard let index else { return }
             run(.saving) { await self.follow(await self.finishSaving(index)) }
+        case .checkCard where isOverWiFi:
+            let unclosed = wifi
+            wifi = nil
+            run(.confirmingAll) {
+                await unclosed?.transfer.connection.end() // the list needs its connection
+                await self.follow(await self.checkOriginal(nil))
+            }
         case .checkCard:
             guard let index else { return }
             run(.confirming) { await self.follow(await self.checkOriginal(index)) }
@@ -393,7 +627,15 @@ import Observation
         if isDemo { show(.finished(.cancelled)); return }
         #endif
         if case .paused = phase {
+            if network?.phase == .enteringLogin { network?.cancel() }
             run(.confirming, phase: .stopping) { await self.finish(.cancelled) }
+            return
+        }
+        if usesHotspot {
+            guard !endsAfterHotspot, let wifi else { return }
+            // Not `disconnect`: only this connection can switch the hotspot off.
+            endTransfer(over: wifi)
+            network?.cancel()
             return
         }
         isStopping = true
@@ -416,8 +658,9 @@ import Observation
     /// because it waits for this call.
     func stop() async -> Bool {
         if isActive, usesLibrary {
+            skipsOriginals = true
             cancelAll()
-            await work?.value
+            await ended()
         }
         await releaseBound()
         return !holdsLibrary
@@ -429,9 +672,15 @@ import Observation
     /// The same when quitting. Nothing starts after it.
     func close() async -> Bool {
         isClosed = true
+        skipsOriginals = true
         cancelAll()
-        await work?.value
+        await ended()
         return await stop()
+    }
+
+    private func ended() async {
+        if usesHotspot { await withCheckedContinuation { hotspotWaiters.append($0) } }
+        await work?.value
     }
 
     private func finish(_ ending: DownloadEnding) async {
@@ -443,6 +692,11 @@ import Observation
             items[index].result = .cancelled
             // If this cannot be written, the next start shows the recording as interrupted.
             if hadNoTurn, let batch, let plan = batch.plans[items[index].id] { try? await batch.cancel(plan) }
+        }
+        // Never looked at again, so it must not stay "to be checked".
+        for index in items.indices where items[index].original == .pending {
+            items[index].original = .unknown
+            if let batch, let copy = saved[items[index].id] { _ = try? await batch.observe(copy, isListed: nil) }
         }
         await connection?.disconnect()
         await releaseBound() // a queue may have waited for the connection to end
@@ -456,6 +710,13 @@ import Observation
         batch = nil
         current = nil
         usesLibrary = false
+        network = nil
+        account = nil
+        wifi = nil
+        wifiProblem = nil
+        isOverWiFi = false
+        endsAfterHotspot = false
+        skipsOriginals = false
         isStopping = false
         phase = .finished(ending)
         if recoversLater {
@@ -486,6 +747,7 @@ import Observation
     }
 
     private func run(_ step: DownloadStep, phase next: DownloadPhase? = nil, _ body: @escaping @MainActor () async -> Void) {
+        isConfirmingBluetooth = false
         phase = next ?? .running(step)
         sleep.hold()
         let previous = work
@@ -561,12 +823,14 @@ import Observation
 
     #if DEBUG
     /// Shows a state without a card, a library or files.
-    func show(_ phase: DownloadPhase, items: [DownloadItem]? = nil, current: DownloadItem.ID? = nil, isCancelling: Bool = false) {
+    func show(_ phase: DownloadPhase, items: [DownloadItem]? = nil, current: DownloadItem.ID? = nil, isCancelling: Bool = false,
+              isOverWiFi: Bool = false) {
         isDemo = true
         if let items {
             self.items = items
             self.current = current
         }
+        self.isOverWiFi = isOverWiFi
         isCancellingCurrent = isCancelling
         self.phase = phase
     }

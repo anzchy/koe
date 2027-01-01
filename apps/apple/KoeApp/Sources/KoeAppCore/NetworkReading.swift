@@ -233,10 +233,11 @@ struct SwitchJudgement: Equatable, Sendable {
         }
     }
 
-    /// The gateway was there before, and may only not have been read yet.
+    /// The gateway from before is not there. It may only not have been read yet, or what was
+    /// read may be left over from the card.
     private static func lacksGateway(_ before: OriginalWiFi, _ now: WiFiReading) -> Bool {
-        guard now.isJoined, now.gateways.isEmpty, let reading = before.reading else { return false }
-        return !reading.gateways.isEmpty
+        guard now.isJoined, let reading = before.reading else { return false }
+        return !reading.gateways.isEmpty && now.gateways.isDisjoint(with: reading.gateways)
     }
 
     private static func left(_ before: OriginalWiFi, _ place: WiFiPlace) -> SwitchAnswer {

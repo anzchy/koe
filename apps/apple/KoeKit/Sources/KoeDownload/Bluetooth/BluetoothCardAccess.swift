@@ -231,6 +231,20 @@ public actor BluetoothCardAccess {
         return CardDownloadReview(access: self, authorization: authorization)
     }
 
+    /// Returns the card's hotspot for one Wi-Fi transfer under this authorization. Nothing is
+    /// sent until its controller opens, so the list can still be checked before. From then on
+    /// it holds the card's only connection: call `end()` before the list is read again.
+    /// Call it after `makeDownloadSource(_:)`, once for every opening.
+    public func makeHotspot(_ authorization: CardDownloadAuthorization, timing: HotspotTiming = HotspotTiming()) throws -> CardHotspotConnection {
+        try validate(authorization, session: authorization.snapshot.session)
+        return CardHotspotConnection(access: self, authorization: authorization, timing: timing)
+    }
+    // Refuses an ended authorization and a changed list before anything is connected.
+    func acquireHotspot(_ authorization: CardDownloadAuthorization) async throws -> CardDownloadLease {
+        try validate(authorization, session: authorization.snapshot.session)
+        return try await acquire(authorization, attempt: nil, observer: nil)
+    }
+
     /// Lists the card again. Under a download authorization every request uses a new,
     /// re-authenticated connection; a complete list that changed stops further downloads.
     public func snapshot() async throws -> ListSnapshot { try await snapshot(observer: nil) }

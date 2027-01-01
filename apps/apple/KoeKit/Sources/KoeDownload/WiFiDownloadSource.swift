@@ -85,12 +85,12 @@ public actor WiFiDownloadSource: DownloadSource {
     }
 
     // Full existing selection check against a fresh list. Replaces any earlier
-    // approval, refuses a hotspot that belongs to another card, and counts only if
-    // it finished before the hotspot was first used.
+    // approval, refuses a hotspot of another card or of another connection to the same
+    // card, and counts only if it finished before the hotspot was first used.
     public func approve(_ requests: [DownloadRequest]) async -> DownloadVerification {
         let id = UUID(), started = ContinuousClock.now
         latestCheck = id; approval = nil
-        guard requests.allSatisfy({ $0.session.identity == hotspotSession.identity && $0.session.firmware == hotspotSession.firmware }) else { return .changed }
+        guard requests.allSatisfy({ $0.session == hotspotSession }) else { return .changed }
         let result = await verifier.check(requests)
         guard case .unchanged = result else { return result }
         guard await hotspot.isUnused, latestCheck == id else { return .unknown }

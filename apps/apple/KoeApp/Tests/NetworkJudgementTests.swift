@@ -85,6 +85,26 @@ import Testing
 
     // MARK: What follows from it
 
+    // The card's address can stay for a while after its hotspot closed.
+    @Test func otherGatewayInASimilarRangeIsNotFinal() {
+        let before = OriginalWiFi(.joined("192.168.0.20", gateway: "192.168.0.254"))
+        #expect(!SwitchJudgement(before, now: .similarHome).isFinal)
+        #expect(SwitchJudgement(OriginalWiFi(.similarHome), now: .similarHome).isFinal)
+    }
+
+    // macOS cuts the zeros at the end off a mask. The bytes are length, family, port, mask.
+    @Test func shortenedMaskIsReadAsItIs() {
+        let all: [UInt8] = [255, 255, 255, 255]
+        let expected = ["0.0.0.0", "255.0.0.0", "255.255.0.0", "255.255.255.0", "255.255.255.255"]
+        for (length, text) in expected.enumerated() {
+            let given: [UInt8] = [UInt8(4 + length), 0, 0, 0] + all.prefix(length)
+            #expect(SystemNetworkReader.mask(given) == IPv4(text))
+        }
+        #expect(SystemNetworkReader.mask([]) == IPv4("0.0.0.0"))
+        let whole: [UInt8] = [16, 2, 0, 0, 255, 255, 240, 0, 9, 9, 9, 9, 9, 9, 9, 9]
+        #expect(SystemNetworkReader.mask(whole) == IPv4("255.255.240.0"))
+    }
+
     @Test func leavingTheCardIsNotGuessed() {
         let home = OriginalWiFi(.home)
         for left in [WiFiReading.home, .office, .off, .notJoined, .missing] {

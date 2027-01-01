@@ -36,6 +36,19 @@ import Testing
         #expect(report(.unknown, hotspot: nil).manualSteps.first?.contains("录音卡") == true)
     }
 
+    // #95: only a real reply names the card.
+    @Test func onlyAConfirmedReplyIsCalledTheCard() {
+        #expect(SwitchPhase.connected.title == "可能已连上")
+        #expect(SwitchPhase.confirmed.title == "已确认是录音卡")
+        #expect(SwitchPhase.connected.note.contains("才能确认"))
+        #expect(JoinStatus.localNetworkDenied.text.contains("允许后重试"))
+    }
+
+    @Test func expiredCheckIsNotCalledAnInterruption() {
+        #expect(SwitchEnding.expired.title.contains("过期") && SwitchEnding.expired.note?.contains("重新核对") == true)
+        #expect(SwitchEnding.expired.title != SwitchEnding.hotspotLost.title && SwitchEnding.hotspotLost.note != nil)
+    }
+
     @Test func quitNoticePromisesOnlyWhatHappens() {
         #expect(QuitNotice.stopsAndCloses.text.contains("请录音卡关闭热点"))
         #expect(QuitNotice.closesAgain.text.contains("再请") && QuitNotice.closesAgain.text.contains("不一定"))
@@ -48,7 +61,8 @@ import Testing
     @Test func wordsDoNotClaimMoreThanIsKnown() {
         #expect(OriginalNetwork.noAddress.text.contains("无法判断") && OriginalNetwork.noAddress.text.contains("IPv4"))
         #expect(SwitchEnding.notOpened.title.contains("没能确认")) // the card may just not have answered
-        #expect(!JoinStatus.unreachable.text.contains("正在重试")) // not when the user has to ask
+        for status in JoinStatus.allCases { #expect(!status.text.contains("正在重试")) } // not when the user has to ask
+        #expect(!SwitchPhase.connected.note.contains("热点上的")) // the port may be another device's
         #expect(!SwitchPhase.joining(.waiting).note.contains("自动"))
     }
 
