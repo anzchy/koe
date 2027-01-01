@@ -11,7 +11,7 @@ private final class RetentionC2InspectionHits: @unchecked Sendable {
 }
 private enum RetentionC2Abort: Error { case inspection }
 
-@Suite struct RetentionC2IntegrationTests {
+@Suite(.storeExecutor) struct RetentionC2IntegrationTests {
     private func identity(_ fixture: C5RetentionFixture) throws -> [String: Any] {
         try #require(JSONSerialization.jsonObject(with: Data(contentsOf: LibraryLayout(root: fixture.root).identityLocation)) as? [String: Any])
     }

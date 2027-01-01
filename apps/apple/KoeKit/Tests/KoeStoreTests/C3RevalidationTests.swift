@@ -81,7 +81,7 @@ private func c3RevalidationDownload(_ fixture: C1Fixture, library: KoeLibrary) a
     } catch { await queue.shutdown(); throw error }
 }
 
-@Suite struct C3RevalidationTests {
+@Suite(.storeExecutor) struct C3RevalidationTests {
     @Test(arguments: [false, true])
     func confirmedBadCopiesStayExplicitRatherThanEmpty(_ damaged: Bool) async throws {
         let fixture = try C1Fixture(), library = try await KoeLibrary.open(.createNew(fixture.root))

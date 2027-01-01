@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import KoeStore
 
-@Suite struct KoeStoreContractTests {
+@Suite(.storeExecutor) struct KoeStoreContractTests {
     @Test func stableIDsRoundTripAndMetadataDoesNotAllocateAnIdentity() throws {
         let id = RecordingID(), operation = OperationID(), attempt = AttemptID()
         let source = RecordingSource(id: SourceID(), verifiedSerial: "SYNTHETIC-C1-ALPHA", originalName: "synthetic-entry",

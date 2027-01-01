@@ -11,7 +11,7 @@ private final class InspectionScopeObservation: @unchecked Sendable {
     func count() -> Int { lock.lock(); defer { lock.unlock() }; return values.count }
 }
 
-@Suite struct LibraryInspectionScopeSeamTests {
+@Suite(.storeExecutor) struct LibraryInspectionScopeSeamTests {
     @Test func inspectionAudioUseBoundaryRequiresReleaseLockThenAbortsBeforeUnsafeAccess() async throws {
         let fixture = try C1Fixture(), observations = InspectionScopeObservation()
         let hooks = LibraryIdentityTestHooks(inspection: { available in

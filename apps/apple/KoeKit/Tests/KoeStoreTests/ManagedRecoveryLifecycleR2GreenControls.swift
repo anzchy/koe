@@ -39,7 +39,7 @@ private func greenLifecycleSignal(_ stream: AsyncStream<Void>) async throws {
     }
 }
 
-@Suite struct ManagedRecoveryLifecycleR2GreenControls {
+@Suite(.storeExecutor) struct ManagedRecoveryLifecycleR2GreenControls {
     @Test func WholeBatchCancellationDoesNotRestoreWaitingAuthorizationAfterLocalReviewAndReleasesTerminalCapabilities() async throws {
         let fixture = try await PR46Fixture.make(), base = fixture.policy(), source = fixture.source()
         let directory = GreenLifecycleDirectory(), settled = AsyncStream<Void>.makeStream()
