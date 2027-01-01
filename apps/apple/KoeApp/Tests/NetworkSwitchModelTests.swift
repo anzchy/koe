@@ -166,7 +166,8 @@ import Testing
     }
 
     @Test func loginIsNotBlamedForOtherFailures() async {
-        for hotspot in [{ $0.hotspot(refusal: StubHotspot.Refused()) }, { $0.hotspot(answers: [.over(.expired)]) }]
+        for hotspot in [{ $0.hotspot(refusal: StubHotspot.Refused()) }, { $0.hotspot(answers: [.over(.expired)]) },
+                        { $0.hotspot(answers: [.over(.hotspotLost)]) }]
             as [@MainActor (SwitchFixture) -> StubHotspot] {
             let fixture = SwitchFixture()
             await fixture.run(hotspot(fixture))

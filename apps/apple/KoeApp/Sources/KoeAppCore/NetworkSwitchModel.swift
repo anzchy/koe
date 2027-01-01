@@ -133,10 +133,11 @@ import Observation
     }
 
     /// Whether the switch failed in a way that a wrong name or password would explain: the
-    /// hotspot was on, and the Mac never reached the card. koe does not see why.
+    /// hotspot was on, and the Mac did not reach the card until time was up or the user gave
+    /// up. koe does not see why. Every other ending has a cause of its own.
     public var mayLoginBeWrong: Bool {
         guard case .finished(let report) = phase, let unreached else { return false }
-        return report.ending != .expired && login.isLoaded(for: unreached)
+        return (report.ending == .notJoined || report.ending == .cancelled) && login.isLoaded(for: unreached)
     }
 
     /// Whether `login` is that of the connected card.

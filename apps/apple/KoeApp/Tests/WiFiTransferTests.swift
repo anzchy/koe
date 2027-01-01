@@ -328,6 +328,7 @@ import Testing
         #expect(await fixture.isOver())
         #expect(fixture.report?.ending == .hotspotLost && fixture.downloads.phase == .paused(.hotspotLost))
         #expect(fixture.report?.hotspot == (losesBluetooth ? .unknown : .closed))
+        #expect(!fixture.network.mayLoginBeWrong) // the cause is known
         #expect(fixture.server.connectionCount == 0 && fixture.base.results == [.waiting])
         await fixture.close()
     }
