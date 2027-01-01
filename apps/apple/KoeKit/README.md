@@ -54,6 +54,19 @@ the stubs are synthetic descriptors; no recording files are opened.
 - KoeKit never joins a network and contains no hotspot name, secret or address; the
   protocol port is a constant. The caller supplies a literal local `WiFiEndpoint`; its value is redacted when printed.
 
+## What the App uses
+
+- `KoeLibrary.recordings()` lists registered recordings. Title, time and size are
+  database facts; `fileState` is a separate metadata-only check (`present`, `missing`,
+  `pendingReview`). `present` does not mean that the content was verified.
+- `TaskJournalStore.batches(unfinishedOnly:)` lists stored batches with item counts;
+  `history(for:)` has the details. Neither claims the task runtime or writes.
+- `BluetoothCardAccess` (KoeDownload) connects, lists the card and makes a
+  `DownloadSource` for a `CardDownloadAuthorization`. KoeProbe uses the same code.
+
+`@_spi(CardAccess)` marks what KoeProbe needs for timing and tests. It is not part of
+the App interface; App code must not import it.
+
 ## Verification from the repository root
 
 ```sh
