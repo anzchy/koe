@@ -78,3 +78,32 @@ public struct DownloadPublicationProbe: Sendable {
         await asynchronous?(phase, context)
     }
 }
+
+/// Current-process terminal custody only; not Codable, not a transport grant.
+/// Only Queue can construct it after all publication/close/write owners retire.
+public struct DownloadTerminalRetryContext: Sendable {
+    public let runtimeItemID: UUID
+    public let attemptID: UUID
+    public let processEpoch: UUID
+    public let journalSequence: UInt64
+    public let operationID: UUID?
+    public let c2Began: Bool
+    public let preparedComplete: Bool
+    public let physicalSaved: Bool
+    public let receivedBytes: UInt64
+    public let targetBytes: UInt64
+    public let journalConfirmed: Bool
+}
+
+/// Only an irreversibly sealed Queue constructs this value. It contains no
+/// capability, clock origin or caller-supplied quiescence boolean.
+public struct DownloadQueueRetirement: Sendable {
+    public let identity: UUID
+    public let runtimeItems: [UUID]
+    public let terminalAttempts: [DownloadTerminalRetryContext]
+}
+/// Transparent wrappers must forward this to the ACTUAL durable adapter.
+/// Omitting the notification deliberately leaves its canonical activity pinned.
+public protocol DownloadLifecycleRetirementReceiving: AnyObject, Sendable {
+    func retireQueue(_ proof: DownloadQueueRetirement) async throws
+}

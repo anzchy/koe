@@ -21,6 +21,7 @@ private enum HarnessFailure: Error { case invalidFixture }
 
 // SwiftPM treats main.swift as the executable entry. Top-level await avoids
 // combining an @main attribute with that implicit entry point.
+if let code = await C6ControlledSpaceHarness.run(Array(CommandLine.arguments.dropFirst())) { exit(code) }
 await RetentionProcessHarness.main()
 
 private struct RetentionProcessHarness {

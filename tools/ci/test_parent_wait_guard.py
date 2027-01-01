@@ -106,6 +106,23 @@ def check_sources(sources):
 
 # StoreTestExecutor's idle wait runs only on the plain threads it owns.
 REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/StoreTestExecutor.swift::take::0bd35fd3942b5167c0313989e119af89390abff376ffbbd5de7e8fcfb5cf57df'] = 'dedicated test executor thread waiting for its next job'
+# C6 child-process helpers: the whole launch-and-wait is one StoreTestBlocking job.
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C6CleanupKillSupport.swift::child::57ffb13184e433db107a5517e87b4592dbfa9ad864dcb0f0ee2fe01ef0b197a1'] = 'runs on a StoreTestBlocking operation-queue thread in the test process; its availableData read runs on the FileHandle readability callback queue'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C6HarnessSafetyTests.swift::harnessOnWorker::8ac0ac1fbe5731321378f545ecc55dbdcf3aab0d23fd0e9659236804dc66539f'] = 'runs on a StoreTestBlocking operation-queue thread in the test process; waits up to 20 s for the helper, then reads the pipes of the exited helper'
+# C4 and runtime-custody drivers: every parent wait is off the cooperative pool
+# and the test executor. Each driver's queue runs one launch or wait at a time.
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ColdAuthorizationProcessSupport.swift::run::5878caf9fa368d04bcd38014aabe132b526e8a1292ba1d5097b0ef2d4b19304c'] = 'async caller only suspends; its blocking call runs on private serial queue koe.c4.cold-child'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ColdAuthorizationProcessSupport.swift::runBlocking::05e5bc30a08f4b9cdf8aac863ca3bb474d7d18f881ff85808b9269c4901f0d4d'] = 'parent waits on private serial queue koe.c4.cold-child; only run calls it; 30 s then 5 s reap limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ProcessRecoverySupport.swift::killAndReap::6ee347c9d48bdff7c710d10614d4ab50e87d4500781080a274a128f1d206535a'] = 'parent waits on private serial queue koe.c4.process-parent for its own killed child; 5 s limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ProcessRecoverySupport.swift::start::1ee0bf81bd21e8aa4061c99503ea64a0648680190cf930e7edda327b078d5140'] = 'launches its child on private serial queue koe.c4.process-parent; does not wait itself'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ProcessRecoverySupport.swift::produceBlocking::bf3a456f371a17a81d50819d414a9b14d02acd230405a1c6163121df5bfc15f3'] = 'parent waits on private serial queue koe.c4.process-parent in 20 ms steps; only produceAndKill calls it; 30 s limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ProcessRecoverySupport.swift::run::b2953bbb249316cf6975566cfd9db2483d07c24237fb4970cfa47ac273b22984'] = 'async caller only suspends; its blocking call runs on private serial queue koe.c4.process-parent'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4ProcessRecoverySupport.swift::runBlocking::aa5e4dc1196fd46fcf5f9db2bd1a53abe85e39c31b1f81cbea4057cee972e38a'] = 'parent waits on private serial queue koe.c4.process-parent; only run calls it; 30 s limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/C4TaskJournalHistorySupport.swift::init::28a66006913d6eb50b192f641c4de0a3196d2bebd9a8a6221e8ee215495ee6de'] = 'body of c4ReadInSQLiteProcess (the scanner names it init): parent waits on a StoreTestBlocking worker, or on private serial queue koe.c4.process-parent when called by oracle'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/LibraryRuntimeCustodyTestSupport.swift::start::4f27879cb6753d96575bb4af5cd1ee41c65edd6c438e6634c01af3670f48c7b0'] = 'launches its child on private serial queue koe.runtime-custody-test-parent; availableData runs in the pipe readability callback on a Foundation queue'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/LibraryRuntimeCustodyTestSupport.swift::stop::58a6209fcb23ae9dc8e908f27230647d57465a89264636f8c4a918cc54710959'] = 'parent waits on private serial queue koe.runtime-custody-test-parent for its own killed child; 5 s limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/LibraryRuntimeCustodyTestSupport.swift::hold::1af91518c1d74839b4e332d55fe403790eebfdd689f97e543587ae4216dd29b0'] = 'parent waits on private serial queue koe.runtime-custody-test-parent through work for child readiness; 30 s limit'
+REVIEWED['apps/apple/KoeKit/Tests/KoeStoreTests/LibraryRuntimeCustodyTestSupport.swift::reserve::17e05d5c076b53c3cee792022553cd52540428a5028a245a8e5027efa6fa2824'] = 'parent waits on private serial queue koe.runtime-custody-test-parent through work for child exit; 30 s limit'
 
 
 def check_repo(repo):
