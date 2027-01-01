@@ -303,7 +303,14 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal, DownloadLifec
         resolving = true
         defer { resolving = false }
         for (id, pending) in Array(unresolved) {
-            guard let checkpoint = pending.checkpoint else { throw StoreIssue.writerBusy }
+            guard let checkpoint = pending.checkpoint else {
+                // approve() writes this whole batch in one transaction, so one
+                // validated read settles it: all there or never written.
+                _ = try await store.history(for: batchID)
+                try await store.completeCall(pending.call, owner)
+                unresolved.removeValue(forKey: id)
+                continue
+            }
             if let failedColdBinding, let reference = coldReference {
                 let history = try await store.history(for: batchID)
                 guard let item = history?.items.first(where: { $0.id == failedColdBinding.itemID }) else { throw StoreIssue.operationConflict }
@@ -319,24 +326,51 @@ public actor TaskJournalDownloadJournal: DownloadLifecycleJournal, DownloadLifec
                 }
                 self.failedColdBinding = nil; failedColdCheckpoint = nil
             } else {
-                guard let entry = entries[checkpoint.itemID] else { throw StoreIssue.writerBusy }
-                do {
-                    try await verifyDurableEcho(checkpoint, binding: entry.binding)
-                    var confirmed = entry; confirmed.last = checkpoint
-                    entries[checkpoint.itemID] = confirmed
-                } catch {
-                    let history = try await store.history(for: batchID)
-                    guard let item = history?.items.first(where: { $0.id == entry.binding.itemID }),
-                          item.currentAttemptID == entry.binding.attemptID,
-                          let last = item.attempts.last?.checkpoints.last,
-                          last.sequence == checkpoint.sequence,
-                          last.phase == (pending.previous?.phase ?? .waiting),
-                          last.effectiveBytes == (pending.previous?.effectiveBytes ?? 0) else { throw StoreIssue.writerBusy }
+                if entries[checkpoint.itemID] == nil { try await reviewUnacknowledgedStart(checkpoint) }
+                // Still no entry: history proved that the attempt was never written.
+                if let entry = entries[checkpoint.itemID] {
+                    do {
+                        try await verifyDurableEcho(checkpoint, binding: entry.binding)
+                        var confirmed = entry; confirmed.last = checkpoint
+                        entries[checkpoint.itemID] = confirmed
+                    } catch {
+                        let history = try await store.history(for: batchID)
+                        guard let item = history?.items.first(where: { $0.id == entry.binding.itemID }),
+                              item.currentAttemptID == entry.binding.attemptID,
+                              let last = item.attempts.last?.checkpoints.last,
+                              last.sequence == checkpoint.sequence,
+                              last.phase == (pending.previous?.phase ?? .waiting),
+                              last.effectiveBytes == (pending.previous?.effectiveBytes ?? 0) else { throw StoreIssue.writerBusy }
+                    }
                 }
             }
             try await store.completeCall(pending.call, owner)
             unresolved.removeValue(forKey: id)
         }
+    }
+
+    // A first or warm-retry start failed before its binding was returned. Adopt
+    // the attempt if history holds it; return without one only if history shows
+    // the item exactly as it was before. Anything else stays unknown and busy.
+    private func reviewUnacknowledgedStart(_ checkpoint: DownloadLifecycleCheckpoint) async throws {
+        let history = try await store.history(for: batchID), attempt = AttemptID(checkpoint.attemptID)
+        guard let approved = approvals?[checkpoint.itemID],
+              let item = history?.items.first(where: { $0.id == approved.item.id }),
+              item.source == approved.item.source else { throw StoreIssue.writerBusy }
+        if item.currentAttemptID == attempt {
+            guard item.attempts.last?.processEpoch == checkpoint.processEpoch else { throw StoreIssue.writerBusy }
+            entries[checkpoint.itemID] = Entry(binding: TaskJournalAttemptBinding(batchID: batchID, itemID: item.id,
+                attemptID: attempt, runtimeItemID: checkpoint.itemID, processEpoch: checkpoint.processEpoch,
+                targetBytes: checkpoint.targetBytes), last: nil)
+            retryContexts.removeValue(forKey: checkpoint.itemID)
+            return
+        }
+        guard !item.attempts.contains(where: { $0.id == attempt }) else { throw StoreIssue.writerBusy }
+        if let previous = retryContexts[checkpoint.itemID] {
+            guard let last = item.attempts.last, last.id.rawValue == previous.attemptID,
+                  last.processEpoch == previous.processEpoch, last.operationID?.rawValue == previous.operationID,
+                  last.checkpoints.last?.sequence == previous.journalSequence + 1 else { throw StoreIssue.writerBusy }
+        } else { guard item.attempts.isEmpty else { throw StoreIssue.writerBusy } }
     }
 
     public func retireQueue(_ proof: DownloadQueueRetirement) async throws {
