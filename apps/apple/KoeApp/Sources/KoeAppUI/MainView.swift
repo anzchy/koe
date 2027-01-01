@@ -4,6 +4,7 @@ import SwiftUI
 struct MainView: View {
     let model: AppModel
     let card: CardModel
+    let network: NetworkSwitchModel
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
@@ -33,6 +34,7 @@ struct MainView: View {
         .navigationSubtitle(model.isDemo ? "演示模式 · 模拟数据" : "")
         .tint(KoeTokens.Palette.accent.color)
         .sheet(item: $library.renaming) { TitleEditor(library: library, recording: $0) }
+        .sheet(isPresented: isSwitching) { NetworkSwitchSheet(network: network) }
         .alert(library.notice ?? "", isPresented: hasNotice) {}
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             library.dayChanged()
@@ -41,7 +43,11 @@ struct MainView: View {
         .background(PlaybackKeyMonitor(player: model.player))
         .task { if model.takeSettingsRequest() { openSettings() } }
         .task { await library.load() }
+        .task { network.load() }
     }
+
+    // The model alone decides when the sheet goes away.
+    private var isSwitching: Binding<Bool> { Binding { network.isPresented } set: { _ in } }
 
     private var hasNotice: Binding<Bool> {
         Binding { model.library.notice != nil } set: { if !$0 { model.library.notice = nil } }

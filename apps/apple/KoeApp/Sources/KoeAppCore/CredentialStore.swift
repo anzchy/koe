@@ -6,6 +6,8 @@ public enum CredentialKind: String, Sendable {
     case cardKey = "card-key"
     /// One for the App.
     case transport
+    /// Name and password of the card's hotspot. One for each card, like its key.
+    case hotspot = "card-hotspot"
 }
 
 /// Holds the App's secrets. Writing replaces the earlier value, and a failed

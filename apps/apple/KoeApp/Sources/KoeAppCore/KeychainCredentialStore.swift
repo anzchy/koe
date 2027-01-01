@@ -93,6 +93,7 @@ private extension CredentialKind {
         switch self {
         case .cardKey: "koe 录音卡密钥"
         case .transport: "koe 传输层配置"
+        case .hotspot: "koe 录音卡热点"
         }
     }
 }

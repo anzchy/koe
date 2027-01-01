@@ -5,15 +5,17 @@ import SwiftUI
 public struct KoeScenes: Scene {
     private let model: AppModel
     private let card: CardModel
+    private let network: NetworkSwitchModel
 
-    public init(model: AppModel, card: CardModel) {
+    public init(model: AppModel, card: CardModel, network: NetworkSwitchModel) {
         self.model = model
         self.card = card
+        self.network = network
     }
 
     public var body: some Scene {
         Window("koe", id: "main") {
-            MainView(model: model, card: card)
+            MainView(model: model, card: card, network: network)
         }
         .defaultSize(width: KoeTokens.Size.windowWidth, height: KoeTokens.Size.windowHeight)
         .windowResizability(.contentMinSize)
@@ -24,6 +26,7 @@ public struct KoeScenes: Scene {
             CommandMenu("前往") {
                 Button("全部录音", action: model.showLibrary).keyboardShortcut("1")
                 Button("录音卡", action: model.connectCard).keyboardShortcut("2")
+                Button("未结束的网络切换", action: network.show).disabled(network.phase == .idle || network.isPresented)
             }
         }
         Settings {
