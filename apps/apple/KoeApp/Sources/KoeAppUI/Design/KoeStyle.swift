@@ -23,6 +23,7 @@ enum KoeFont {
     static let body = Font.body
     static let listTitle = Font.system(size: KoeTokens.FontSize.listTitle, weight: .medium)
     static let listSubtitle = Font.system(size: KoeTokens.FontSize.listSubtitle).monospacedDigit()
+    static let timestamp = Font.system(size: KoeTokens.FontSize.timestamp).monospacedDigit()
     static let symbol = Font.system(size: KoeTokens.FontSize.symbol)
     static let badgeSymbol = Font.system(size: KoeTokens.Size.badgeList * KoeTokens.Size.badgeSymbolRatio)
 }
