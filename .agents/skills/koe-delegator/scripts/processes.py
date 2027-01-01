@@ -10,6 +10,8 @@ import subprocess
 import time
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+LOOK_EVERY = 1  # Seconds between two looks at the descendants of a running command.
+PS_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
 
 def interrupted(number, _frame=None):
@@ -62,7 +64,8 @@ class Family:
     def running(self):
         table = processes()
         alive = {pid for pid, born in self.known.items() if pid in table and table[pid][2] == born}
-        group = {pid for pid, row in table.items() if row[1] == self.leader}
+        # Once empty, the group is over; its number may come back for someone else.
+        group = {pid for pid, row in table.items() if row[1] == self.leader} if self.in_group else set()
         alive |= group
         self.in_group = bool(group)
         while True:
@@ -74,27 +77,49 @@ class Family:
         return sorted(alive)
 
 
+def watch(process, family, limit=None):
+    """Wait for the command and note its descendants meanwhile: once a parent has ended, a child
+    in another group can no longer be traced. Raises TimeoutExpired after `limit` seconds."""
+    ends = None if limit is None else time.monotonic() + limit
+    while True:
+        with contextlib.suppress(*PS_ERRORS):
+            family.running()
+        try:
+            return process.wait(LOOK_EVERY if ends is None else max(0, min(LOOK_EVERY, ends - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if ends is not None and time.monotonic() >= ends:
+                raise
+
+
+def settle(family, limit, received=()):
+    """Give what an ended command left behind time to end by itself. A stop signal ends the wait."""
+    ends = time.monotonic() + limit
+    while time.monotonic() < ends and not received:
+        with contextlib.suppress(*PS_ERRORS):
+            if not family.running():
+                return
+        time.sleep(0.1)
+
+
 def signal_group(group, number):
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(group, number)
 
 
-def stop_command(process, grace):
+def stop_command(process, grace, family):
     """TERM first, so that the command can undo its own changes; KILL after `grace` seconds.
 
-    `process` must lead its own group. Returns "" when everything ended and the command did
-    its own cleanup, otherwise what a person has to look at."""
-    family, left = Family(process.pid), None
-    try:
+    `process` must lead its own group; `family` is what was noted about it. Returns "" when
+    everything ended and the command did its own cleanup, otherwise what a person has to look at."""
+    left = None
+    with contextlib.suppress(*PS_ERRORS):
         left = family.running()  # Before TERM: later the parents are gone and the tree is lost.
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
     if family.in_group:
         signal_group(process.pid, signal.SIGTERM)
     ends = time.monotonic() + grace
     while True:
         ended = process.poll() is not None
-        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        with contextlib.suppress(*PS_ERRORS):
             left = family.running()
             if ended and not left:
                 break
@@ -109,7 +134,7 @@ def stop_command(process, grace):
         time.sleep(0.2)
         try:
             left = family.running()
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except PS_ERRORS:
             left = None
     notes = []
     if killed:

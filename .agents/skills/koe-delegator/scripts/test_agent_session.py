@@ -193,6 +193,19 @@ class QueueTests(unittest.TestCase):
         s.audit(herdr.session(), self.items, report=lambda *_: None)
         self.assertEqual(len(herdr.prompts), 4)
 
+    def test_turn_that_ended_with_a_background_command_running_is_waited_for(self):
+        shown = "✻ Cooked for 11m 15s · done 2:47 AM · 1 shell still running\n" + EMPTY
+        herdr = FakeHerdr([("working", "x", None), *[("idle", shown, None)] * 40, ("working", "x", None), ("idle", EMPTY, self.write(0)),
+                           ("working", "x", None), ("idle", EMPTY, self.write(1))])
+        s.audit(herdr.session(), self.items, report=lambda *_: None)
+        self.assertEqual(len(herdr.prompts), 4)
+        # The line of an earlier turn says nothing about the last one.
+        herdr = FakeHerdr([("working", "x", None), ("idle", shown.replace(EMPTY, "✻ Cooked for 1m\n" + EMPTY), None)])
+        self.items = [(Path(str(a) + "2"), Path(str(b) + "2")) for a, b in self.items]
+        for brief, report in self.items:
+            brief.write_text("write %s and %s" % (report, s.END), encoding="utf-8")
+        self.stop("STOPPED_WITHOUT_END", herdr)
+
     def test_dialog_is_left_for_the_user(self):
         herdr = FakeHerdr([("working", "x", None), ("blocked", "Do you want to run it?", None)])
         self.stop("NEEDS_USER", herdr)

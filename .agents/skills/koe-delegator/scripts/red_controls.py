@@ -14,7 +14,10 @@ The file is a list, or {"controls": [...]}. One control:
   note               free text
 
 `run` changes files, so it accepts only a clean worktree with a detached HEAD.
-Exit: 0 all red, 1 some control is not red, 2 bad file or worktree, 3 baseline failed."""
+A test run that reaches its limit is stopped. If something of it still runs after that, the file
+is restored and the whole run ends with PROCESSES_LEFT: later results could not be trusted.
+Exit: 0 all red, 1 some control is not red, 2 bad file or worktree, 3 baseline failed,
+4 processes left."""
 import argparse
 import json
 import os
@@ -25,12 +28,16 @@ import subprocess
 import sys
 import time
 
-from processes import catch_stop_signals, held_signals, interrupted, stop_command
+from processes import Family, catch_stop_signals, held_signals, interrupted, stop_command, watch
 
 APPS = "apps/apple"
 FIELDS = {"id", "file", "old", "new", "count", "edits", "package", "filter", "command", "must_fail", "note"}
 GRACE = 10
 STRICT = ["-Xswiftc", "-swift-version", "-Xswiftc", "6", "-Xswiftc", "-strict-concurrency=complete"]
+
+
+class ProcessesLeft(Exception):
+    """A test run was stopped, but not everything it started has ended."""
 
 
 def git(root, *args):
@@ -234,24 +241,36 @@ def arguments(package, command, pattern):
 
 
 def invoke(argv, cwd, log, timeout):
-    """Return the exit code, or None when the limit was reached. Never leaves the command running."""
+    """Return the exit code, or None when the limit was reached and everything was stopped.
+
+    Raises ProcessesLeft when something still runs after the limit."""
+    left = ""
     with open(log, "wb") as stream:
-        process = None
+        process = code = family = None
         try:
             with held_signals() as received:
                 process = subprocess.Popen(argv, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+                family = Family(process.pid)
             if received:
                 interrupted(received[0])
-            return process.wait(timeout)
+            code = watch(process, family, timeout)
+            return code
         except subprocess.TimeoutExpired:
-            return None
+            pass
         finally:
-            if process is not None and process.poll() is None:
-                with held_signals():
+            if process is not None and code is None:
+                with held_signals() as received:
                     # The tests have nothing to undo here, so only what still runs matters.
-                    left = stop_command(process, GRACE)
-                    if "still running" in left or "listed" in left:
+                    left = stop_command(process, GRACE, family)
+                    left = left if "still running" in left or "listed" in left else ""
+                    if left:
                         print("PROCESSES_LEFT " + left, file=sys.stderr, flush=True)
+    # Only after the limit: an interrupted run has left through its exception.
+    if received:
+        interrupted(received[0])
+    if left:
+        raise ProcessesLeft(left)
+    return None
 
 
 def observe(log, swift):
@@ -283,6 +302,8 @@ def not_started(code, log, before):
     `before` is the log of the passing baseline. Text that was already there is not a reason."""
     def new(pattern):
         return len(re.findall(pattern, log, re.M)) > len(re.findall(pattern, before, re.M))
+    if code < 0 or 128 < code < 160:  # A shell reports the signal of its command as 128 + number.
+        return "ENDED_BY_SIGNAL"
     if new(r"^\s*(?:SyntaxError|IndentationError|TabError)\b") or new(r"syntax error near|syntax error:"):
         return "BUILD_ERROR"
     if code in (126, 127) or new(r"can't open file|: No module named "):
@@ -325,8 +346,18 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
     def save():
         (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
+    def stop(name, rows, error):
+        rows.append(dict(id=name, status="PROCESSES_LEFT", detail=str(error)))
+        result["status"] = "PROCESSES_LEFT"
+        save()
+        report("PROCESSES_LEFT %s: %s. Nothing more was run" % (name, error))
+        return result
+
     for number, (argv, names, first) in enumerate(baselines(controls)):
-        code, seen, seconds = attempt("baseline%d" % number, argv, first)
+        try:
+            code, seen, seconds = attempt("baseline%d" % number, argv, first)
+        except ProcessesLeft as error:
+            return stop("baseline%d" % number, result["baseline"], error)
         absent = sorted(set(names) - seen["passed"]) if seen["named"] or is_swift(first) else []
         state = "PASS" if code == 0 and not absent and not seen["failed"] else (
             "TIMEOUT" if code is None else seen["broken"] if code and seen["broken"] else "FAILED" if code else "TESTS_NOT_RUN")
@@ -339,19 +370,23 @@ def execute(controls, root, out, timeout=1800, run=invoke, report=print):
         report("BASELINE_FAILED: no control was run")
         return result
     for control in controls:
-        before = {}
+        before, left = {}, None
         try:
             for edit in control["edits"]:
                 path = root / edit["file"]
                 before.setdefault(path, path.read_bytes())
                 path.write_bytes(path.read_bytes().replace(edit["old"].encode(), edit["new"].encode()))
             code, seen, seconds = attempt(control["id"], arguments(control["package"], control["command"], control["filter"]), control)
+        except ProcessesLeft as error:
+            left = error
         finally:
             with held_signals() as received:
                 for path, data in before.items():
                     path.write_bytes(data)
             if received:
                 interrupted(received[0])
+        if left is not None:
+            return stop(control["id"], result["controls"], left)
         if git(root, "status", "--porcelain", "--untracked-files=no") != untouched:
             raise ValueError("%s: the command changed tracked files" % control["id"])
         names = control["must_fail"]
@@ -409,7 +444,7 @@ def main():
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error)
         return 2
-    return dict(ALL_RED=0, NOT_ALL_RED=1).get(result["status"], 3)
+    return dict(ALL_RED=0, NOT_ALL_RED=1, PROCESSES_LEFT=4).get(result["status"], 3)
 
 
 if __name__ == "__main__":

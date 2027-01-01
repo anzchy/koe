@@ -9,8 +9,10 @@
 A second run queues and shows the holder. If the holder is gone the run stops and says so:
 its build may have left work behind, so a person decides.
 
-When a run is interrupted, the command gets TERM and time to undo its changes. The lock is
-given back only after everything it started has ended; otherwise it stays, with the reason."""
+When a run is interrupted, the command gets TERM and time to undo its changes. When the command
+fails, for example because a test reached its limit, what it left behind gets time to end, then
+its process group is stopped. Either way the lock is given back only after everything it started
+has ended; otherwise it stays, with the reason. After exit code 0 nothing is looked for."""
 import argparse
 import contextlib
 import fcntl
@@ -25,10 +27,12 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from dispatch import atomic
-from processes import catch_stop_signals, held_signals, interrupted, ps, stop_command
+from processes import Family, catch_stop_signals, held_signals, interrupted, ps, settle, stop_command, watch
 
 LOCK = "~/.koe/delegator/full-check.lock"
 GRACE = 60  # Longer than red_controls.py gives the tests it runs.
+SETTLE = 30  # For helpers of Xcode that outlive a failed command for a moment.
+LEFT_GRACE = 10  # Between TERM and KILL for what a failed command left in its group.
 
 
 class LockStop(Exception):
@@ -152,24 +156,31 @@ class Lock:
 
 def run_locked(lock, limit, argv, cwd, env=None):
     lock.acquire(limit)
-    process = code = None
+    process = code = family = None
     try:
         with held_signals() as received:
             process = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True)
+            family = Family(process.pid)
             lock.set_child(process.pid)
         if received:
             interrupted(received[0])
-        code = process.wait()
+        code = watch(process, family)
         return code
     finally:
         # Ctrl-C and TERM arrive here; the command must not outlive the lock.
-        with held_signals():
-            # A command ended by a signal may also have left its own children behind.
-            left = stop_command(process, GRACE) if process is not None and (code is None or code < 0) else ""
+        with held_signals() as received:
+            left = ""
+            if process is not None and code is None:
+                left = stop_command(process, GRACE, family)
+            elif process is not None and code:
+                settle(family, SETTLE, received)
+                left = stop_command(process, LEFT_GRACE, family)
             if left:
                 lock.keep(left)
             else:
                 lock.release()
+        if received and code is not None:
+            interrupted(received[0])
 
 
 def executed_tests(evidence):

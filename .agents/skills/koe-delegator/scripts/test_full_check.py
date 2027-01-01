@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import full_check as f
+import processes
 
 
 def plain_signals():
@@ -148,9 +149,10 @@ class InterruptedTests(unittest.TestCase):
             self.assertLess(time.monotonic(), ends, what)
             time.sleep(0.01)
 
-    def start(self, *argv, grace=None):
-        """full_check.py exec; `grace` shortens its patience."""
-        code = "import sys; sys.path.insert(0, %r); import full_check as f; f.GRACE = %r or f.GRACE; sys.exit(f.main())" % (str(self.tools), grace)
+    def start(self, *argv, grace=None, settle=None):
+        """full_check.py exec; `grace` and `settle` shorten its patience."""
+        code = ("import sys; sys.path.insert(0, %r); import full_check as f; f.GRACE = %r or f.GRACE; f.SETTLE = %r or f.SETTLE; f.LEFT_GRACE = 2; sys.exit(f.main())"
+                % (str(self.tools), grace, settle))
         tool = subprocess.Popen([sys.executable, "-B", "-c", code, "--lock", str(self.path), "exec", "--", *argv],
                                 cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=plain_signals)
         self.addCleanup(tool.stdout.close)
@@ -224,6 +226,99 @@ class InterruptedTests(unittest.TestCase):
         tool.wait(20)
         self.assertTrue(self.path.exists(), "the lock was given back")
         self.assertIn("could not undo its changes", json.loads(self.path.read_text())["note"])
+
+    def end_later(self, pid):
+        """A process the test itself had started, in case the tool leaves it running."""
+        self.addCleanup(lambda: self.running(pid) and os.kill(pid, signal.SIGKILL))
+
+    def check_past_its_limit(self, leaves):
+        """check.py with one check that starts a process and then hangs until the limit."""
+        hangs = self.script("hangs.py", leaves + "time.sleep(50)\n")
+        return [sys.executable, "-B", "-c", (
+            "import functools, sys; sys.path.insert(0, %r); import check\n"
+            "plan = dict(repo=%r, status='ready', apple='not_applicable', checks=[check.command('hangs', %r)])\n"
+            "result = check.real_run(plan, run=functools.partial(check.invoke, timeout=3))\n"
+            "assert result['checks'][0]['reason'] == 'check_execution_failed', result\n"
+            "sys.exit(0 if result['status'] == 'passed' else 1)\n") % (str(self.tools), str(self.root), hangs)]
+
+    def test_check_past_its_limit_is_ended_before_the_lock_is_given_back(self):
+        # Ends a second after TERM, so that a lock given back too early is seen.
+        slow = self.script("slow.py", "def end(*_):\n    time.sleep(1); sys.exit(1)\nsignal.signal(signal.SIGTERM, end)\nmark(os.getpid())\ntime.sleep(50)\n")
+        tool, left = self.start(*self.check_past_its_limit("subprocess.Popen(%r)\n" % slow), settle=0.5)
+        self.end_later(left)
+        self.until(lambda: not self.path.exists(), "the lock was not given back")
+        self.assertFalse(self.running(left), "the lock was given back first")
+        self.assertEqual(tool.wait(20), 1)
+
+    def test_check_past_its_limit_with_a_process_in_another_group_keeps_the_lock(self):
+        tool, left = self.start(*self.check_past_its_limit(
+            "mark(subprocess.Popen(['sleep', '50'], start_new_session=True).pid)\n"), settle=0.5)
+        self.end_later(left)
+        self.assertEqual(tool.wait(40), 1)
+        self.assertTrue(self.path.exists(), "the lock was given back")
+        self.assertIn(str(left), json.loads(self.path.read_text())["note"])
+        self.assertTrue(self.running(left), "a process outside the command's group was signalled")
+
+    def test_red_control_past_its_limit_ends_the_run_and_keeps_the_lock(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "code.py").write_text("V = 1\n")
+        hangs = self.script("hangs.py", "if 'V = 2' in pathlib.Path('code.py').read_text():\n"
+                            "    mark(subprocess.Popen(['sleep', '50'], start_new_session=True).pid)\n    time.sleep(50)\n"
+                            "sys.exit('V = 3' in pathlib.Path('code.py').read_text())\n")
+        for args in (["init", "-q"], ["config", "user.name", "t"], ["config", "user.email", "t@example.invalid"],
+                     ["config", "commit.gpgsign", "false"], ["add", "."], ["commit", "-qm", "base"], ["checkout", "-q", "--detach"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True)
+        spec = self.root / "controls.json"
+        spec.write_text(json.dumps([dict(id=name, file="code.py", old="V = 1", new=new, must_fail=True, command=" ".join(hangs))
+                                    for name, new in (("hangs", "V = 2"), ("next", "V = 3"))]))
+        code = "import sys; sys.path.insert(0, %r); import red_controls as r; r.GRACE = 0.5; sys.exit(r.main())" % str(self.tools)
+        tool, left = self.start(sys.executable, "-B", "-c", code, "run", str(spec), "--worktree", str(repo),
+                                "--out", str(self.root / "out"), "--timeout", "3", settle=0.5)
+        self.end_later(left)
+        self.assertEqual(tool.wait(40), 4)
+        self.assertTrue(self.path.exists(), "the lock was given back")
+        self.assertIn(str(left), json.loads(self.path.read_text())["note"])
+        self.assertEqual((repo / "code.py").read_text(), "V = 1\n")
+        result = json.loads((self.root / "out/result.json").read_text())
+        self.assertEqual((result["status"], [row["id"] for row in result["controls"]]), ("PROCESSES_LEFT", ["hangs"]))
+        self.assertIn(str(left), result["controls"][0]["detail"])
+        self.assertFalse((self.root / "out/next.log").exists(), "the next control was started")
+
+    def test_helper_that_ends_by_itself_after_a_failure_does_not_keep_the_lock(self):
+        helper = self.script("helper.py", "time.sleep(2)\npathlib.Path('finished').write_text('')\n")
+        tool, _ = self.start(*self.script("fails.py",
+            "subprocess.Popen(%r)\nsubprocess.Popen(%r, start_new_session=True)\nmark(os.getpid())\nsys.exit(7)\n" % (helper, ["sleep", "1"])))
+        self.assertEqual(tool.wait(20), 7)
+        self.assertTrue((self.root / "finished").exists(), "the helper was not waited for")
+        self.assertFalse(self.path.exists())
+
+    def test_successful_command_gives_the_lock_back_at_once(self):
+        tool, left = self.start(*self.script("fine.py", "mark(subprocess.Popen(['sleep', '50']).pid)\n"), settle=0.5)
+        self.end_later(left)
+        self.assertEqual(tool.wait(20), 0)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(self.running(left))
+
+    def test_signal_while_leftovers_are_awaited_is_not_lost(self):
+        tool, left = self.start(*self.script("fails.py", "mark(subprocess.Popen(['sleep', '50']).pid)\nsys.exit(7)\n"))
+        self.end_later(left)
+        command = json.loads(self.path.read_text())["child"]
+        self.until(lambda: not self.running(command), "the command did not end")
+        time.sleep(0.5)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
+        self.assertFalse(self.running(left))
+        self.assertFalse(self.path.exists())
+
+
+class FamilyTests(unittest.TestCase):
+    def test_number_of_an_ended_group_may_belong_to_someone_else(self):
+        tables = [{7: (1, 7, "a"), 8: (7, 8, "a")}, {8: (1, 8, "a")}, {8: (1, 8, "a"), 7: (1, 7, "later")}]
+        with mock.patch.object(processes, "processes", side_effect=tables):
+            family = processes.Family(7)
+            self.assertEqual([family.running() for _ in tables], [[7, 8], [8], [8]])
+        self.assertFalse(family.in_group, "the other group would be signalled")
 
 
 class BaselineTests(unittest.TestCase):

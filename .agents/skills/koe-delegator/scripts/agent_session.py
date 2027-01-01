@@ -65,6 +65,12 @@ def same_screen(before, now):
     return before is not None and re.sub(r"\d+", "", before) == re.sub(r"\d+", "", now)
 
 
+def work_goes_on(text):
+    """Claude can end a turn while its own background command runs; it continues by itself."""
+    ends = [line for line in text.splitlines() if line.lstrip().startswith("✻ ")]
+    return bool(ends) and re.search(r"\d+ shells? still running", ends[-1]) is not None and input_ready(text)
+
+
 def marker_line(text, marker):
     return any(re.fullmatch(r"\W*" + re.escape(marker) + r"\W*", line) for line in text.splitlines())
 
@@ -176,7 +182,7 @@ class Session:
                 if not seen_working and spent >= 60:
                     self.stop("NOT_STARTED", brief.name + ": do not send again before looking")
                 # An unknown dialog has no empty input box, so its text must not be needed here.
-                if spent > 120 and input_ready(text) or still >= STILL:
+                if not work_goes_on(text) and (spent > 120 and input_ready(text) or still >= STILL):
                     reason = "" if input_ready(text) else ": there is no empty input box; something may be waiting for an answer"
                     if quota_notices(text):
                         reason += ": a quota notice from before this task is on screen; it does not prove the cause"

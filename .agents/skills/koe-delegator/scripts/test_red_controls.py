@@ -186,7 +186,8 @@ class RunTests(RepoCase):
                  ("x.sh: line 3: syntax error near unexpected token `fi'\n", 2, "BUILD_ERROR"),
                  ("bash: x: command not found\n", 127, "NOT_STARTED"), ("bash: x: Permission denied\n", 126, "NOT_STARTED"),
                  ("python3: can't open file 'x.py'\n", 2, "NOT_STARTED"), ("python3: No module named x\n", 1, "NOT_STARTED"),
-                 ("checked: 1 is wrong\n", 1, "RED"))
+                 ("", -9, "ENDED_BY_SIGNAL"), ("bash: line 1: 7 Killed: 9\n", 137, "ENDED_BY_SIGNAL"),
+                 ("checked: 1 is wrong\n", 1, "RED"), ("checked: 1 is wrong\n", 255, "RED"))
         for number, (log, code, status) in enumerate(cases):
             with self.subTest(log):
                 self.out = self.out.with_name("plain%d" % number)
@@ -203,6 +204,40 @@ class RunTests(RepoCase):
         controls, problems = r.load([item], self.root)
         self.assertEqual(problems, [])
         self.assertEqual(r.execute(controls, self.root, self.out, report=lambda *_: None)["controls"][0]["status"], "BUILD_ERROR")
+
+    def test_plain_command_that_is_really_killed_is_not_red(self):
+        broken = "grep -q 'n >= 0' apps/apple/KoeKit/Sources/Guard.swift"
+        for name, command in (("itself", "if %s; then kill -9 $$; fi"), ("child", "if %s; then bash -c 'kill -9 $$'; exit $?; fi")):
+            with self.subTest(name):
+                controls, problems = r.load([self.item(package=None, command=command % broken, must_fail=True)], self.root)
+                self.assertEqual(problems, [])
+                result = r.execute(controls, self.root, self.out.with_name(name), report=lambda *_: None)
+                self.assertEqual((result["status"], result["controls"][0]["status"]), ("NOT_ALL_RED", "ENDED_BY_SIGNAL"))
+
+    def test_signal_while_a_test_past_its_limit_is_stopped_is_not_lost(self):
+        guard, mark = self.root / "apps/apple/KoeKit/Sources/Guard.swift", self.root.parent / "stopping"
+        # Writes the mark when the tool stops it, then ignores TERM for a while.
+        text = ("trap 'touch %s; sleep 2; exit 1' TERM; if grep -q 'n >= 0' apps/apple/KoeKit/Sources/Guard.swift; "
+                "then while true; do sleep 0.1; done; fi" % mark)
+        spec, out = self.root.parent / "controls.json", self.root.parent / "out"
+        spec.write_text(json.dumps([self.item(id=name, package=None, command=text, must_fail=True) for name in ("first", "second")]))
+        tool = subprocess.Popen([sys.executable, "-B", r.__file__, "run", str(spec), "--worktree", str(self.root),
+                                 "--out", str(out), "--timeout", "2"], stdout=subprocess.DEVNULL, preexec_fn=plain_signals)
+        self.addCleanup(lambda: tool.poll() is None and tool.kill())
+        ends = time.monotonic() + 20
+        while not mark.exists():
+            self.assertLess(time.monotonic(), ends, "the limit was not reached")
+            time.sleep(0.02)
+        tool.send_signal(signal.SIGTERM)
+        self.assertEqual(tool.wait(20), 128 + signal.SIGTERM)
+        self.assertEqual(guard.read_text(), GUARD)
+        self.assertFalse((out / "second.log").exists(), "the next control was started")
+
+    def test_processes_left_in_the_baseline_run_no_control(self):
+        def run(*_):
+            raise r.ProcessesLeft("still running: process 1")
+        result = r.execute(r.load([self.item()], self.root)[0], self.root, self.out, run=run, report=lambda *_: None)
+        self.assertEqual((result["status"], result["baseline"][0]["status"], result["controls"]), ("PROCESSES_LEFT", "PROCESSES_LEFT", []))
 
     def test_closing_the_terminal_or_stopping_it_restores_the_file(self):
         """Real processes: the tests must be gone and the file whole for each way to stop."""
