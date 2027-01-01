@@ -1063,6 +1063,21 @@ import Testing
         #expect(openings == 1) // the window may have been closed
         #expect(!quitter.applicationShouldTerminateAfterLastWindowClosed(.shared))
     }
+
+    /// The other tests give their own pause. This is the one the app uses: cancelled, it has to
+    /// end at once, every time.
+    @Test func realPauseEndsWhenItIsCancelled() async {
+        let pause = NetworkSwitchModel.realPause
+        for round in 0..<100 {
+            let waits = (0..<8).map { _ in Task { await pause(.seconds(3_600)) } }
+            if round % 2 == 0 { await Task.yield() }
+            for wait in waits { wait.cancel() }
+            for wait in waits { await wait.value }
+        }
+        let start = ContinuousClock.now
+        await pause(.milliseconds(20))
+        #expect(ContinuousClock.now - start >= .milliseconds(20))
+    }
 }
 
 /// How often something began that waits for the login.

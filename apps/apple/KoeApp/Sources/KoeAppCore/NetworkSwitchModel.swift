@@ -76,6 +76,9 @@ import Observation
         login.findLock = { [weak self] in self?.loginLock }
     }
 
+    /// How the app really waits.
+    static let realPause: Pause = { try? await Task.sleep(for: $0) }
+
     /// The real network and keychain, or simulated ones in demo mode. Touches neither yet.
     /// While `app` downloads, the hotspot's login cannot be replaced.
     public static func from(arguments: [String], app: AppModel) -> NetworkSwitchModel {
@@ -86,7 +89,7 @@ import Observation
         #if DEBUG
         if let demo = DemoSwitches.model(arguments: arguments, downloads: downloads) { return demo }
         #endif
-        let pause: Pause = { try? await Task.sleep(for: $0) }
+        let pause = realPause
         let login = HotspotLoginModel(store: KeychainCredentialStore(), pasteboard: SystemPasteboard(), pause: pause)
         return NetworkSwitchModel(reader: SystemNetworkReader(), marker: SwitchMarkerFile.standard, login: login, pause: pause,
                                   downloads: downloads)
