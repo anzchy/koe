@@ -38,7 +38,7 @@ enum MediaCommand: Equatable, Sendable { case play, pause, toggle, skip(TimeInte
             MPMediaItemPropertyTitle: "koe 录音",
             MPMediaItemPropertyPlaybackDuration: playing.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: playing.position,
-            MPNowPlayingInfoPropertyPlaybackRate: playing.isPlaying ? playing.rate : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: playing.isPlaying ? playing.rate : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: playing.rate,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]

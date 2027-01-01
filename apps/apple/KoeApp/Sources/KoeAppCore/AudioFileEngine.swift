@@ -74,10 +74,16 @@ actor AudioFileEngine: PlaybackEngine {
         guard let player, let last else { return .interrupted }
         if player.isPlaying {
             let position = player.currentTime
+            // At its end the system's player may keep saying that it plays (seen on macOS 27).
+            if position >= player.duration {
+                player.pause()
+                self.last = nil
+                return .ended
+            }
             self.last = (position, .now)
             return .at(position)
         }
-        // At its end the player goes back to 0, so the place has to be worked out.
+        // Or it has stopped and gone back to 0, so the place has to be worked out.
         let elapsed = last.time.duration(to: .now) / .seconds(1)
         return Self.hasEnded(last: last.position, elapsed: elapsed, rate: Double(player.rate), duration: player.duration) ? .ended : .interrupted
     }

@@ -159,6 +159,31 @@ import Testing
         #expect(result == (AudioFileEngine.hasDefaultOutput() ? .success(.ended) : .failure(.noOutput)))
     }
 
+    @Test func aFinishedRecordingCanBePlayedAgain() async throws {
+        guard AudioFileEngine.hasDefaultOutput() else { return } // refusal is checked above
+        let folder = try TestFolder(), file = try sample(folder, seconds: 60)
+        defer { withExtendedLifetime(folder) {} }
+        let moments: [PlaybackMoment]? = await within(.seconds(20)) {
+            let engine = AudioFileEngine(volume: 0)
+            var moments: [PlaybackMoment] = []
+            do {
+                _ = try await engine.open(file)
+                for start in [59.0, 10.0] {
+                    try await engine.play(from: start, rate: 2)
+                    try await Task.sleep(for: .milliseconds(1_500))
+                    moments.append(await engine.status())
+                }
+            } catch {}
+            await engine.close()
+            return moments
+        }
+        let seen = try #require(moments, "playing did not answer in time")
+        try #require(seen.count == 2)
+        #expect(seen[0] == .ended)
+        guard case .at(let position) = seen[1] else { Issue.record("not playing again: \(seen[1])"); return }
+        #expect(position > 10 && position < 30)
+    }
+
     @Test func endAndEarlyStopAreToldApart() {
         #expect(AudioFileEngine.hasEnded(last: 99, elapsed: 1, rate: 1, duration: 100))
         #expect(AudioFileEngine.hasEnded(last: 97, elapsed: 1.5, rate: 2, duration: 100))
