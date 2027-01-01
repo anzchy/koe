@@ -63,6 +63,7 @@ class HardCodedValueTests(unittest.TestCase):
                        'x.shadow(radius: 9)', 'x.stroke(a, lineWidth: 0.5)', 'x.animation(.easeOut(duration: 0.12))',
                        'x.defaultSize(width: 1120, height: 720)', 'x.navigationSplitViewColumnWidth(220)',
                        'let gap: CGFloat = 12', 'let gap = CGFloat(12)', 'Spacer(minLength: 8)',
+                       'let top: CGFloat = min(12, x)', 'var minLength: CGFloat = max(a, 8)', 'let spacing: CGFloat = f(a) + 12',
                        'x.listRowInsets(EdgeInsets(top: 4, leading: a, bottom: a, trailing: a))',
                        'x.listRowInsets(.init(top: a, leading: 4, bottom: a, trailing: a))',
                        'x.contentMargins(.horizontal, 12)', 'x.contentMargins(wide ? 12 : a)',

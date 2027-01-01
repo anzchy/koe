@@ -89,8 +89,9 @@ def stale_files(root):
 _TEXT = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*[\s\S]*?\*/')
 _CALL = re.compile(r'\b(padding|frame|cornerRadius|opacity|lineSpacing|offset|shadow|defaultSize|'
                    r'navigationSplitViewColumnWidth|contentMargins|safeAreaPadding|EdgeInsets|CGFloat|font)\s*\(')
-_LABEL = re.compile(r'\b(?:spacing|cornerRadius|lineWidth|duration|minLength|top|leading|bottom|trailing)\s*:\s*([^,()\n]*)|'
-                    r'\bCGFloat\s*=\s*([^\n]*)')
+_LABEL = re.compile(r'\b(?:spacing|cornerRadius|lineWidth|duration|minLength|top|leading|bottom|trailing)\s*:\s*([^,()\n]*)')
+# Searched on its own: a label such as `top: CGFloat = ...` would hide the rest of the line.
+_VALUE = re.compile(r'\bCGFloat\s*=\s*([^\n]*)')
 _NUMBER = re.compile(r'(?<![\w.])(?!0+(?:\.0+)?(?![\w.]))\d[\w.]*')
 _NAMED = 'black|blue|brown|cyan|gray|green|indigo|mint|orange|pink|purple|red|teal|white|yellow'
 _COLOR = re.compile(r'\b(?:NS)?Color\s*\(|\bNSColor\.|\bColor\.(?:' + _NAMED + r')\b|'
@@ -129,9 +130,10 @@ def hard_coded(source):
                 report(match.start(), 'BARE_FONT')
         elif _NUMBER.search(arguments) or call in ('padding', 'safeAreaPadding') and 'KoeTokens.' not in arguments:
             report(match.start(), 'BARE_NUMBER')
-    for match in _LABEL.finditer(source):
-        if _NUMBER.search(match.group(1) or match.group(2) or ''):
-            report(match.start(), 'BARE_NUMBER')
+    for pattern in (_LABEL, _VALUE):
+        for match in pattern.finditer(source):
+            if _NUMBER.search(match.group(1)):
+                report(match.start(), 'BARE_NUMBER')
     for match in _COLOR.finditer(source):
         report(match.start(), 'BARE_COLOR')
     return sorted(found)
