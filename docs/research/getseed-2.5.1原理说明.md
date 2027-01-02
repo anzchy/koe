@@ -320,14 +320,14 @@ body   (len 字节)
 ```
 POST https://dmind.luojilab.com/voicenotes/mind/app/v1/devices/auth-key
 请求体： {"encrypted_sn":"<base64，每次调用都变>"}
-响应：   {"c":{"auth_key":"5745c6485dad907497f65d36b5c1f0e0"}}   ← 16 字节，连抓 3 次稳定不变
+响应：   {"c":{"auth_key":"<本机 auth_key，不入库>"}}   ← 16 字节，连抓 3 次稳定不变
 ```
 
 **本设备元数据（都合法属于设备主人）**：
 
 | 项 | 值 |
 |---|---|
-| **auth_key** | `5745c6485dad907497f65d36b5c1f0e0`（16B hex）|
+| **auth_key** | `<本机 auth_key，不入库>`（16B hex）|
 | SN | `GET26CACEEAB` |
 | MAC | `5C:8E:8B:AC:EE:AB` |
 | device_id | `A58583F3-52FD-F1CF-1BFA-A25B89402DF2` |
@@ -360,7 +360,7 @@ resp  = ct[:12]                                                  # 取前 12 字
 
 **验证**（`getseed_auth.py` 的 `self_test()`，PASS ✓）：
 ```
-auth_key = 5745c6485dad907497f65d36b5c1f0e0
+auth_key = <本机 auth_key，不入库>
 nonce    = ab19908b46ce18fab7d1b2c0   (txn=0x01)
 block    = a10101 ab19908b46ce18fab7d1b2c0 00
 AES-ECB  → 4d420a6fd621b0e409131783 ea8a4bee
